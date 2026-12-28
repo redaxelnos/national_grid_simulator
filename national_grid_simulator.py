@@ -9,21 +9,18 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from ui_theme import (
+    build_national_tooltip_html,
+    get_pydeck_tooltip_style,
+    inject_accessible_theme,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
-st.markdown("""
-<style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
-    hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
-</style>
-""", unsafe_allow_html=True)
+inject_accessible_theme(include_iso_badge=True)
 
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
@@ -554,29 +551,13 @@ if show_chargers and not chargers_df.empty:
 centroid = active_polygon.centroid
 view_state = pdk.ViewState(latitude=centroid.y, longitude=centroid.x, zoom=10 if input_mode == "Select Region / ISO (Instant Scope)" else 11, pitch=camera_pitch, bearing=camera_bearing)
 
-tooltip_html = (
-    "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
-    "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
-    "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
-    "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
-    "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<b style='color: #c9d1d9;'>Federal Grid Telemetry:</b><br/>"
-    "<span style='color: #8b949e;'>Governing Jurisdiction:</span> <b>" + iso_names_str + "</b><br/>"
-    "<span style='color: #8b949e;'>Live Load (" + primary_iso_code + "):</span> <b>" + str(live_region_load) + "%</b><br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<b style='color: #c9d1d9;'>Executive Insight:</b><br/>"
-    "<span style='color: #a5d6ff; line-height: 1.3;'>{insight}</span>"
-    "</div>"
-)
+tooltip_html = build_national_tooltip_html(iso_names_str, primary_iso_code, live_region_load)
 
 r = pdk.Deck(
     map_style="dark",
     layers=layers,
     initial_view_state=view_state,
-    tooltip={"html": tooltip_html, "style": {"color": "white"}}
+    tooltip={"html": tooltip_html, "style": get_pydeck_tooltip_style()}
 )
 
 map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
