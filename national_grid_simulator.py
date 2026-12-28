@@ -7,6 +7,8 @@ from shapely.geometry import shape, box, Point
 import pandas as pd
 import psycopg2
 import json
+import logging
+import os
 import requests
 import numpy as np
 from a11y_helpers import (
@@ -17,18 +19,21 @@ from a11y_helpers import (
     render_semantic_list,
 )
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------
-# Grid Terminal CSS Styling
+# Grid Terminal CSS Styling (aligned with .streamlit/config.toml)
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
 st.markdown("""
 <style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
-    hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
+    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
+    div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
+    hr { border-color: #30363d; margin: 0.5rem 0; }
+    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
+    .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+    .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -40,11 +45,32 @@ briefing_live_region = mount_live_region("national-briefing-status", politeness=
 capex_live_region = mount_live_region("national-capex-status", politeness="polite")
 
 # ---------------------------------------------------------
-# Database Connection (Securely via Streamlit Secrets)
+# Secret Resolution & Database Connection
 # ---------------------------------------------------------
+DEFAULT_FALLBACK_GRID_LOAD = 85.0
+
+
+def _get_secret(key: str, default: str | None = None) -> str | None:
+    """Safely read a secret from Streamlit secrets or environment variables."""
+    try:
+        if key in st.secrets:
+            val = st.secrets[key]
+            if val is not None and str(val).strip() != "":
+                return str(val).strip()
+    except Exception:
+        pass
+    env_val = os.environ.get(key)
+    if env_val is not None and str(env_val).strip() != "":
+        return str(env_val).strip()
+    return default
+
+
 @st.cache_resource
 def get_db_connection():
-    return psycopg2.connect(st.secrets["DATABASE_URL"])
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    return psycopg2.connect(db_url)
 
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
@@ -188,7 +214,7 @@ style_map = {
 
 @st.cache_resource(show_spinner=False)
 def create_folium_map(style_key, center, zoom):
-    carto_key = st.secrets.get("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
+    carto_key = _get_secret("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
         f"https://basemaps.cartocdn.com/rastertiles/{style_map[style_key]}/{{z}}/{{x}}/{{y}}.png"
         f"?key={carto_key}"
@@ -250,29 +276,56 @@ for code, label in region_governing_isos:
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600)
 def fetch_real_time_grid_load(respondent):
+    """Fetch hourly demand/forecast load percentage from EIA-930, returning (load_pct, is_fallback, reason)."""
+    eia_key = _get_secret("EIA_API_KEY")
+    if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
+        return DEFAULT_FALLBACK_GRID_LOAD, True, "EIA_API_KEY is not configured"
+
     try:
-        eia_key = st.secrets["EIA_API_KEY"]
         eia_url = (
             f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
             f"?api_key={eia_key}&facets[respondent][][]={respondent}&frequency=hourly"
             f"&data[0]=value&sort[0][column]=period&sort[0][direction]=desc&length=2"
         )
         response = requests.get(eia_url, timeout=10)
+        response.raise_for_status()
         data = response.json()
         records = data.get("response", {}).get("data", [])
         if not records:
-            return 85.0
+            return DEFAULT_FALLBACK_GRID_LOAD, True, f"No recent EIA-930 telemetry returned for {respondent}"
 
         actual_demand = next((r['value'] for r in records if r['type'] == 'D'), None)
         forecast_demand = next((r['value'] for r in records if r['type'] == 'DF'), None)
 
         if actual_demand and forecast_demand:
-            return round((actual_demand / forecast_demand) * 100, 1)
-        return 85.0
+            return round((actual_demand / forecast_demand) * 100, 1), False, ""
+        return DEFAULT_FALLBACK_GRID_LOAD, True, f"Incomplete EIA-930 demand/forecast fields for {respondent}"
     except Exception:
-        return 85.0
+        logger.warning("EIA-930 API request failed for respondent %s; falling back to %.1f%%", respondent, DEFAULT_FALLBACK_GRID_LOAD)
+        return DEFAULT_FALLBACK_GRID_LOAD, True, "EIA-930 API request failed or timed out"
 
-live_region_load = fetch_real_time_grid_load(primary_iso_code)
+
+live_region_load, is_eia_fallback, eia_fallback_reason = fetch_real_time_grid_load(primary_iso_code)
+
+if is_eia_fallback:
+    st.sidebar.markdown(
+        f"<span class='fallback-badge'>FALLBACK LOAD ESTIMATE: {live_region_load:.1f}%</span>",
+        unsafe_allow_html=True,
+    )
+    st.sidebar.caption(
+        f"Using default {DEFAULT_FALLBACK_GRID_LOAD:.1f}% regional load ({eia_fallback_reason}). "
+        "Add `EIA_API_KEY` to `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example`) for live EIA-930 telemetry."
+    )
+    st.warning(
+        f"**EIA-930 Live Telemetry Fallback Active ({live_region_load:.1f}% default load estimate):** "
+        f"{eia_fallback_reason}. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` "
+        "and configure `EIA_API_KEY` to enable live regional demand/forecast load."
+    )
+else:
+    st.sidebar.markdown(
+        f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {live_region_load:.1f}%</span>",
+        unsafe_allow_html=True,
+    )
 
 # ---------------------------------------------------------
 # Direct PostGIS Spatial Queries (Unlimited & Dynamic)
@@ -379,9 +432,37 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
             conn.rollback()
         except Exception:
             pass
-        st.error(f"Database Query Error: {e}")
-        alert_live_region.announce(f"Database query error: {e}")
-        df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        if isinstance(e, RuntimeError) and str(e) == "MISSING_DATABASE_URL":
+            alert_live_region.announce(
+                "PostGIS database configuration required. Set DATABASE_URL in .streamlit/secrets.toml or environment variables and retry."
+            )
+            st.error(
+                "**PostGIS Database Configuration Required**\n\n"
+                "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
+                "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
+                "**Next steps:**\n"
+                "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
+                "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
+                "- Click **Retry Connection** below once configured."
+            )
+        else:
+            logger.exception("PostGIS spatial query failed")
+            alert_live_region.announce(
+                "Unable to query the PostGIS spatial database. Verify DATABASE_URL and retry connection."
+            )
+            st.error(
+                "**Unable to Query the PostGIS Spatial Database**\n\n"
+                "The simulator could not connect to or retrieve spatial records from the configured database.\n\n"
+                "**Next steps:**\n"
+                "- Verify that `DATABASE_URL` in `.streamlit/secrets.toml` points to a reachable PostGIS instance.\n"
+                "- Confirm the `fuel_stations`, `ev_chargers`, and `transmission_lines` tables exist and accept connections.\n"
+                "- Click **Retry Connection** below to reconnect."
+            )
+        if st.button("Retry Connection", key="retry_postgis_connection"):
+            st.cache_resource.clear()
+            st.cache_data.clear()
+            st.rerun()
+        st.stop()
 
 if df.empty and chargers_df.empty:
     empty_msg = "No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing."
@@ -487,7 +568,8 @@ if show_transmission:
 if "Spatial" in visual_mode:
     filter_actions.append("**Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
 else:
-    filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
+    load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
+    filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
 
 if j40_filter:
     filter_actions.append("**Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
