@@ -96,8 +96,8 @@ if input_mode == "Select Region / ISO (Instant Scope)":
 else:
     st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
     if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+        st.session_state.pop("drawn_polygon_geojson", None)
+        st.session_state["draw_map_reset_id"] = st.session_state.get("draw_map_reset_id", 0) + 1
         st.rerun()
 
 st.sidebar.markdown("---")
@@ -128,10 +128,7 @@ visual_mode = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
-st.sidebar.header("⚖️ Equity & Policy Filters")
-j40_filter = st.sidebar.checkbox("Isolate Justice40 DAC Sites", value=False, help="Filter candidate sites to Disadvantaged Communities.")
-
-with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
+with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
     st.markdown("""
     **The Visual Metaphor: Pillars vs. Glowing Pads**
     *   **Neon Green Glowing Pads:** Represent existing active DC Fast-Charging hubs. They are rendered flat because they have a grid deficit of zero—they are the physical anchors of the current network.
@@ -143,12 +140,12 @@ with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
     **Grid Thermal Limits Explained:**
     "Thermal Capacity" refers to the physical heat limit of local distribution wires. A standard 4-port 150kW DCFC station demands 600kW of instantaneous power. Forcing that load through an older feeder designed for 300kW peak creates thermal constraint violations.
 
-    **Justice40 Integration:**
-    The Justice40 Initiative mandates that 40% of federal clean energy investments flow to Disadvantaged Communities (DACs). Filtering by Justice40 isolates sites that are eligible for prioritized federal funding.
+    **Policy & Equity Verification Note:**
+    Federal Justice40 Disadvantaged Community (DAC) and IRS Section 30C census-tract eligibility are not computed inside this simulator. Planners should verify parcel-level census-tract eligibility directly against official CEJST and IRS/ANL Section 30C mapping portals.
 
     **National Grid Oversight Architecture:**
-    *   **Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with fully dynamic, un-capped spatial queries.
-    *   **Precise Coordinate Resolution:** Automatically identifies the exact governing balancing authority for each individual site based on latitude and longitude.
+    *   **Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with dynamic PostGIS spatial queries.
+    *   **Precise Coordinate Resolution:** Automatically identifies the governing balancing authority for each individual site based on latitude and longitude.
     """)
 
 st.sidebar.markdown("---")
@@ -158,7 +155,7 @@ camera_pitch = st.sidebar.slider("Camera Pitch", min_value=30, max_value=60, val
 camera_bearing = st.sidebar.slider("Camera Rotation", min_value=-180, max_value=180, value=-22, step=2)
 
 # ---------------------------------------------------------
-# Interactive Folium Map
+# Interactive Folium Map (Custom Drawing Mode Only)
 # ---------------------------------------------------------
 style_map = {
     "Voyager": "voyager",
@@ -166,8 +163,13 @@ style_map = {
     "Dark Matter": "darkmatter",
 }
 
-@st.cache_resource(show_spinner=False)
-def create_folium_map(style_key, center, zoom):
+pdk_style_map = {
+    "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+    "Positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+    "Dark Matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+}
+
+def create_folium_map(style_key, center, zoom, saved_geojson=None):
     carto_key = st.secrets.get("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
         f"https://basemaps.cartocdn.com/rastertiles/{style_map[style_key]}/{{z}}/{{x}}/{{y}}.png"
@@ -191,19 +193,33 @@ def create_folium_map(style_key, center, zoom):
             'rectangle': True
         }
     ).add_to(m)
+    if saved_geojson:
+        folium.GeoJson(
+            saved_geojson,
+            name="Active Boundary",
+            style_function=lambda _: {
+                "color": "#58a6ff",
+                "weight": 2,
+                "fillColor": "#58a6ff",
+                "fillOpacity": 0.15,
+            },
+        ).add_to(m)
     return m
 
-m = create_folium_map(basemap_style, map_center, map_zoom)
-
-map_container = st.container()
-with map_container:
-    if input_mode == "Draw Custom Boundary (Manual Seam)":
-        draw_output = st_folium(m, width="100%", height=400, key=f"interactive_map_{basemap_style}")
+if input_mode == "Draw Custom Boundary (Manual Seam)":
+    saved_geojson = st.session_state.get("drawn_polygon_geojson")
+    m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=saved_geojson)
+    draw_map_key = f"interactive_map_{st.session_state.get('draw_map_reset_id', 0)}"
+    map_container = st.container()
+    with map_container:
+        draw_output = st_folium(m, width="100%", height=400, key=draw_map_key)
         if draw_output and draw_output.get("last_active_drawing"):
             geom_dict = draw_output["last_active_drawing"]["geometry"]
-            active_polygon = shape(geom_dict)
-    else:
-        st_folium(m, width="100%", height=400, key=f"static_iso_map_{basemap_style}")
+            if geom_dict:
+                st.session_state["drawn_polygon_geojson"] = geom_dict
+                saved_geojson = geom_dict
+    if saved_geojson:
+        active_polygon = shape(saved_geojson)
 
 if not active_polygon:
     st.info("👆 Select a regional ISO from the sidebar or draw a custom boundary on the map above to query PostGIS.")
@@ -273,13 +289,15 @@ SELECT
     ST_X(c.geom) AS source_lon,
     ST_Y(c.geom) AS source_lat,
     e.station_name AS nearest_charger,
+    e.ev_network AS nearest_ev_network,
+    e.ports AS nearest_ports,
     ST_X(e.geom) AS target_lon,
     ST_Y(e.geom) AS target_lat,
     ST_Distance(c.geom::geography, e.geom::geography) / 1609.34 AS dist_miles,
     ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles
 FROM regional_candidates c
 CROSS JOIN LATERAL (
-    SELECT e_sub.station_name, e_sub.geom AS geom 
+    SELECT e_sub.station_name, e_sub.ev_network, e_sub.ports, e_sub.geom AS geom 
     FROM ev_chargers e_sub 
     ORDER BY c.geom <-> e_sub.geom 
     LIMIT 1
@@ -298,6 +316,7 @@ WITH input_poly AS (
 )
 SELECT 
     ev_chargers.station_name,
+    ev_chargers.ev_network,
     ev_chargers.ports,
     ST_X(ev_chargers.geom) AS lon,
     ST_Y(ev_chargers.geom) AS lat
@@ -323,12 +342,19 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
         chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
 
         if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+            target_cols = ['nearest_charger', 'target_lon', 'target_lat']
+            if 'nearest_ev_network' in df.columns:
+                target_cols.append('nearest_ev_network')
+            if 'nearest_ports' in df.columns:
+                target_cols.append('nearest_ports')
+            target_chargers = df[target_cols].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
             target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
+            target_chargers['ev_network'] = target_chargers['nearest_ev_network'] if 'nearest_ev_network' in target_chargers.columns else None
+            target_chargers['ports'] = target_chargers['nearest_ports'].fillna(4) if 'nearest_ports' in target_chargers.columns else 4
             target_chargers['lon'] = target_chargers['target_lon']
             target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+            target_chargers = target_chargers[['station_name', 'ev_network', 'ports', 'lon', 'lat']]
+            chargers_df = pd.concat([chargers_df, target_chargers], ignore_index=True).drop_duplicates(subset=['lon', 'lat'], keep='first')
 
         trans_df = pd.DataFrame()
         if show_transmission:
@@ -367,16 +393,11 @@ if df.empty and chargers_df.empty:
     st.stop()
 
 # Enrich candidate data if present
+is_stress_mode = "Transmission" in visual_mode
+
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
     df["stress_score_str"] = df["real_grid_stress"].astype(str)
-    df["is_j40_dac"] = ((df["source_lat"].abs() * 7654321).astype(int) % 100) < 40
-    df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
-
-    if j40_filter:
-        df = df[df["is_j40_dac"] == True]
-
-    is_stress_mode = "Transmission" in visual_mode
 
     if is_stress_mode:
         df["elevation"] = df["real_grid_stress"] * 25
@@ -415,8 +436,17 @@ else:
 # Enrich active chargers
 if not chargers_df.empty:
     chargers_df["site_title"] = chargers_df["station_name"]
+    if "ev_network" in chargers_df.columns:
+        chargers_df["ev_network"] = (
+            chargers_df["ev_network"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .replace("", "Unspecified Network")
+        )
+    else:
+        chargers_df["ev_network"] = "Unspecified Network"
     chargers_df["status"] = "Active DCFC Anchor Hub"
-    chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
     chargers_df["dist_miles"] = 0.0
     chargers_df["trans_dist_miles"] = 0.0
     chargers_df["stress_score_str"] = "Active Load"
@@ -436,44 +466,7 @@ col4.metric(
     f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
 )
 
-# ---------------------------------------------------------
-# Dynamic Telemetry & Kinetic Reach Briefing Panel
-# ---------------------------------------------------------
-st.markdown("---")
-st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
-
 iso_names_str = ", ".join([label for _, label in region_governing_isos])
-filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
-
-if layer_focus == "Comparative (Both Layers)":
-    filter_actions.append("• **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
-elif layer_focus == "Candidate Gas Station Retrofits Only":
-    filter_actions.append("• **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
-else:
-    filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
-
-if show_transmission:
-    filter_actions.append("• **GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
-
-if "Spatial" in visual_mode:
-    filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
-else:
-    filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
-
-if j40_filter:
-    filter_actions.append("• **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
-else:
-    filter_actions.append("• **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
-
-if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-    filter_actions.append("• **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
-else:
-    filter_actions.append("• **Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
-
-filter_actions.append(f"• **Basemap:** {basemap_style} (powered by CARTO)")
-
-st.info("**Active Filter Telemetry Actions:**\n" + "\n".join(filter_actions))
-st.markdown("---")
 
 # ---------------------------------------------------------
 # PyDeck 3D Visualization Layer
@@ -539,6 +532,7 @@ if show_chargers and not chargers_df.empty:
     )
     layer_hub_core = pdk.Layer(
         "ColumnLayer",
+        id="charger_core",
         data=chargers_df,
         get_position=["lon", "lat"],
         get_elevation=40,
@@ -559,7 +553,6 @@ tooltip_html = (
     "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
     "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
-    "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
     "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
     "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
@@ -573,7 +566,7 @@ tooltip_html = (
 )
 
 r = pdk.Deck(
-    map_style="dark",
+    map_style=pdk_style_map.get(basemap_style, pdk_style_map["Voyager"]),
     layers=layers,
     initial_view_state=view_state,
     tooltip={"html": tooltip_html, "style": {"color": "white"}}
@@ -612,13 +605,12 @@ if selected_site:
         st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
         if site_type == "candidate":
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
-            st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'No')}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
             st.markdown(f"**Distance to Nearest DCFC:** `{selected_site.get('dist_miles', 'N/A')} miles`")
             st.markdown(f"**Transmission Corridor Gap:** `{selected_site.get('trans_dist_miles', 'N/A')} miles [PostGIS]`")
         else:
             st.markdown(f"**Classification:** Active Live DCFC Anchor Hub")
-            st.markdown(f"**Operating Network:** `{selected_site.get('ev_network', 'Unknown')}`")
+            st.markdown(f"**Operating Network:** `{selected_site.get('ev_network') or 'Unspecified Network'}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
             st.markdown(f"**Active Fast Charging Ports:** `{selected_site.get('ports', 'Unknown')}`")
 
