@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import tomllib
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -37,7 +37,7 @@ def _make_fake_conn(closed: int = 0):
 
 def _make_candidates_df(lats=(40.0,), ports=(8,)):
     rows = []
-    for idx, (lat, port_count) in enumerate(zip(lats, ports)):
+    for idx, (lat, port_count) in enumerate(zip(lats, ports, strict=True)):
         rows.append(
             {
                 "site_name": f"Station {idx}",
@@ -210,7 +210,9 @@ def test_db_closed_connection_reconnects_and_failure_shows_plain_error_with_retr
     def _flaky_read_sql(query, conn, params=None):
         call_count["n"] += 1
         if call_count["n"] == 1:
-            raise psycopg2.OperationalError("server closed the connection unexpectedly: secret-host.internal")
+            raise psycopg2.OperationalError(
+                "server closed the connection unexpectedly: secret-host.internal"
+            )
         if "regional_candidates" in query:
             return candidates.copy()
         return chargers.copy()
@@ -235,7 +237,9 @@ def test_db_closed_connection_reconnects_and_failure_shows_plain_error_with_retr
     with (
         patch(
             "psycopg2.connect",
-            side_effect=psycopg2.OperationalError("could not translate host name secret-host.internal supersecret"),
+            side_effect=psycopg2.OperationalError(
+                "could not translate host name secret-host.internal supersecret"
+            ),
         ),
         patch("requests.get", side_effect=requests.exceptions.ConnectionError("EIA offline")),
         patch("streamlit_folium.st_folium", return_value=None),
@@ -274,7 +278,9 @@ def test_boundary_reset_preserves_basemap_style_selector():
         reset_btn.click().run()
         assert not at.exception
 
-        basemap_after = next(sb for sb in at.sidebar.selectbox if sb.key == "basemap_style_selector")
+        basemap_after = next(
+            sb for sb in at.sidebar.selectbox if sb.key == "basemap_style_selector"
+        )
         assert basemap_after.value == "Dark Matter"
         assert at.session_state["draw_reset_nonce"] == 1
 
