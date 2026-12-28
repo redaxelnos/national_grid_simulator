@@ -85,6 +85,25 @@ jobs:
           ruff check .
           ruff format --check .
 
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify syntax and dependency imports
+        run: |
+          python -m py_compile national_grid_simulator.py scripts/refresh_data.py
       - name: Compile application entrypoint
         run: python -m py_compile national_grid_simulator.py
 
@@ -96,6 +115,10 @@ jobs:
           import folium
           import pydeck
           import pandas
+          import shapely
+          import requests
+          import psycopg2
+          import numpy
           import numpy
           import shapely
           import requests
