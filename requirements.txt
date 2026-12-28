@@ -7,4 +7,5 @@ numpy==2.4.6
 shapely==2.2.0
 requests==2.34.2
 psycopg2-binary==2.9.13
+ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@dd44e2465458a6f2daab8f7e2fcfe2443e3478ba#subdirectory=packages/ev-grid-shared
 sqlalchemy==2.1.10

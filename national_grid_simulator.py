@@ -109,6 +109,12 @@ import folium
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
+from ev_grid_shared import (
+    build_pydeck_layers,
+    extract_transmission_paths,
+    inject_accessible_theme,
+    parse_map_selection,
+)
 from folium.plugins import Draw
 from shapely.geometry import shape
 from sqlalchemy import create_engine
@@ -148,8 +154,6 @@ from grid_domain import (
     format_distance,
     format_stress_index,
     get_iso_for_point,
-    get_voltage_color,
-    get_voltage_width,
     is_unmapped_iso,
     resolve_site_iso,
     round_distance_columns,
@@ -941,9 +945,12 @@ def render_app():
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
+    inject_accessible_theme(include_iso_badge=True, include_stapp=True)
     st.markdown(
         """
         <style>
+            .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+            .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
             div[data-testid="stMetricValue"],
             div[data-testid="stMetricValue"] > div {
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -2424,6 +2431,7 @@ if show_transmission and not trans_df.empty:
                 cur = conn.cursor()
                 cur.execute(transmission_query, (polygon_str,))
                 rows = cur.fetchall()
+                trans_df = extract_transmission_paths(rows)
                 paths = []
                 for row in rows:
                     voltage = row[0]
@@ -2611,6 +2619,21 @@ if show_transmission and not trans_df.empty:
     # ---------------------------------------------------------
     # PyDeck 3D Visualization Layer & Shared Persistent Legend
     # ---------------------------------------------------------
+    show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
+    show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
+
+    # Shared PyDeck layer stack (includes id="charger_core", id="charger_halo", and id="candidate_sites")
+    layers = build_pydeck_layers(
+        trans_df=trans_df,
+        candidates_df=df,
+        chargers_df=chargers_df,
+        show_transmission=show_transmission,
+        show_arcs=show_arcs,
+        show_candidates=show_candidates,
+        show_chargers=show_chargers,
+        charger_core_elevation=40,
+        charger_halo_stroked=True,
+    )
     layers = []
 
     if show_transmission and not trans_df.empty:
@@ -2979,17 +3002,7 @@ if selected_site:
     st.markdown("---")
     st.subheader("📋 Site Due Diligence Dossier")
 
-    selected_site = None
-    site_type = None
-
-    if map_selection and getattr(map_selection, "selection", None):
-        sel_objects = map_selection.selection.get("objects", {})
-        if sel_objects.get("candidate_sites"):
-            selected_site = sel_objects["candidate_sites"][0]
-            site_type = "candidate"
-        elif sel_objects.get("charger_core"):
-            selected_site = sel_objects["charger_core"][0]
-            site_type = "charger"
+    selected_site, site_type = parse_map_selection(map_selection)
 
     if selected_site is None and table_selection and getattr(table_selection, "selection", None):
         selected_rows = table_selection.selection.get("rows", [])
@@ -3129,7 +3142,6 @@ if selected_site:
             "👆 Click any 3D pillar (candidate gas station) or green marker (active EV charger) "
             "on the map above to load its Site Due Diligence Dossier and CAPEX breakdown here."
         )
-
 
 if __name__ == "__main__":
     render_app()
