@@ -100,6 +100,7 @@ st.markdown("""
 from __future__ import annotations
 
 import json
+import math
 import logging
 import os
 from typing import Callable
@@ -478,6 +479,28 @@ def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
         eia_key = None
     return fetch_eia_region_load(respondent=respondent, api_key=eia_key)
 
+def compute_zoom_for_bounds(
+    bounds,
+    map_width_px: int = 900,
+    map_height_px: int = 600,
+    min_zoom: float = 3.0,
+    max_zoom: float = 14.0,
+) -> float:
+    """Compute a PyDeck Web Mercator zoom level that frames the full (minx, miny, maxx, maxy) bounds."""
+    minx, miny, maxx, maxy = bounds
+    lon_span = max(float(maxx) - float(minx), 1e-4)
+
+    def _mercator_y(lat_deg: float) -> float:
+        clamped = max(min(float(lat_deg), 85.0), -85.0)
+        lat_rad = math.radians(clamped)
+        return math.log(math.tan(math.pi / 4.0 + lat_rad / 2.0))
+
+    lat_merc_span = max(abs(_mercator_y(maxy) - _mercator_y(miny)), 1e-4)
+
+    zoom_lon = math.log2((360.0 / lon_span) * (map_width_px / 512.0))
+    zoom_lat = math.log2((2.0 * math.pi / lat_merc_span) * (map_height_px / 512.0))
+    computed = min(zoom_lon, zoom_lat) - 0.35
+    return round(max(min_zoom, min(max_zoom, computed)), 2)
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
     """Format regional grid load clearly distinguishing live telemetry vs. baseline fallback."""
@@ -604,7 +627,7 @@ j40_filter = st.sidebar.checkbox(
         )
 
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 25.0).clip(100.0, 2500.0)
+        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
 
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
@@ -616,7 +639,7 @@ j40_filter = st.sidebar.checkbox(
         metric_label = KPI_CRITICAL_STRESS_SITES
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 200.0).clip(100.0, 2500.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
 
         def _apply_distance_tier(row):
             tier = classify_distance_tier(row["dist_miles"])
@@ -884,13 +907,72 @@ def render_app():
     st.markdown(
         """
         <style>
-            .stApp { background-color: #0d1117; color: #c9d1d9; }
-            div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
-            div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
+            div[data-testid="stMetricValue"],
+            div[data-testid="stMetricValue"] > div {
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                font-variant-numeric: tabular-nums;
+                font-size: 1.75rem;
+                color: #f0f6fc;
+            }
+            div[data-testid="stMetricLabel"] {
+                font-size: 0.875rem;
+                text-transform: uppercase;
+                letter-spacing: 0.05rem;
+                color: #8b949e;
+            }
+            .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
+            .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
+                color: #ff7b72;
+            }
+            .st-key-critical_kpi_alert div[data-testid="stMetric"] {
+                border-left: 3px solid #f5a623;
+                padding-left: 0.75rem;
+            }
             hr { border-color: #30363d; margin: 0.5rem 0; }
-            .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
-            .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
-            .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+            .iso-badge {
+                background-color: #1f2937;
+                color: #c9d1d9;
+                padding: 0.25rem 0.625rem;
+                border-radius: 0.25rem;
+                font-size: 0.875rem;
+                line-height: 1.4;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #30363d;
+                display: inline-block;
+                margin: 0.125rem;
+            }
+            .iso-badge code {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                font-size: 0.8125rem;
+                color: #58a6ff;
+                background-color: rgba(88, 166, 255, 0.14);
+                padding: 0.0625rem 0.3125rem;
+                border-radius: 0.1875rem;
+            }
+            .fallback-badge {
+                background-color: #3b2e13;
+                color: #f5c542;
+                padding: 0.25rem 0.6rem;
+                border-radius: 0.25rem;
+                font-size: 0.8125rem;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #d29922;
+                display: inline-block;
+                margin: 0.2rem 0;
+                font-weight: 600;
+            }
+            .live-badge {
+                background-color: #133124;
+                color: #3fb950;
+                padding: 0.25rem 0.6rem;
+                border-radius: 0.25rem;
+                font-size: 0.8125rem;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #2ea043;
+                display: inline-block;
+                margin: 0.2rem 0;
+                font-weight: 600;
+            }
         </style>
         """,
         unsafe_allow_html=True,
@@ -2322,7 +2404,7 @@ if show_transmission and not trans_df.empty:
         load_val, is_live, _ = iso_loads.get(code, fetch_real_time_grid_load(code))
         load_tag = format_load_display(load_val, is_live, code)
         st.sidebar.markdown(
-            f"<span class='iso-badge'>{name} ({code}) · {load_tag}</span>",
+            f"<span class='iso-badge'>{name} <code>{code}</code> · {load_tag}</span>",
             unsafe_allow_html=True,
         )
 
@@ -2331,7 +2413,17 @@ if show_transmission and not trans_df.empty:
     # ---------------------------------------------------------
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Selected Candidate Sites", f"{len(df):,}")
-    col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+    with col2:
+        if metric_val > 0:
+            with st.container(key="critical_kpi_alert"):
+                st.metric(
+                    metric_label,
+                    f"{metric_val:,}",
+                    delta="Action required",
+                    delta_color="inverse",
+                )
+        else:
+            st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
     col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
     col4.metric(
         KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
@@ -2354,9 +2446,14 @@ if show_transmission and not trans_df.empty:
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
-    filter_actions = [f"• **Balancing Authorities in Selection:** {iso_names_str}"]
+    filter_actions = [f"- **Balancing Authorities in Selection:** {iso_names_str}"]
 
     if layer_focus == "Comparative (Both Layers)":
+        filter_actions.append("- **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs.")
+    elif layer_focus == "Candidate Gas Station Retrofits Only":
+        filter_actions.append("- **Infrastructure Layer:** Showing candidate gas station conversion sites only.")
+    else:
+        filter_actions.append("- **Infrastructure Layer:** Showing existing active fast-charging hubs only.")
         filter_actions.append(
             "• **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
         )
@@ -2370,33 +2467,35 @@ if show_transmission and not trans_df.empty:
         )
 
     if show_transmission:
-        filter_actions.append("• **Map Overlay:** High-Voltage Transmission Lines enabled.")
+        filter_actions.append("- **Map Overlay:** High-Voltage Transmission Lines enabled.")
 
     if is_stress_mode:
         filter_actions.append(
-            "• **Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
+            "- **Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
         )
     else:
         filter_actions.append(
-            "• **Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
+            "- **Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
         )
 
     if j40_filter:
+        filter_actions.append("- **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites.")
         filter_actions.append(
             "• **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites."
         )
     else:
-        filter_actions.append("• **Equity Filter:** Showing all candidate sites.")
+        filter_actions.append("- **Equity Filter:** Showing all candidate sites.")
 
     if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
+        filter_actions.append("- **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub.")
         filter_actions.append(
             "• **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
         )
     else:
-        filter_actions.append("• **Charger Distance Connections:** Hidden for the current view.")
+        filter_actions.append("- **Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"• **Basemap:** {basemap_style}")
-    st.info("**Active Evaluation Settings:**\n" + "\n".join(filter_actions))
+    filter_actions.append(f"- **Basemap:** {basemap_style}")
+    st.info("**Active Evaluation Settings:**\n\n" + "\n".join(filter_actions))
     st.markdown("---")
 
     # ---------------------------------------------------------
@@ -2492,10 +2591,11 @@ if show_transmission and not trans_df.empty:
         )
 
     centroid = active_polygon.centroid
+    dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
     view_state = pdk.ViewState(
         latitude=centroid.y,
         longitude=centroid.x,
-        zoom=10 if input_mode == CONTROL_SELECT_REGION else 11,
+        zoom=dynamic_zoom,
         pitch=camera_pitch,
         bearing=camera_bearing,
     )

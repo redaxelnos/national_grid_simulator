@@ -1,3 +1,10 @@
+"""Unit tests for national_grid_simulator theme, typography, badges, lists, elevation clipping, dynamic zoom, onboarding manifests, and UI fallback states."""
+
+from __future__ import annotations
+
+import re
+import sys
+import tomllib
 """Tests for national_grid_simulator status envelopes, onboarding manifests, theme tokens, and guarded empty states."""
 
 from __future__ import annotations
@@ -7,6 +14,18 @@ import tomllib
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from grid_domain import ISO_FOOTPRINTS
+import national_grid_simulator as ngs
+
+APP_PATH = REPO_ROOT / "national_grid_simulator.py"
+SCRIPT_PATH = str(APP_PATH)
+CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
 import psycopg2
 import pytest
 import requests
@@ -300,8 +319,9 @@ def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
     assert "numpy" in pkg_names, "numpy must be declared in requirements.txt"
 
 
-def test_streamlit_config_declares_dark_theme_and_server_limit() -> None:
-    config = tomllib.loads((REPO_ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
+    assert CONFIG_PATH.is_file(), ".streamlit/config.toml must exist"
+    config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     assert config.get("server", {}).get("maxMessageSize") == 500
     theme = config.get("theme", {})
     assert theme.get("base") == "dark"
@@ -309,6 +329,93 @@ def test_streamlit_config_declares_dark_theme_and_server_limit() -> None:
     assert theme.get("secondaryBackgroundColor") == "#161b22"
     assert theme.get("textColor") == "#c9d1d9"
     assert theme.get("primaryColor") == "#58a6ff"
+    assert theme.get("font") == "sans serif"
+
+
+def test_no_stapp_override_or_neon_green_metric_css() -> None:
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert ".stApp" not in src, "Must not inject .stApp background override CSS"
+    assert "#00ff88" not in src, "Must not style metrics or tooltips in glowing neon green (#00ff88)"
+    assert "rgba(0,255,136" not in src.replace(" ", "")
+    assert "critical_kpi_alert" in src
+
+
+def test_iso_badge_has_no_literal_backticks_and_readable_typography() -> None:
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert "(`{code}`)" not in src, "ISO badge must not place Markdown backticks inside HTML span"
+    assert "<code>{code}</code>" in src
+    assert "font-size: 11px" not in src, "Badge and tooltip typography must be at least 13px"
+    assert "font-size: 0.75rem" not in src, "Badge typography must be at least 13px (0.8125rem)"
+    assert "font-size: 0.875rem" in src
+
+
+def test_filter_actions_formatted_as_markdown_list() -> None:
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert 'filter_actions = [f"- **Balancing Authorities in Selection:**' in src
+    assert "• **Infrastructure Layer:**" not in src
+    assert 'st.info("**Active Evaluation Settings:**\\n\\n" + "\\n".join(filter_actions))' in src
+
+
+def test_pillar_elevations_are_clipped() -> None:
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert 'enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)' in src
+    assert 'enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)' in src
+
+    sample_df = pd.DataFrame([
+        {
+            "site_name": "Low Site",
+            "source_lon": -79.99,
+            "source_lat": 40.44,
+            "nearest_charger": "Hub A",
+            "target_lon": -79.99,
+            "target_lat": 40.44,
+            "dist_miles": 0.05,
+            "trans_dist_miles": 0.01,
+        },
+        {
+            "site_name": "Extreme Site",
+            "source_lon": -79.98,
+            "source_lat": 40.45,
+            "nearest_charger": "Hub B",
+            "target_lon": -79.98,
+            "target_lat": 40.45,
+            "dist_miles": 25.0,
+            "trans_dist_miles": 15.0,
+        },
+    ])
+    fake_fetcher = lambda _code: (70.0, False, "Baseline Fallback")  # noqa: E731
+    for stress_mode in (True, False):
+        enriched, _, _, _ = ngs.enrich_candidate_sites(
+            sample_df,
+            is_stress_mode=stress_mode,
+            load_fetcher=fake_fetcher,
+        )
+        assert enriched["elevation"].min() >= 40.0
+        assert enriched["elevation"].max() <= 400.0
+
+
+def test_dynamic_zoom_frames_all_14_iso_presets_and_custom_bounds() -> None:
+    assert len(ISO_FOOTPRINTS) == 14
+
+    miso_zoom = ngs.compute_zoom_for_bounds(ISO_FOOTPRINTS["MISO"]["bounds"])
+    assert 3.0 <= miso_zoom <= 5.5, f"MISO zoom {miso_zoom} should frame the full Midwest footprint"
+
+    for key, info in ISO_FOOTPRINTS.items():
+        z = ngs.compute_zoom_for_bounds(info["bounds"])
+        assert 3.0 <= z <= 8.5, f"ISO {key} computed unexpected zoom {z}"
+
+    # Small custom city polygon (~0.2 deg) should zoom in closely
+    city_zoom = ngs.compute_zoom_for_bounds((-80.1, 40.35, -79.9, 40.55))
+    assert 9.5 <= city_zoom <= 12.5, f"City custom box zoom {city_zoom} out of expected range"
+
+    # Degenerate zero-area bounds should safely clamp to max_zoom without raising
+    point_zoom = ngs.compute_zoom_for_bounds((-80.0, 40.44, -80.0, 40.44))
+    assert point_zoom == 14.0
+
+    # Ensure hardcoded zoom=10 / zoom=11 is gone from ViewState
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"zoom\s*=\s*10\b", src)
+    assert "compute_zoom_for_bounds(active_polygon.bounds)" in src
 
 
 def test_secrets_example_documents_required_keys() -> None:
