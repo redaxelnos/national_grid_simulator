@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
 import requests
+from requests.adapters import HTTPAdapter
 from shapely.geometry import Point, Polygon
 
 logger = logging.getLogger(__name__)
@@ -14,6 +16,7 @@ UNMAPPED_ISO_CODE = "UNMAPPED"
 UNMAPPED_ISO_NAME = "Unmapped Balancing Authority"
 BASELINE_REGION_LOAD_PCT = 70.0
 EIA_CACHE_TTL_SECONDS = 3600
+DEFAULT_EIA_MAX_WORKERS = 8
 
 
 def _build_region(
@@ -334,19 +337,65 @@ def fetch_eia_region_load(
     )
 
 
+def create_eia_http_session(pool_size: int = DEFAULT_EIA_MAX_WORKERS) -> requests.Session:
+    """Create a requests.Session configured with a pooled HTTPAdapter for EIA-930 requests."""
+    size = max(1, int(pool_size))
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=size, pool_maxsize=size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def get_or_fetch_iso_load(
+    iso_loads: dict[str, tuple[float, bool, str]],
+    iso_code: str,
+    fetch_fn: Callable[[str], tuple[float, bool, str]],
+) -> tuple[float, bool, str]:
+    """Return cached telemetry for iso_code, invoking fetch_fn only on a cache miss."""
+    key = UNMAPPED_ISO_CODE if is_unmapped_iso(iso_code) else iso_code
+    if key in iso_loads:
+        return iso_loads[key]
+    load = fetch_fn(iso_code)
+    iso_loads[key] = load
+    return load
+
+
 def fetch_loads_for_iso_codes(
     iso_codes: Iterable[str],
     fetch_fn: Callable[[str], tuple[float, bool, str]],
+    max_workers: int = DEFAULT_EIA_MAX_WORKERS,
 ) -> dict[str, tuple[float, bool, str]]:
-    """Deduplicate unique ISO codes and fetch telemetry at most once per mapped balancing authority."""
-    results: dict[str, tuple[float, bool, str]] = {}
+    """Deduplicate unique ISO codes and fetch telemetry concurrently with a bounded thread pool."""
+    unmapped_result = (
+        BASELINE_REGION_LOAD_PCT,
+        False,
+        f"Baseline Load ({UNMAPPED_ISO_NAME})",
+    )
+    ordered_keys: list[str] = []
+    seen_keys: set[str] = set()
+    mapped_codes: list[str] = []
+
     for code in dict.fromkeys(iso_codes):
-        if is_unmapped_iso(code):
-            results[UNMAPPED_ISO_CODE] = (
-                BASELINE_REGION_LOAD_PCT,
-                False,
-                f"Baseline Load ({UNMAPPED_ISO_NAME})",
-            )
-        else:
-            results[code] = fetch_fn(code)
-    return results
+        key = UNMAPPED_ISO_CODE if is_unmapped_iso(code) else code
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered_keys.append(key)
+        if key != UNMAPPED_ISO_CODE:
+            mapped_codes.append(key)
+
+    fetched: dict[str, tuple[float, bool, str]] = {}
+    if len(mapped_codes) == 1 or max_workers <= 1:
+        for code in mapped_codes:
+            fetched[code] = fetch_fn(code)
+    elif len(mapped_codes) > 1:
+        worker_count = min(max_workers, len(mapped_codes))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = {code: executor.submit(fetch_fn, code) for code in mapped_codes}
+            for code, future in futures.items():
+                fetched[code] = future.result()
+
+    return {
+        key: unmapped_result if key == UNMAPPED_ISO_CODE else fetched[key] for key in ordered_keys
+    }

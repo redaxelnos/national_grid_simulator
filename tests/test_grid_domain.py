@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+import requests
 
 from grid_domain import (
     ARCHITECTURE_MODULAR,
     ARCHITECTURE_PREFAB,
     BASELINE_REGION_LOAD_PCT,
+    DEFAULT_EIA_MAX_WORKERS,
     ISO_FOOTPRINTS,
     UNMAPPED_ISO_CODE,
     UNMAPPED_ISO_NAME,
@@ -21,11 +25,13 @@ from grid_domain import (
     classify_distance_tier,
     classify_stress_tier,
     compute_grid_stress,
+    create_eia_http_session,
     fetch_eia_region_load,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
     get_iso_for_point,
+    get_or_fetch_iso_load,
     get_voltage_color,
     get_voltage_width,
     resolve_site_iso,
@@ -218,18 +224,186 @@ def test_eia_930_fetch_deduplication_and_fallback():
 
     # Deduplication calls fetcher at most once per unique mapped ISO and skips UNMAPPED
     calls = []
+    calls_lock = threading.Lock()
 
     def _fake_fetch(code: str):
-        calls.append(code)
+        with calls_lock:
+            calls.append(code)
         return (88.0 if code == "PJM" else 74.5, True, f"Live EIA-930 ({code})")
 
     loads = fetch_loads_for_iso_codes(
         ["PJM", "MISO", "PJM", UNMAPPED_ISO_CODE, "MISO"], _fake_fetch
     )
-    assert calls == ["PJM", "MISO"]
+    assert len(calls) == 2
+    assert set(calls) == {"PJM", "MISO"}
+    assert list(loads.keys()) == ["PJM", "MISO", UNMAPPED_ISO_CODE]
     assert loads["PJM"][0] == 88.0
     assert loads["MISO"][0] == 74.5
     assert loads[UNMAPPED_ISO_CODE][0] == BASELINE_REGION_LOAD_PCT
+
+
+def test_fetch_loads_for_iso_codes_parallel_benchmark_and_order():
+    """Fetching all 14 ISO codes concurrently finishes well under 3x single-request latency."""
+    all_codes = list(ISO_FOOTPRINTS.keys())
+    assert len(all_codes) == 14
+    request_delay = 0.05
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    calls: list[str] = []
+
+    def _delayed_fetch(code: str) -> tuple[float, bool, str]:
+        nonlocal active, peak_active
+        with lock:
+            calls.append(code)
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(request_delay)
+            return (80.0 + len(code), True, f"Live EIA-930 ({code})")
+        finally:
+            with lock:
+                active -= 1
+
+    input_codes = [all_codes[0], UNMAPPED_ISO_CODE, *all_codes, all_codes[-1], ""]
+    start = time.perf_counter()
+    loads = fetch_loads_for_iso_codes(input_codes, _delayed_fetch)
+    elapsed = time.perf_counter() - start
+
+    # 14 regions across 8 workers should complete in ~2 batches (< 3x single-request delay)
+    assert elapsed < request_delay * 3.0, f"Expected parallel speedup, took {elapsed:.3f}s"
+    assert peak_active > 1
+    assert peak_active <= DEFAULT_EIA_MAX_WORKERS
+    assert len(calls) == 14
+    assert set(calls) == set(all_codes)
+    assert list(loads.keys()) == [all_codes[0], UNMAPPED_ISO_CODE, *all_codes[1:]]
+    assert loads[UNMAPPED_ISO_CODE] == (
+        BASELINE_REGION_LOAD_PCT,
+        False,
+        f"Baseline Load ({UNMAPPED_ISO_NAME})",
+    )
+    for code in all_codes:
+        assert loads[code] == (80.0 + len(code), True, f"Live EIA-930 ({code})")
+
+
+def test_fetch_loads_for_iso_codes_skips_thread_pool_for_zero_or_one_mapped():
+    """Zero or one mapped ISO code must not allocate a ThreadPoolExecutor."""
+    with patch("grid_domain.iso.ThreadPoolExecutor") as mock_pool:
+        empty = fetch_loads_for_iso_codes([], lambda code: (90.0, True, code))
+        assert empty == {}
+        mock_pool.assert_not_called()
+
+        unmapped_only = fetch_loads_for_iso_codes(
+            [UNMAPPED_ISO_CODE, ""], lambda code: (90.0, True, code)
+        )
+        assert list(unmapped_only.keys()) == [UNMAPPED_ISO_CODE]
+        mock_pool.assert_not_called()
+
+        single = fetch_loads_for_iso_codes(
+            ["PJM", UNMAPPED_ISO_CODE, "PJM"],
+            lambda code: (91.5, True, f"Live EIA-930 ({code})"),
+        )
+        assert list(single.keys()) == ["PJM", UNMAPPED_ISO_CODE]
+        assert single["PJM"] == (91.5, True, "Live EIA-930 (PJM)")
+        mock_pool.assert_not_called()
+
+
+def test_fetch_loads_partial_outage_falls_back_cleanly():
+    """A failing balancing authority falls back to baseline while healthy regions stay live."""
+    mock_session = MagicMock()
+
+    def _side_effect(url: str, timeout: int = 10):
+        if "facets[respondent][][]=ERCO" in url:
+            raise requests.Timeout("timed out")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "response": {"data": [{"type": "D", "value": 85000}, {"type": "DF", "value": 100000}]}
+        }
+        return resp
+
+    mock_session.get.side_effect = _side_effect
+
+    loads = fetch_loads_for_iso_codes(
+        ["PJM", "ERCO", "MISO"],
+        lambda code: fetch_eia_region_load(code, api_key="TEST_KEY", session=mock_session),
+    )
+    assert list(loads.keys()) == ["PJM", "ERCO", "MISO"]
+    assert loads["PJM"] == (85.0, True, "Live EIA-930 (PJM)")
+    assert loads["MISO"] == (85.0, True, "Live EIA-930 (MISO)")
+    assert loads["ERCO"] == (
+        BASELINE_REGION_LOAD_PCT,
+        False,
+        "Baseline Fallback (ERCO, EIA-930 offline)",
+    )
+
+
+def test_create_eia_http_session_configures_pooled_adapters():
+    """create_eia_http_session mounts HTTPAdapters sized for the worker cap."""
+    session = create_eia_http_session()
+    try:
+        assert isinstance(session, requests.Session)
+        for prefix in ("https://", "http://"):
+            adapter = session.get_adapter(f"{prefix}api.eia.gov")
+            assert adapter._pool_connections >= DEFAULT_EIA_MAX_WORKERS
+            assert adapter._pool_maxsize >= DEFAULT_EIA_MAX_WORKERS
+    finally:
+        session.close()
+
+
+def test_get_or_fetch_iso_load_avoids_eager_fallback_calls():
+    """Cached ISO codes return immediately without invoking fetch_fn."""
+    iso_loads = {
+        "PJM": (93.2, True, "Live EIA-930 (PJM)"),
+        UNMAPPED_ISO_CODE: (
+            BASELINE_REGION_LOAD_PCT,
+            False,
+            f"Baseline Load ({UNMAPPED_ISO_NAME})",
+        ),
+    }
+    mock_fetch = MagicMock(return_value=(78.5, True, "Live EIA-930 (MISO)"))
+
+    # Cache hit for mapped code and unmapped code variants triggers zero calls
+    assert get_or_fetch_iso_load(iso_loads, "PJM", mock_fetch) == (
+        93.2,
+        True,
+        "Live EIA-930 (PJM)",
+    )
+    assert get_or_fetch_iso_load(iso_loads, UNMAPPED_ISO_CODE, mock_fetch)[0] == (
+        BASELINE_REGION_LOAD_PCT
+    )
+    assert get_or_fetch_iso_load(iso_loads, "", mock_fetch)[0] == BASELINE_REGION_LOAD_PCT
+    mock_fetch.assert_not_called()
+
+    # Cache miss invokes fetch_fn once and caches the result for subsequent lookups
+    assert get_or_fetch_iso_load(iso_loads, "MISO", mock_fetch) == (
+        78.5,
+        True,
+        "Live EIA-930 (MISO)",
+    )
+    assert get_or_fetch_iso_load(iso_loads, "MISO", mock_fetch) == (
+        78.5,
+        True,
+        "Live EIA-930 (MISO)",
+    )
+    mock_fetch.assert_called_once_with("MISO")
+
+
+def test_simulator_wires_pooled_session_and_lazy_iso_lookups():
+    """Regression check that simulator uses pooled session and no eager iso_loads.get defaults."""
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+
+    # fetch_real_time_grid_load must pass a pooled session to fetch_eia_region_load
+    assert "def _get_eia_http_session()" in source
+    assert "create_eia_http_session(" in source
+    assert "session=_get_eia_http_session()" in source
+
+    # Sidebar, telemetry summary, and site-detail lookups must not eagerly evaluate
+    # fetch_real_time_grid_load inside iso_loads.get(...)
+    assert "iso_loads.get(code, fetch_real_time_grid_load" not in source
+    assert "iso_loads.get(\n                site_iso_code, fetch_real_time_grid_load" not in source
+    assert source.count("get_or_fetch_iso_load(") >= 3
 
 
 def test_legend_and_tooltip_cover_all_required_elements():

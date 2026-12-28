@@ -246,6 +246,7 @@ from grid_domain import (
     CONTROL_SELECT_REGION,
     CONTROL_SHOW_ARCS,
     CONTROL_SHOW_TRANSMISSION,
+    DEFAULT_EIA_MAX_WORKERS,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
     HUB_HALO_RGBA,
@@ -267,11 +268,13 @@ from grid_domain import (
     classify_distance_tier,
     classify_stress_tier,
     compute_grid_stress,
+    create_eia_http_session,
     fetch_eia_region_load,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
     get_iso_for_point,
+    get_or_fetch_iso_load,
     is_unmapped_iso,
     resolve_site_iso,
     round_distance_columns,
@@ -1087,13 +1090,23 @@ def fetch_transmission_lines(polygon_geojson: str):
         trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
     return trans_df
 
+@st.cache_resource(show_spinner=False)
+def _get_eia_http_session() -> requests.Session:
+    """Return a shared pooled requests.Session for EIA-930 telemetry requests."""
+    return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
+
+
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     """Fetch and cache live EIA-930 regional load for a single balancing authority."""
     eia_key = _get_secret("EIA_API_KEY")
     if eia_key == "YOUR_EIA_API_KEY_HERE":
         eia_key = None
-    return fetch_eia_region_load(respondent=respondent, api_key=eia_key)
+    return fetch_eia_region_load(
+        respondent=respondent,
+        api_key=eia_key,
+        session=_get_eia_http_session(),
+    )
 
 def compute_zoom_for_bounds(
     bounds,
@@ -4133,7 +4146,9 @@ if show_chargers and not chargers_df.empty:
     st.sidebar.markdown("---")
     st.sidebar.markdown("⚡ **Active Balancing Authorities:**")
     for code, name in active_isos.items():
-        load_val, is_live, _ = iso_loads.get(code, fetch_real_time_grid_load(code))
+        load_val, is_live, _ = get_or_fetch_iso_load(
+            iso_loads, code, fetch_real_time_grid_load
+        )
         load_tag = format_load_display(load_val, is_live, code)
         st.sidebar.markdown(
             f"<span class='iso-badge'>{name} <code>{code}</code> · {load_tag}</span>",
@@ -4174,7 +4189,9 @@ if show_chargers and not chargers_df.empty:
 
     iso_summary_items = []
     for code, name in active_isos.items():
-        load_val, is_live, _ = iso_loads.get(code, fetch_real_time_grid_load(code))
+        load_val, is_live, _ = get_or_fetch_iso_load(
+            iso_loads, code, fetch_real_time_grid_load
+        )
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
@@ -5146,8 +5163,8 @@ else:
 
         site_load_display = selected_site.get("site_load_display")
         if not site_load_display:
-            load_val, is_live, _ = iso_loads.get(
-                site_iso_code, fetch_real_time_grid_load(site_iso_code)
+            load_val, is_live, _ = get_or_fetch_iso_load(
+                iso_loads, site_iso_code, fetch_real_time_grid_load
             )
             site_load_display = format_load_display(load_val, is_live, site_iso_code)
 
