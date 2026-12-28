@@ -9,6 +9,13 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from a11y_helpers import (
+    format_markdown_list,
+    inject_a11y_styles,
+    mount_live_region,
+    render_heading,
+    render_semantic_list,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -26,6 +33,11 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
+inject_a11y_styles()
+alert_live_region = mount_live_region("national-alert-status", politeness="assertive")
+kpi_live_region = mount_live_region("national-kpi-status", politeness="polite")
+briefing_live_region = mount_live_region("national-briefing-status", politeness="polite")
+capex_live_region = mount_live_region("national-capex-status", politeness="polite")
 
 # ---------------------------------------------------------
 # Database Connection (Securely via Streamlit Secrets)
@@ -132,24 +144,32 @@ st.sidebar.header("⚖️ Equity & Policy Filters")
 j40_filter = st.sidebar.checkbox("Isolate Justice40 DAC Sites", value=False, help="Filter candidate sites to Disadvantaged Communities.")
 
 with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
-    st.markdown("""
-    **The Visual Metaphor: Pillars vs. Glowing Pads**
-    *   **Neon Green Glowing Pads:** Represent existing active DC Fast-Charging hubs. They are rendered flat because they have a grid deficit of zero—they are the physical anchors of the current network.
-    *   **Extruded 3D Pillars:** Represent existing gas stations, acting as our candidate conversion sites. Why gas stations? They are the ultimate "brownfield" targets for EV infrastructure. They have fuel handling infrastructure, utilities, and brand presence.
+    render_heading("The Visual Metaphor: Pillars vs. Glowing Pads", level=3, visual_level="compact")
+    render_semantic_list([
+        "**Neon Green Glowing Pads:** Represent existing active DC Fast-Charging hubs. They are rendered flat because they have a grid deficit of zero—they are the physical anchors of the current network.",
+        '**Extruded 3D Pillars:** Represent existing gas stations, acting as our candidate conversion sites. Why gas stations? They are the ultimate "brownfield" targets for EV infrastructure. They have fuel handling infrastructure, utilities, and brand presence.',
+    ])
 
-    **Why a 2.0 Mile Threshold?**
-    In urban topologies, a 2-mile spatial gap is a structural barrier. For the 30%+ of residents in multi-unit dwellings (MUDs) who cannot charge at home, driving over 2 miles exclusively to "fuel up" is prohibitive.
+    render_heading("Why a 2.0 Mile Threshold?", level=3, visual_level="compact")
+    st.markdown(
+        'In urban topologies, a 2-mile spatial gap is a structural barrier. For the 30%+ of residents in multi-unit dwellings (MUDs) who cannot charge at home, driving over 2 miles exclusively to "fuel up" is prohibitive.'
+    )
 
-    **Grid Thermal Limits Explained:**
-    "Thermal Capacity" refers to the physical heat limit of local distribution wires. A standard 4-port 150kW DCFC station demands 600kW of instantaneous power. Forcing that load through an older feeder designed for 300kW peak creates thermal constraint violations.
+    render_heading("Grid Thermal Limits Explained", level=3, visual_level="compact")
+    st.markdown(
+        '"Thermal Capacity" refers to the physical heat limit of local distribution wires. A standard 4-port 150kW DCFC station demands 600kW of instantaneous power. Forcing that load through an older feeder designed for 300kW peak creates thermal constraint violations.'
+    )
 
-    **Justice40 Integration:**
-    The Justice40 Initiative mandates that 40% of federal clean energy investments flow to Disadvantaged Communities (DACs). Filtering by Justice40 isolates sites that are eligible for prioritized federal funding.
+    render_heading("Justice40 Integration", level=3, visual_level="compact")
+    st.markdown(
+        "The Justice40 Initiative mandates that 40% of federal clean energy investments flow to Disadvantaged Communities (DACs). Filtering by Justice40 isolates sites that are eligible for prioritized federal funding."
+    )
 
-    **National Grid Oversight Architecture:**
-    *   **Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with fully dynamic, un-capped spatial queries.
-    *   **Precise Coordinate Resolution:** Automatically identifies the exact governing balancing authority for each individual site based on latitude and longitude.
-    """)
+    render_heading("National Grid Oversight Architecture", level=3, visual_level="compact")
+    render_semantic_list([
+        "**Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with fully dynamic, un-capped spatial queries.",
+        "**Precise Coordinate Resolution:** Automatically identifies the exact governing balancing authority for each individual site based on latitude and longitude.",
+    ])
 
 st.sidebar.markdown("---")
 st.sidebar.header("📐 Spatial Parameters")
@@ -360,11 +380,17 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
         except Exception:
             pass
         st.error(f"Database Query Error: {e}")
+        alert_live_region.announce(f"Database query error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 if df.empty and chargers_df.empty:
-    st.warning("No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing.")
+    empty_msg = "No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing."
+    alert_live_region.announce(empty_msg)
+    st.warning(empty_msg)
     st.stop()
+
+alert_live_region.clear()
+is_stress_mode = "Transmission" in visual_mode
 
 # Enrich candidate data if present
 if not df.empty:
@@ -375,8 +401,6 @@ if not df.empty:
 
     if j40_filter:
         df = df[df["is_j40_dac"] == True]
-
-    is_stress_mode = "Transmission" in visual_mode
 
     if is_stress_mode:
         df["elevation"] = df["real_grid_stress"] * 25
@@ -428,51 +452,60 @@ if not chargers_df.empty:
 # Executive KPI Metrics
 # ---------------------------------------------------------
 col1, col2, col3, col4 = st.columns(4)
+col4_label = "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance"
+col4_value = f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
 col1.metric("Selected Brownfield Sites", f"{len(df):,}")
 col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
 col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
-col4.metric(
-    "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", 
-    f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
-)
+col4.metric(col4_label, col4_value)
 
 # ---------------------------------------------------------
 # Dynamic Telemetry & Kinetic Reach Briefing Panel
 # ---------------------------------------------------------
 st.markdown("---")
-st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
+render_heading("📡 Dynamic Telemetry & Kinetic Reach Briefing", level=2, visual_level=3)
 
 iso_names_str = ", ".join([label for _, label in region_governing_isos])
-filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
+kpi_live_region.announce(
+    f"KPIs updated for {iso_names_str}: {len(df):,} brownfield sites, "
+    f"{metric_val:,} {metric_label.lower()}, {len(chargers_df):,} active EV hubs, "
+    f"{col4_label.lower()} {col4_value}."
+)
+
+filter_actions = [f"**Governing Jurisdiction:** {iso_names_str}"]
 
 if layer_focus == "Comparative (Both Layers)":
-    filter_actions.append("• **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
+    filter_actions.append("**Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
 elif layer_focus == "Candidate Gas Station Retrofits Only":
-    filter_actions.append("• **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
+    filter_actions.append("**Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
 else:
-    filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
+    filter_actions.append("**Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
 
 if show_transmission:
-    filter_actions.append("• **GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
+    filter_actions.append("**GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
 
 if "Spatial" in visual_mode:
-    filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
+    filter_actions.append("**Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
 else:
-    filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
+    filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
 
 if j40_filter:
-    filter_actions.append("• **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
+    filter_actions.append("**Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
 else:
-    filter_actions.append("• **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
+    filter_actions.append("**Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
 
 if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-    filter_actions.append("• **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
+    filter_actions.append("**Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
 else:
-    filter_actions.append("• **Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
+    filter_actions.append("**Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
 
-filter_actions.append(f"• **Basemap:** {basemap_style} (powered by CARTO)")
+filter_actions.append(f"**Basemap:** {basemap_style} (powered by CARTO)")
 
-st.info("**Active Filter Telemetry Actions:**\n" + "\n".join(filter_actions))
+st.info(format_markdown_list(filter_actions, intro="**Active Filter Telemetry Actions:**"))
+briefing_live_region.announce(
+    f"Filter briefing updated for {iso_names_str}: {layer_focus}, {visual_mode}, "
+    f"Justice40 {'enabled' if j40_filter else 'disabled'}, basemap {basemap_style}."
+)
 st.markdown("---")
 
 # ---------------------------------------------------------
@@ -585,7 +618,7 @@ map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun
 # Dynamic Bottom Drawer: Site Due Diligence Dossier
 # ---------------------------------------------------------
 st.markdown("---")
-st.subheader("📋 Site Due Diligence Dossier")
+render_heading("📋 Site Due Diligence Dossier", level=2, visual_level=3)
 
 selected_site = None
 site_type = None
@@ -609,7 +642,7 @@ if selected_site:
     col_a, col_b, col_c = st.columns(3)
 
     with col_a:
-        st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
+        render_heading(selected_site.get('site_title', 'Unknown Site'), level=3)
         if site_type == "candidate":
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
             st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'No')}`")
@@ -624,11 +657,13 @@ if selected_site:
 
     with col_b:
         if site_type == "candidate":
-            st.markdown("#### ⚡ Local Grid Oversight")
-            st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
-            st.markdown(f"**Primary EIA-930 Load ({site_primary_code}):** `{live_region_load}%`")
-            st.markdown(f"**Composite Stress Score:** `{selected_site.get('real_grid_stress', 0.0)} / 150`")
-            st.markdown(f"• **Transmission Proximity:** `~{selected_site.get('trans_dist_miles', 0.0)} miles away`")
+            render_heading("⚡ Local Grid Oversight", level=4)
+            render_semantic_list([
+                f"**Governing Jurisdiction:** `{site_iso_str}`",
+                f"**Primary EIA-930 Load ({site_primary_code}):** `{live_region_load}%`",
+                f"**Composite Stress Score:** `{selected_site.get('real_grid_stress', 0.0)} / 150`",
+                f"**Transmission Proximity:** `~{selected_site.get('trans_dist_miles', 0.0)} miles away`",
+            ])
 
             score = selected_site.get('real_grid_stress', 0.0)
             if score >= 95.0:
@@ -638,13 +673,13 @@ if selected_site:
             else:
                 st.success("Prime Interconnection: High-voltage corridor stable and near capacity.")
         else:
-            st.markdown("#### ⚡ Operating Grid Anchor Telemetry")
+            render_heading("⚡ Operating Grid Anchor Telemetry", level=4)
             st.success("Active Load Verified: Fully operational DC Fast Charging hub.")
             st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
             st.markdown("**Grid Deficit:** `0.00 miles` (System Baseline Node)")
 
     with col_c:
-        st.markdown("#### ⚙️ Dynamic CAPEX Calculator")
+        render_heading("⚙️ Dynamic CAPEX Calculator", level=4)
         if site_type == "candidate":
             ports = st.number_input("Active Ports", min_value=2, max_value=20, value=4, step=2)
             power = st.selectbox("Power per Port", ["150kW", "350kW"])
@@ -680,10 +715,19 @@ if selected_site:
             st.markdown(f"🔌 **Make-Ready (Grid Mult: {mr_mult}x):** `${int(tot_mr):,}`")
             st.markdown(f"🔋 **DCFC Hardware:** `${int(tot_hw):,}`")
             st.markdown(f"💰 **Est. Total CAPEX:** **`${int(total_capex):,}`**")
+            capex_live_region.announce(
+                f"CAPEX updated for {selected_site.get('site_title', 'Unknown Site')} "
+                f"({ports} ports at {power}): peak load {total_mw:.2f} MW, "
+                f"estimated total CAPEX ${int(total_capex):,}."
+            )
         else:
             st.markdown("✅ **Grid Capacity:** Verified active load profile.")
             st.markdown("✅ **Site Permitting:** Complete and Operational.")
             st.markdown("✅ **Utility Interconnection:** Fully Energized.")
+            capex_live_region.announce(
+                f"Active charging hub selected: {selected_site.get('site_title', 'Unknown Site')}."
+            )
 
 else:
+    capex_live_region.clear()
     st.info("👆 Click any 3D pillar (candidate gas station) or green pad (active EV charger) on the map above to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
