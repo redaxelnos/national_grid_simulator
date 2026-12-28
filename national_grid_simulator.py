@@ -9,6 +9,12 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from a11y_controls import (
+    render_coordinate_boundary_form,
+    render_map_navigation_controls,
+    render_synced_selectbox,
+    sync_selection_from_map,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -94,8 +100,8 @@ if input_mode == "Select Region / ISO (Instant Scope)":
     map_zoom = 6
     st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
 else:
-    st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
-    if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
+    st.sidebar.markdown("Draw a polygon/rectangle on the map or use the **Keyboard & Coordinate Boundary Input** form below.")
+    if st.sidebar.button("🔄 Reset / Clear Custom Boundary", use_container_width=True):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()
@@ -166,8 +172,7 @@ style_map = {
     "Dark Matter": "darkmatter",
 }
 
-@st.cache_resource(show_spinner=False)
-def create_folium_map(style_key, center, zoom):
+def create_folium_map(style_key, center, zoom, boundary_geojson=None):
     carto_key = st.secrets.get("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
         f"https://basemaps.cartocdn.com/rastertiles/{style_map[style_key]}/{{z}}/{{x}}/{{y}}.png"
@@ -176,7 +181,7 @@ def create_folium_map(style_key, center, zoom):
 
     m = folium.Map(
         location=center,
-        zoom_start=zoom,
+        zoom_start=int(round(zoom)),
         tiles=carto_url,
         attr="&copy; CARTO"
     )
@@ -191,22 +196,76 @@ def create_folium_map(style_key, center, zoom):
             'rectangle': True
         }
     ).add_to(m)
+    if boundary_geojson:
+        folium.GeoJson(
+            boundary_geojson,
+            name="Active Custom Boundary",
+            style_function=lambda _: {
+                "fillColor": "#00ff88",
+                "color": "#00ff88",
+                "weight": 3,
+                "fillOpacity": 0.18,
+            },
+        ).add_to(m)
     return m
 
-m = create_folium_map(basemap_style, map_center, map_zoom)
+boundary_context_key = (
+    f"iso:{selected_iso_key}"
+    if input_mode == "Select Region / ISO (Instant Scope)"
+    else "custom_boundary"
+)
 
 map_container = st.container()
 with map_container:
     if input_mode == "Draw Custom Boundary (Manual Seam)":
+        form_polygon = render_coordinate_boundary_form(
+            state_key="custom_boundary_geojson",
+            source_key="custom_boundary_source",
+            map_key_prefix="boundary_map_view",
+        )
+        if form_polygon is not None:
+            active_polygon = form_polygon
+
+    boundary_lat, boundary_lon, boundary_zoom = render_map_navigation_controls(
+        key_prefix="boundary_map_view",
+        default_lat=map_center[0],
+        default_lon=map_center[1],
+        default_zoom=float(map_zoom),
+        context_key=boundary_context_key,
+        min_zoom=3.0,
+        max_zoom=15.0,
+        zoom_step=1.0,
+        label="Boundary Map Navigation (Keyboard & Single-Pointer)",
+    )
+
+    stored_boundary_geojson = (
+        st.session_state.get("custom_boundary_geojson")
+        if input_mode == "Draw Custom Boundary (Manual Seam)"
+        else None
+    )
+    m = create_folium_map(
+        basemap_style,
+        [boundary_lat, boundary_lon],
+        boundary_zoom,
+        boundary_geojson=stored_boundary_geojson,
+    )
+
+    if input_mode == "Draw Custom Boundary (Manual Seam)":
         draw_output = st_folium(m, width="100%", height=400, key=f"interactive_map_{basemap_style}")
         if draw_output and draw_output.get("last_active_drawing"):
-            geom_dict = draw_output["last_active_drawing"]["geometry"]
-            active_polygon = shape(geom_dict)
+            geom_dict = draw_output["last_active_drawing"].get("geometry")
+            if geom_dict:
+                draw_signature = json.dumps(geom_dict, sort_keys=True)
+                if draw_signature != st.session_state.get("custom_boundary_last_draw_json"):
+                    st.session_state["custom_boundary_last_draw_json"] = draw_signature
+                    st.session_state["custom_boundary_geojson"] = geom_dict
+                    st.session_state["custom_boundary_source"] = "draw"
+                    active_polygon = shape(geom_dict)
     else:
         st_folium(m, width="100%", height=400, key=f"static_iso_map_{basemap_style}")
 
 if not active_polygon:
-    st.info("👆 Select a regional ISO from the sidebar or draw a custom boundary on the map above to query PostGIS.")
+    st.info("👆 Select a regional ISO from the sidebar, draw a custom boundary on the map, or enter coordinates in the **Keyboard & Coordinate Boundary Input** form above to query PostGIS.")
     st.stop()
 
 # ---------------------------------------------------------
@@ -531,6 +590,7 @@ if show_candidates and not df.empty:
 if show_chargers and not chargers_df.empty:
     layer_hub_halo = pdk.Layer(
         "ScatterplotLayer",
+        id="charger_halo",
         data=chargers_df,
         get_position=["lon", "lat"],
         get_fill_color="color_halo",
@@ -539,6 +599,7 @@ if show_chargers and not chargers_df.empty:
     )
     layer_hub_core = pdk.Layer(
         "ColumnLayer",
+        id="charger_core",
         data=chargers_df,
         get_position=["lon", "lat"],
         get_elevation=40,
@@ -552,7 +613,19 @@ if show_chargers and not chargers_df.empty:
     layers.extend([layer_hub_halo, layer_hub_core])
 
 centroid = active_polygon.centroid
-view_state = pdk.ViewState(latitude=centroid.y, longitude=centroid.x, zoom=10 if input_mode == "Select Region / ISO (Instant Scope)" else 11, pitch=camera_pitch, bearing=camera_bearing)
+default_pdk_zoom = 10.0 if input_mode == "Select Region / ISO (Instant Scope)" else 11.0
+pdk_lat, pdk_lon, pdk_zoom = render_map_navigation_controls(
+    key_prefix="national_pydeck_view",
+    default_lat=centroid.y,
+    default_lon=centroid.x,
+    default_zoom=default_pdk_zoom,
+    context_key=polygon_str,
+    min_zoom=3.0,
+    max_zoom=16.0,
+    zoom_step=1.0,
+    label="3D Telemetry Map Navigation (Keyboard & Single-Pointer)",
+)
+view_state = pdk.ViewState(latitude=pdk_lat, longitude=pdk_lon, zoom=pdk_zoom, pitch=camera_pitch, bearing=camera_bearing)
 
 tooltip_html = (
     "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
@@ -582,22 +655,102 @@ r = pdk.Deck(
 map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
 
 # ---------------------------------------------------------
+# Synchronized Keyboard & Pointer Site Catalog
+# ---------------------------------------------------------
+site_catalog = {}
+site_labels = {}
+site_coords = {}
+
+if show_candidates and not df.empty:
+    for idx, row in df.reset_index(drop=True).iterrows():
+        sid = f"candidate:{idx}"
+        rec = row.to_dict()
+        lat_val = float(rec.get("source_lat", 0.0))
+        lon_val = float(rec.get("source_lon", 0.0))
+        site_catalog[sid] = ("candidate", rec)
+        site_labels[sid] = f"[Candidate] {rec.get('site_title', 'Candidate Site')} — {rec.get('status', 'Candidate')} ({lat_val:.4f}, {lon_val:.4f})"
+        site_coords[sid] = (lat_val, lon_val)
+
+if show_chargers and not chargers_df.empty:
+    for idx, row in chargers_df.reset_index(drop=True).iterrows():
+        sid = f"charger:{idx}"
+        rec = row.to_dict()
+        lat_val = float(rec.get("lat", 0.0))
+        lon_val = float(rec.get("lon", 0.0))
+        site_catalog[sid] = ("charger", rec)
+        site_labels[sid] = f"[Active Charger Hub] {rec.get('site_title', 'DCFC Hub')} — {rec.get('ports', 'N/A')} ports ({lat_val:.4f}, {lon_val:.4f})"
+        site_coords[sid] = (lat_val, lon_val)
+
+
+def _match_national_clicked_site_id(clicked_obj, expected_type):
+    title = clicked_obj.get("site_title")
+    c_lat = float(clicked_obj.get("source_lat", clicked_obj.get("lat", 0.0)))
+    c_lon = float(clicked_obj.get("source_lon", clicked_obj.get("lon", 0.0)))
+    best_id = None
+    best_dist = float("inf")
+    for sid, (stype, rec) in site_catalog.items():
+        if stype != expected_type:
+            continue
+        r_lat, r_lon = site_coords[sid]
+        dist = abs(r_lat - c_lat) + abs(r_lon - c_lon)
+        if rec.get("site_title") == title and dist < 1e-3:
+            return sid
+        if dist < best_dist:
+            best_dist = dist
+            best_id = sid
+    return best_id if best_dist < 1e-3 else None
+
+
+map_raw_site = None
+map_raw_type = None
+map_selected_id = None
+
+if map_selection and getattr(map_selection, "selection", None):
+    sel_objects = map_selection.selection.get("objects", {})
+    if sel_objects.get("candidate_sites"):
+        map_raw_site = sel_objects["candidate_sites"][0]
+        map_raw_type = "candidate"
+        map_selected_id = _match_national_clicked_site_id(map_raw_site, "candidate")
+    elif sel_objects.get("charger_core"):
+        map_raw_site = sel_objects["charger_core"][0]
+        map_raw_type = "charger"
+        map_selected_id = _match_national_clicked_site_id(map_raw_site, "charger")
+
+active_site_id = sync_selection_from_map(
+    state_prefix="national_site",
+    selector_key="national_site_selector",
+    map_selected_id=map_selected_id,
+    valid_ids=site_catalog.keys(),
+    allow_none=True,
+)
+
+# ---------------------------------------------------------
 # Dynamic Bottom Drawer: Site Due Diligence Dossier
 # ---------------------------------------------------------
 st.markdown("---")
 st.subheader("📋 Site Due Diligence Dossier")
 
+chosen_site_id = render_synced_selectbox(
+    label="⌨️ Site Selector (Search Candidate Sites & Active Charger Hubs)",
+    options=list(site_catalog.keys()),
+    format_func=lambda sid: site_labels.get(sid, str(sid)),
+    state_prefix="national_site",
+    selector_key="national_site_selector",
+    placeholder="Type to search or select any candidate site or active charger hub...",
+    help_text="Keyboard-accessible alternative to clicking 3D pillars or green pads on the map. Selecting a site updates the dossier and centers the map.",
+    center_lookup=site_coords,
+    map_key_prefix="national_pydeck_view",
+    focus_min_zoom=12.5,
+)
+
 selected_site = None
 site_type = None
-
-if map_selection and getattr(map_selection, "selection", None):
-    sel_objects = map_selection.selection.get("objects", {})
-    if sel_objects.get("candidate_sites"):
-        selected_site = sel_objects["candidate_sites"][0]
-        site_type = "candidate"
-    elif sel_objects.get("charger_core"):
-        selected_site = sel_objects["charger_core"][0]
-        site_type = "charger"
+effective_site_id = chosen_site_id or active_site_id
+if effective_site_id and effective_site_id in site_catalog:
+    site_type, selected_site = site_catalog[effective_site_id]
+elif map_raw_site is not None and st.session_state.get("national_site_source") != "selector":
+    selected_site = map_raw_site
+    site_type = map_raw_type
 
 if selected_site:
     site_lon = selected_site.get('source_lon', selected_site.get('lon', 0))
@@ -686,4 +839,4 @@ if selected_site:
             st.markdown("✅ **Utility Interconnection:** Fully Energized.")
 
 else:
-    st.info("👆 Click any 3D pillar (candidate gas station) or green pad (active EV charger) on the map above to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
+    st.info("👆 Click any 3D pillar (candidate gas station) or green pad (active EV charger) on the map above, or select a site from the keyboard-accessible **Site Selector**, to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
