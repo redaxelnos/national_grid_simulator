@@ -5,10 +5,17 @@ from folium.plugins import Draw
 from streamlit_folium import st_folium
 from shapely.geometry import shape, box, Point
 import pandas as pd
-import psycopg2
 import json
 import requests
 import numpy as np
+
+from db_pool import (
+    DB_POOL_MAXCONN,
+    DB_POOL_MINCONN,
+    MAX_QUERY_WORKERS,
+    create_connection_pool,
+    execute_regional_queries,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -28,11 +35,15 @@ st.markdown("""
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
 # ---------------------------------------------------------
-# Database Connection (Securely via Streamlit Secrets)
+# Database Connection Pool (Securely via Streamlit Secrets)
 # ---------------------------------------------------------
 @st.cache_resource
-def get_db_connection():
-    return psycopg2.connect(st.secrets["DATABASE_URL"])
+def get_db_pool():
+    return create_connection_pool(
+        st.secrets["DATABASE_URL"],
+        minconn=DB_POOL_MINCONN,
+        maxconn=DB_POOL_MAXCONN,
+    )
 
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
@@ -318,47 +329,17 @@ WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
-
-        if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
-            target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
-            target_chargers['lon'] = target_chargers['target_lon']
-            target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
-
-        trans_df = pd.DataFrame()
-        if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+        pool = get_db_pool()
+        df, chargers_df, trans_df = execute_regional_queries(
+            pool=pool,
+            candidates_query=candidates_query,
+            chargers_query=chargers_query,
+            transmission_query=transmission_query,
+            polygon_str=polygon_str,
+            show_transmission=show_transmission,
+            max_workers=MAX_QUERY_WORKERS,
+        )
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.error(f"Database Query Error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
