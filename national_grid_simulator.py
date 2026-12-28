@@ -3,9 +3,12 @@ import pydeck as pdk
 import folium
 from folium.plugins import Draw
 from streamlit_folium import st_folium
-from shapely.geometry import shape, box, Point
+from contextlib import contextmanager
+import math
+from shapely.geometry import shape, box, Point, Polygon, MultiPolygon
 import pandas as pd
 import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
 import json
 import requests
 import numpy as np
@@ -28,11 +31,43 @@ st.markdown("""
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
 # ---------------------------------------------------------
-# Database Connection (Securely via Streamlit Secrets)
+# Database Connection Pool (Securely via Streamlit Secrets)
 # ---------------------------------------------------------
+DB_STATEMENT_TIMEOUT_MS = 15000
+MAX_CANDIDATE_ROWS = 5000
+MAX_CHARGER_ROWS = 5000
+MAX_TRANSMISSION_ROWS = 2500
+
 @st.cache_resource
+def get_db_pool():
+    return ThreadedConnectionPool(
+        minconn=1,
+        maxconn=10,
+        dsn=st.secrets["DATABASE_URL"],
+        options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
+    )
+
+@contextmanager
 def get_db_connection():
-    return psycopg2.connect(st.secrets["DATABASE_URL"])
+    pool = get_db_pool()
+    conn = pool.getconn()
+    try:
+        yield conn
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        is_closed = bool(getattr(conn, "closed", False))
+        try:
+            pool.putconn(conn, close=is_closed)
+        except Exception:
+            try:
+                pool.putconn(conn, close=True)
+            except Exception:
+                pass
 
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
@@ -67,6 +102,122 @@ def get_iso_for_point(lon, lat):
     if not governing:
         return [("MISO", "MISO (Midwest ISO)")]
     return governing
+
+# ---------------------------------------------------------
+# Custom Drawn Polygon Validation Bounds
+# ---------------------------------------------------------
+CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)  # (min_lon, min_lat, max_lon, max_lat)
+MAX_CUSTOM_POLYGON_VERTICES = 500
+MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
+    (b[2] - b[0]) * (b[3] - b[1])
+    for b in (info["bounds"] for info in ISO_FOOTPRINTS.values())
+)
+
+
+def _validate_geojson_coordinates(geom_dict, max_vertices):
+    """Validate GeoJSON Polygon/MultiPolygon coordinate structure, finiteness, and vertex count before Shapely parsing."""
+    geom_type = geom_dict.get("type")
+    coords = geom_dict.get("coordinates")
+    if not isinstance(coords, (list, tuple)):
+        return None, "Drawn polygon coordinates are malformed."
+
+    polygons = [coords] if geom_type == "Polygon" else coords
+    total = 0
+    for poly in polygons:
+        if not isinstance(poly, (list, tuple)):
+            return None, "Drawn polygon coordinates are malformed."
+        for ring in poly:
+            if not isinstance(ring, (list, tuple)):
+                return None, "Drawn polygon coordinates are malformed."
+            total += len(ring)
+            if total > max_vertices:
+                return (
+                    None,
+                    f"Drawn polygon has too many vertices (maximum {max_vertices}). "
+                    "Please simplify your boundary.",
+                )
+            for coord in ring:
+                if not isinstance(coord, (list, tuple)) or len(coord) < 2:
+                    return None, "Drawn polygon coordinates are malformed."
+                x, y = coord[0], coord[1]
+                if (
+                    isinstance(x, bool)
+                    or isinstance(y, bool)
+                    or not isinstance(x, (int, float))
+                    or not isinstance(y, (int, float))
+                    or not (math.isfinite(x) and math.isfinite(y))
+                ):
+                    return None, "Drawn polygon contains non-finite coordinates."
+    return total, None
+
+
+def validate_custom_polygon(geom_dict):
+    """
+    Validate a user-drawn GeoJSON geometry before dispatching PostGIS queries.
+    Returns (shapely_geometry, None) on success or (None, reason_message) on failure.
+    """
+    if not isinstance(geom_dict, dict):
+        return None, "Drawn geometry is missing or malformed."
+
+    geom_type = geom_dict.get("type")
+    if geom_type not in ("Polygon", "MultiPolygon"):
+        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom_type}')."
+
+    _, precheck_err = _validate_geojson_coordinates(geom_dict, MAX_CUSTOM_POLYGON_VERTICES)
+    if precheck_err:
+        return None, precheck_err
+
+    try:
+        geom = shape(geom_dict)
+    except Exception:
+        return None, "Could not parse drawn geometry into a valid polygon."
+
+    if not isinstance(geom, (Polygon, MultiPolygon)):
+        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom.geom_type}')."
+
+    if geom.is_empty:
+        return None, "Drawn polygon is empty. Please draw a closed area on the map."
+
+    polygons = [geom] if isinstance(geom, Polygon) else list(geom.geoms)
+    vertex_count = 0
+    for poly in polygons:
+        rings = [poly.exterior, *poly.interiors]
+        for ring in rings:
+            coords = list(ring.coords)
+            vertex_count += len(coords)
+            if vertex_count > MAX_CUSTOM_POLYGON_VERTICES:
+                return (
+                    None,
+                    f"Drawn polygon has too many vertices (maximum {MAX_CUSTOM_POLYGON_VERTICES}). "
+                    "Please simplify your boundary.",
+                )
+            for coord in coords:
+                if len(coord) < 2 or not (math.isfinite(coord[0]) and math.isfinite(coord[1])):
+                    return None, "Drawn polygon contains non-finite coordinates."
+
+    if not geom.is_valid:
+        return None, "Drawn polygon is invalid or self-intersecting. Please draw a simple closed boundary."
+
+    if geom.area <= 0:
+        return None, "Drawn polygon must enclose a non-zero area."
+
+    minx, miny, maxx, maxy = geom.bounds
+    conus_minx, conus_miny, conus_maxx, conus_maxy = CONUS_BOUNDS
+    if minx < conus_minx or miny < conus_miny or maxx > conus_maxx or maxy > conus_maxy:
+        return (
+            None,
+            "Drawn polygon extends outside the continental U.S. service area "
+            f"(lon {conus_minx} to {conus_maxx}, lat {conus_miny} to {conus_maxy}).",
+        )
+
+    if geom.area > MAX_CUSTOM_POLYGON_AREA_DEG2:
+        return (
+            None,
+            f"Drawn polygon area ({geom.area:.1f} deg²) exceeds the maximum allowed "
+            f"({MAX_CUSTOM_POLYGON_AREA_DEG2:.1f} deg²). Please draw a smaller region or select a preset ISO.",
+        )
+
+    return geom, None
 
 # ---------------------------------------------------------
 # Sidebar Spatial & Visual Controls
@@ -200,8 +351,12 @@ with map_container:
     if input_mode == "Draw Custom Boundary (Manual Seam)":
         draw_output = st_folium(m, width="100%", height=400, key=f"interactive_map_{basemap_style}")
         if draw_output and draw_output.get("last_active_drawing"):
-            geom_dict = draw_output["last_active_drawing"]["geometry"]
-            active_polygon = shape(geom_dict)
+            geom_dict = draw_output["last_active_drawing"].get("geometry")
+            validated_polygon, validation_error = validate_custom_polygon(geom_dict)
+            if validation_error:
+                st.warning(f"⚠️ Invalid custom boundary: {validation_error}")
+                st.stop()
+            active_polygon = validated_polygon
     else:
         st_folium(m, width="100%", height=400, key=f"static_iso_map_{basemap_style}")
 
@@ -255,7 +410,7 @@ def fetch_real_time_grid_load(respondent):
 live_region_load = fetch_real_time_grid_load(primary_iso_code)
 
 # ---------------------------------------------------------
-# Direct PostGIS Spatial Queries (Unlimited & Dynamic)
+# Direct PostGIS Spatial Queries (Bounded & Timed)
 # ---------------------------------------------------------
 polygon_str = json.dumps(active_polygon.__geo_interface__)
 
@@ -267,6 +422,7 @@ regional_candidates AS (
     SELECT fuel_stations.site_name, fuel_stations.geom AS geom 
     FROM fuel_stations, input_poly
     WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
+    LIMIT %s
 )
 SELECT 
     c.site_name,
@@ -289,7 +445,8 @@ CROSS JOIN LATERAL (
     FROM transmission_lines t_sub 
     ORDER BY c.geom <-> t_sub.geometry 
     LIMIT 1
-) t;
+) t
+LIMIT %s;
 """
 
 chargers_query = """
@@ -302,7 +459,8 @@ SELECT
     ST_X(ev_chargers.geom) AS lon,
     ST_Y(ev_chargers.geom) AS lat
 FROM ev_chargers, input_poly
-WHERE ST_Intersects(ev_chargers.geom, input_poly.geom);
+WHERE ST_Intersects(ev_chargers.geom, input_poly.geom)
+LIMIT %s;
 """
 
 transmission_query = """
@@ -313,54 +471,78 @@ SELECT
     COALESCE("VOLTAGE", 0) AS voltage,
     ST_AsGeoJSON(transmission_lines.geometry) AS geojson
 FROM transmission_lines, input_poly
-WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
+WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom)
+LIMIT %s;
 """
 
-with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
+truncated_layers = []
+
+with st.spinner("Querying regional PostGIS spatial engine..."):
     try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+        with get_db_connection() as conn:
+            df = pd.read_sql(
+                candidates_query,
+                conn,
+                params=(polygon_str, MAX_CANDIDATE_ROWS + 1, MAX_CANDIDATE_ROWS + 1),
+            )
+            if len(df) > MAX_CANDIDATE_ROWS:
+                truncated_layers.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
+                df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
 
-        if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
-            target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
-            target_chargers['lon'] = target_chargers['target_lon']
-            target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+            chargers_df = pd.read_sql(
+                chargers_query,
+                conn,
+                params=(polygon_str, MAX_CHARGER_ROWS + 1),
+            )
+            if len(chargers_df) > MAX_CHARGER_ROWS:
+                truncated_layers.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
+                chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
 
-        trans_df = pd.DataFrame()
-        if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+            if not df.empty:
+                target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+                target_chargers['station_name'] = target_chargers['nearest_charger']
+                target_chargers['ports'] = 4
+                target_chargers['lon'] = target_chargers['target_lon']
+                target_chargers['lat'] = target_chargers['target_lat']
+                chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+
+            trans_df = pd.DataFrame()
+            if show_transmission:
+                with conn.cursor() as cur:
+                    cur.execute(transmission_query, (polygon_str, MAX_TRANSMISSION_ROWS + 1))
+                    rows = cur.fetchall()
+                if len(rows) > MAX_TRANSMISSION_ROWS:
+                    truncated_layers.append(f"transmission lines (capped at {MAX_TRANSMISSION_ROWS:,})")
+                    rows = rows[:MAX_TRANSMISSION_ROWS]
+                paths = []
+                for row in rows:
+                    voltage = row[0]
+                    geojson_str = row[1]
+                    if geojson_str:
+                        geom_dict = json.loads(geojson_str)
+                        coords = geom_dict.get("coordinates", [])
+                        if geom_dict.get("type") == "LineString":
+                            paths.append({"path": coords, "voltage": voltage})
+                        elif geom_dict.get("type") == "MultiLineString":
+                            for line_coords in coords:
+                                paths.append({"path": line_coords, "voltage": voltage})
+                trans_df = pd.DataFrame(paths)
+                if not trans_df.empty:
+                    def get_voltage_color(v):
+                        if v >= 500: return [255, 0, 128, 200]
+                        elif v >= 230: return [255, 140, 0, 200]
+                        else: return [0, 229, 255, 160]
+                    trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.error(f"Database Query Error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+if truncated_layers:
+    st.warning(
+        "⚠️ Results were truncated to protect database and browser performance: "
+        + ", ".join(truncated_layers)
+        + ". Draw a smaller custom boundary for full regional detail."
+    )
 
 if df.empty and chargers_df.empty:
     st.warning("No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing.")
