@@ -1508,6 +1508,44 @@ STYLE_MAP = {
     "Dark Matter": "darkmatter",
 }
 
+def get_tile_proxy_url():
+    try:
+        proxy_url = st.secrets.get("TILE_PROXY_URL", "")
+    except Exception:
+        return None
+    proxy_url = str(proxy_url).strip() if proxy_url else ""
+    return proxy_url or None
+
+@st.cache_resource(show_spinner=False)
+def create_folium_map(style_key, center, zoom, tile_proxy_url=None):
+    style_slug = style_map.get(style_key, "voyager")
+    if tile_proxy_url:
+        tile_url = tile_proxy_url.replace("{style}", style_slug)
+    else:
+        tile_url = (
+            f"https://basemaps.cartocdn.com/rastertiles/{style_slug}/{{z}}/{{x}}/{{y}}.png"
+        )
+
+    try:
+        if "://" in tile_url:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom,
+                tiles=tile_url,
+                attr="&copy; CARTO"
+            )
+        else:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom,
+                tiles=tile_url
+            )
+    except Exception:
+        m = folium.Map(
+            location=center,
+            zoom_start=zoom,
+            tiles="OpenStreetMap"
+        )
 def create_folium_map(style_key, center, zoom, boundary_geojson=None):
 PDK_STYLE_MAP = {
     "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
@@ -1568,6 +1606,7 @@ def create_folium_map(
         ).add_to(m)
     return m
 
+m = create_folium_map(basemap_style, map_center, map_zoom, tile_proxy_url=get_tile_proxy_url())
 boundary_context_key = (
     f"iso:{selected_iso_key}"
     if input_mode == "Select Region / ISO (Instant Scope)"
