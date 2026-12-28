@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
+import national_grid_simulator as ngs
 from grid_domain import (
     ARCHITECTURE_MODULAR,
     ARCHITECTURE_PREFAB,
@@ -20,43 +16,46 @@ from grid_domain import (
     calculate_capex,
     compute_grid_stress,
 )
-import national_grid_simulator as ngs
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_multi_iso_border_selection_binds_per_site_iso_and_load():
     """Sites in a border polygon spanning PJM, MISO, and an unmapped region get their own ISO & load."""
-    raw_df = pd.DataFrame([
-        {
-            "site_name": "Pittsburgh Station (PJM)",
-            "source_lon": -79.9959,
-            "source_lat": 40.4406,
-            "nearest_charger": "Pgh Hub",
-            "target_lon": -79.99,
-            "target_lat": 40.44,
-            "dist_miles": 1.234567891234,
-            "trans_dist_miles": 0.987654321,
-        },
-        {
-            "site_name": "Indianapolis Station (MISO)",
-            "source_lon": -86.1581,
-            "source_lat": 39.7684,
-            "nearest_charger": "Indy Hub",
-            "target_lon": -86.15,
-            "target_lat": 39.77,
-            "dist_miles": 2.456789123456,
-            "trans_dist_miles": 2.111111111,
-        },
-        {
-            "site_name": "Denver Station (Unmapped)",
-            "source_lon": -104.9903,
-            "source_lat": 39.7392,
-            "nearest_charger": "Denver Hub",
-            "target_lon": -104.99,
-            "target_lat": 39.74,
-            "dist_miles": 0.555555555555,
-            "trans_dist_miles": 1.500000001,
-        },
-    ])
+    raw_df = pd.DataFrame(
+        [
+            {
+                "site_name": "Pittsburgh Station (PJM)",
+                "source_lon": -79.9959,
+                "source_lat": 40.4406,
+                "nearest_charger": "Pgh Hub",
+                "target_lon": -79.99,
+                "target_lat": 40.44,
+                "dist_miles": 1.234567891234,
+                "trans_dist_miles": 0.987654321,
+            },
+            {
+                "site_name": "Indianapolis Station (MISO)",
+                "source_lon": -86.1581,
+                "source_lat": 39.7684,
+                "nearest_charger": "Indy Hub",
+                "target_lon": -86.15,
+                "target_lat": 39.77,
+                "dist_miles": 2.456789123456,
+                "trans_dist_miles": 2.111111111,
+            },
+            {
+                "site_name": "Denver Station (Unmapped)",
+                "source_lon": -104.9903,
+                "source_lat": 39.7392,
+                "nearest_charger": "Denver Hub",
+                "target_lon": -104.99,
+                "target_lat": 39.74,
+                "dist_miles": 0.555555555555,
+                "trans_dist_miles": 1.500000001,
+            },
+        ]
+    )
 
     fetched_codes = []
 
