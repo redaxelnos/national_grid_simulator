@@ -1,5 +1,6 @@
 # Nationwide EV Grid Command & Kinetic Reach Simulator
 
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
 ![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B.svg)
 
@@ -15,6 +16,10 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 - **Dynamic PostGIS Spatial Queries:** Computes nearest DCFC hub distances, nearest high-voltage transmission line proximity, and Justice40 Disadvantaged Community overlays.
 - **3D Kinetic Reach & CAPEX Dossier:** Extruded PyDeck 3D pillars, kinetic deficit arcs, and an interactive site due diligence and CAPEX calculator.
 
+## Live Demo
+
+Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a production deployment URL is verified, set it as the repository's GitHub `homepageUrl`.
+
 ## Repository Contents
 
 | Path | Description |
@@ -23,6 +28,9 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 | `requirements.txt` | Pinned Python package dependencies (including `numpy`). |
 | `.streamlit/config.toml` | Streamlit server limits and shared dark theme tokens. |
 | `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `CARTO_API_KEY`). |
+| `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
+| `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
+| `.github/workflows/` | CI linting/import verification (`ci.yml`) and weekly/manual data refresh (`data-refresh.yml`). |
 | `tests/` | Automated unit tests (`pytest`). |
 
 ## Local Setup & Running
@@ -36,7 +44,7 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 ```bash
 git clone https://github.com/redaxelnos/national_grid_simulator.git
 cd national_grid_simulator
-python3 -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -55,7 +63,7 @@ Supported keys in `.streamlit/secrets.toml` (or matching environment variables):
 | `DATABASE_URL` | Required for PostGIS queries | PostgreSQL / Supabase PostGIS connection URI hosting `fuel_stations`, `ev_chargers`, and `transmission_lines`. If missing or unreachable, the app renders a plain-language setup banner with a Retry action. |
 | `EIA_API_KEY` | Recommended | Queries live hourly regional demand/forecast from the EIA-930 v2 API. If missing or unreachable, the app displays a visible fallback badge and uses the `85.0%` baseline estimate. |
 | `NREL_API_KEY` | Optional | Reserved for live NREL Alternative Fuel Stations API lookups when extending offline/live charger feeds. |
-| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key for the Folium boundary selector. |
+| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key (`voyager`, `positron`, `darkmatter`) for the Folium boundary selector. |
 
 ### Run the Application
 ```bash
@@ -66,3 +74,17 @@ streamlit run national_grid_simulator.py
 ```bash
 pytest
 ```
+
+## Data Sources & Freshness
+
+| Source | Type | Upstream Endpoint / Store |
+| --- | --- | --- |
+| U.S. EIA-930 Hourly Grid Monitor | Live REST API | `https://api.eia.gov/v2/electricity/rto/region-data/data/` |
+| CARTO Basemaps | Live Raster Tiles | `https://basemaps.cartocdn.com/rastertiles/` |
+| Nationwide Infrastructure & Transmission Lines | Live PostGIS Database | Configured via `DATABASE_URL` |
+
+Automated endpoint verification runs weekly (and manually via `workflow_dispatch`) in `.github/workflows/data-refresh.yml`, recording source status, timestamps, and verified counts in [`data_manifest.json`](data_manifest.json).
+
+## License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
