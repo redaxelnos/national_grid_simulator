@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
+import numpy as np
 import requests
+import shapely
 from requests.adapters import HTTPAdapter
+from shapely import STRtree
 from shapely.geometry import Point, Polygon
 
 logger = logging.getLogger(__name__)
@@ -26,6 +30,7 @@ def _build_region(
     center: tuple[float, float],
 ) -> dict[str, Any]:
     polygon = Polygon(coords)
+    shapely.prepare(polygon)
     return {
         "name": name,
         "code": code,
@@ -227,6 +232,54 @@ ISO_FOOTPRINTS: dict[str, dict[str, Any]] = {
 }
 
 
+_UNMAPPED_ISO: tuple[str, str] = (UNMAPPED_ISO_CODE, UNMAPPED_ISO_NAME)
+_ISO_POLYGONS: tuple[Polygon, ...] = tuple(data["polygon"] for data in ISO_FOOTPRINTS.values())
+_ISO_CODES: tuple[str, ...] = tuple(data["code"] for data in ISO_FOOTPRINTS.values())
+_ISO_NAMES: tuple[str, ...] = tuple(data["name"] for data in ISO_FOOTPRINTS.values())
+_ISO_PAIRS: tuple[tuple[str, str], ...] = tuple(zip(_ISO_CODES, _ISO_NAMES, strict=True))
+_NUM_ISO_POLYGONS = len(_ISO_POLYGONS)
+_ISO_TREE = STRtree(_ISO_POLYGONS)
+_ISO_ENTRIES: tuple[tuple[float, float, float, float, Polygon, tuple[str, str]], ...] = tuple(
+    (
+        data["bounds"][0],
+        data["bounds"][1],
+        data["bounds"][2],
+        data["bounds"][3],
+        data["polygon"],
+        (data["code"], data["name"]),
+    )
+    for data in ISO_FOOTPRINTS.values()
+)
+_ALL_MIN_X = min(entry[0] for entry in _ISO_ENTRIES)
+_ALL_MIN_Y = min(entry[1] for entry in _ISO_ENTRIES)
+_ALL_MAX_X = max(entry[2] for entry in _ISO_ENTRIES)
+_ALL_MAX_Y = max(entry[3] for entry in _ISO_ENTRIES)
+
+
+def _to_float_or_nan(value: Any) -> float:
+    """Convert a single coordinate value to float, returning NaN on non-numeric inputs."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
+    """Convert an iterable of coordinates into a 1D float64 array without raising on bad entries."""
+    seq = (
+        values
+        if isinstance(values, (np.ndarray, list, tuple)) or hasattr(values, "__array__")
+        else list(values)
+    )
+    try:
+        arr = np.asarray(seq, dtype=np.float64)
+    except (TypeError, ValueError):
+        arr = np.fromiter((_to_float_or_nan(v) for v in seq), dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError("Coordinate sequences must be one-dimensional.")
+    return arr
+
+
 def is_unmapped_iso(iso_code: str | None) -> bool:
     """Return True if the balancing authority code represents an unmapped area."""
     return not iso_code or str(iso_code).upper() == UNMAPPED_ISO_CODE
@@ -239,15 +292,81 @@ def resolve_site_iso(lon: float, lat: float) -> tuple[str, str]:
     mapped balancing authority polygons instead of silently assigning MISO.
     """
     try:
-        pt = Point(float(lon), float(lat))
+        x = float(lon)
+        y = float(lat)
     except (TypeError, ValueError):
-        return (UNMAPPED_ISO_CODE, UNMAPPED_ISO_NAME)
+        return _UNMAPPED_ISO
 
-    for data in ISO_FOOTPRINTS.values():
-        if data["polygon"].covers(pt):
-            return (data["code"], data["name"])
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return _UNMAPPED_ISO
 
-    return (UNMAPPED_ISO_CODE, UNMAPPED_ISO_NAME)
+    if not (_ALL_MIN_X <= x <= _ALL_MAX_X and _ALL_MIN_Y <= y <= _ALL_MAX_Y):
+        return _UNMAPPED_ISO
+
+    pt: Point | None = None
+    for minx, miny, maxx, maxy, polygon, pair in _ISO_ENTRIES:
+        if minx <= x <= maxx and miny <= y <= maxy:
+            if pt is None:
+                pt = Point(x, y)
+            if polygon.covers(pt):
+                return pair
+
+    return _UNMAPPED_ISO
+
+
+def resolve_site_isos(lons: Iterable[Any], lats: Iterable[Any]) -> list[tuple[str, str]]:
+    """Vectorized batch lookup resolving sequences of (lon, lat) to balancing authorities.
+
+    Uses ``shapely.points`` and the module-level prepared ``STRtree`` spatial index
+    with ``predicate="covered_by"`` (equivalent to ``polygon.covers(point)``).
+    Preserves deterministic first-match ordering in ``ISO_FOOTPRINTS`` order on shared
+    boundaries and returns ``(UNMAPPED_ISO_CODE, UNMAPPED_ISO_NAME)`` for missing,
+    non-finite, non-numeric, or outside coordinates.
+    """
+    lon_arr = _coerce_coordinate_array(lons)
+    lat_arr = _coerce_coordinate_array(lats)
+    if len(lon_arr) != len(lat_arr):
+        raise ValueError(
+            f"lons and lats must have the same length (got {len(lon_arr)} and {len(lat_arr)})"
+        )
+
+    count = len(lon_arr)
+    if count == 0:
+        return []
+
+    results: list[tuple[str, str]] = [_UNMAPPED_ISO] * count
+    valid_mask = np.isfinite(lon_arr) & np.isfinite(lat_arr)
+    if not np.any(valid_mask):
+        return results
+
+    if np.all(valid_mask):
+        valid_indices: np.ndarray | None = None
+        query_lons = lon_arr
+        query_lats = lat_arr
+    else:
+        valid_indices = np.flatnonzero(valid_mask)
+        query_lons = lon_arr[valid_indices]
+        query_lats = lat_arr[valid_indices]
+
+    pts = shapely.points(query_lons, query_lats)
+    pt_indices, poly_indices = _ISO_TREE.query(pts, predicate="covered_by")
+    if len(pt_indices) == 0:
+        return results
+
+    best_poly = np.full(len(query_lons), _NUM_ISO_POLYGONS, dtype=np.intp)
+    np.minimum.at(best_poly, pt_indices, poly_indices)
+    matched = np.flatnonzero(best_poly < _NUM_ISO_POLYGONS)
+
+    if valid_indices is None:
+        for pt_idx, poly_idx in zip(matched.tolist(), best_poly[matched].tolist(), strict=True):
+            results[pt_idx] = _ISO_PAIRS[poly_idx]
+    else:
+        for orig_idx, poly_idx in zip(
+            valid_indices[matched].tolist(), best_poly[matched].tolist(), strict=True
+        ):
+            results[orig_idx] = _ISO_PAIRS[poly_idx]
+
+    return results
 
 
 def get_iso_for_point(lon: float, lat: float) -> list[tuple[str, str]]:
