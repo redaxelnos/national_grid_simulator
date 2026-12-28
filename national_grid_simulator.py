@@ -14,6 +14,11 @@ import psycopg2
 import pydeck as pdk
 import requests
 import numpy as np
+from ui_theme import (
+    build_national_tooltip_html,
+    get_pydeck_tooltip_style,
+    inject_accessible_theme,
+)
 from a11y_helpers import (
     format_markdown_list,
     inject_a11y_styles,
@@ -105,6 +110,7 @@ def format_ports_display(ports_val) -> str:
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
+inject_accessible_theme(include_iso_badge=True)
 st.markdown("""
 <style>
     div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
@@ -3214,6 +3220,14 @@ pdk_lat, pdk_lon, pdk_zoom = render_map_navigation_controls(
 )
 view_state = pdk.ViewState(latitude=pdk_lat, longitude=pdk_lon, zoom=pdk_zoom, pitch=camera_pitch, bearing=camera_bearing)
 
+tooltip_html = build_national_tooltip_html(iso_names_str, primary_iso_code, live_region_load)
+
+r = pdk.Deck(
+    map_style="dark",
+    layers=layers,
+    initial_view_state=view_state,
+    tooltip={"html": tooltip_html, "style": get_pydeck_tooltip_style()}
+)
 tooltip_html = (
     "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
     "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
