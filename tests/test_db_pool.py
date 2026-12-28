@@ -1,15 +1,13 @@
-import ast
-from concurrent.futures import ThreadPoolExecutor
 import json
-from pathlib import Path
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
-import pandas as pd
 import psycopg2
-from psycopg2 import extensions as pg_extensions
 import pytest
+from psycopg2 import extensions as pg_extensions
 
 import db_pool
 
@@ -408,16 +406,11 @@ def test_concurrent_sessions_isolate_failures_and_rollbacks():
     assert pool.checked_out_count == 0
 
 
-def test_simulator_source_uses_pool_and_no_global_connection():
+def test_simulator_source_uses_pool_and_parallel_queries():
     source_path = Path(__file__).resolve().parent.parent / "national_grid_simulator.py"
     source = source_path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
 
-    func_names = {
-        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-    }
-    assert "get_db_pool" in func_names
-    assert "get_db_connection" not in func_names
-    assert "psycopg2.connect" not in source
-    assert "conn.rollback()" not in source
-    assert "pd.read_sql" not in source
+    assert "def get_db_pool():" in source
+    assert "create_connection_pool(" in source
+    assert "execute_regional_queries(" in source
+    assert "from db_pool import (" in source

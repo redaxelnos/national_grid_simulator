@@ -1,6 +1,6 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import json
 
 import pandas as pd
 import psycopg2
@@ -34,7 +34,7 @@ def _is_connection_healthy(conn) -> bool:
         ):
             conn.rollback()
         return getattr(conn, "closed", 0) == 0
-    except Exception:
+    except (psycopg2.Error, OSError, AttributeError):
         return False
 
 
@@ -66,7 +66,7 @@ def db_connection(pool: ThreadedConnectionPool):
         else:
             try:
                 conn.rollback()
-            except Exception:
+            except (psycopg2.Error, OSError):
                 discard = True
         raise
     else:
@@ -77,7 +77,7 @@ def db_connection(pool: ThreadedConnectionPool):
         ):
             try:
                 conn.rollback()
-            except Exception:
+            except (psycopg2.Error, OSError):
                 discard = True
     finally:
         if conn is not None:
@@ -115,8 +115,7 @@ def parse_transmission_rows(rows) -> pd.DataFrame:
             if geom_dict.get("type") == "LineString":
                 paths.append({"path": coords, "voltage": voltage})
             elif geom_dict.get("type") == "MultiLineString":
-                for line_coords in coords:
-                    paths.append({"path": line_coords, "voltage": voltage})
+                paths.extend({"path": line_coords, "voltage": voltage} for line_coords in coords)
     trans_df = pd.DataFrame(paths)
     if not trans_df.empty:
         trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
@@ -138,13 +137,15 @@ def merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Dat
     """Merge nearest target chargers from candidate sites into the active chargers DataFrame."""
     if df.empty:
         return chargers_df
-    target_chargers = (
-        df[["nearest_charger", "target_lon", "target_lat"]]
-        .drop_duplicates(subset=["target_lon", "target_lat"])
-        .copy()
-    )
+    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+    if "nearest_charger_ports" in df.columns:
+        target_cols.append("nearest_charger_ports")
+    target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
     target_chargers["station_name"] = target_chargers["nearest_charger"]
-    target_chargers["ports"] = 4
+    if "nearest_charger_ports" in target_chargers.columns:
+        target_chargers["ports"] = target_chargers["nearest_charger_ports"]
+    else:
+        target_chargers["ports"] = 4
     target_chargers["lon"] = target_chargers["target_lon"]
     target_chargers["lat"] = target_chargers["target_lat"]
     return pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
@@ -164,16 +165,10 @@ def execute_regional_queries(
     bounded_workers = min(max_workers, 3 if show_transmission else 2)
 
     with ThreadPoolExecutor(max_workers=bounded_workers) as executor:
-        candidates_future = executor.submit(
-            fetch_dataframe, pool, candidates_query, params
-        )
-        chargers_future = executor.submit(
-            fetch_dataframe, pool, chargers_query, params
-        )
+        candidates_future = executor.submit(fetch_dataframe, pool, candidates_query, params)
+        chargers_future = executor.submit(fetch_dataframe, pool, chargers_query, params)
         transmission_future = (
-            executor.submit(
-                fetch_transmission_dataframe, pool, transmission_query, params
-            )
+            executor.submit(fetch_transmission_dataframe, pool, transmission_query, params)
             if show_transmission
             else None
         )
@@ -181,9 +176,7 @@ def execute_regional_queries(
         df = candidates_future.result()
         chargers_df = chargers_future.result()
         trans_df = (
-            transmission_future.result()
-            if transmission_future is not None
-            else pd.DataFrame()
+            transmission_future.result() if transmission_future is not None else pd.DataFrame()
         )
 
     chargers_df = merge_target_chargers(df, chargers_df)
