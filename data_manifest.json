@@ -1,0 +1,31 @@
+{
+  "repository": "redaxelnos/national_grid_simulator",
+  "generated_at": "2026-12-28T16:50:12.224872+00:00",
+  "sources_checked": 3,
+  "sources_healthy": 1,
+  "datasets": [
+    {
+      "source": "carto_basemap_tiles",
+      "url": "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png",
+      "checked_at": "2026-12-28T16:50:12.110126+00:00",
+      "status": "ok",
+      "record_count": 3,
+      "http_status": 200
+    },
+    {
+      "source": "eia_930_hourly_grid_load",
+      "url": "https://api.eia.gov/v2/electricity/rto/region-data/data/",
+      "checked_at": "2026-12-28T16:50:12.224823+00:00",
+      "status": "skipped_missing_secret",
+      "record_count": null,
+      "note": "Set EIA_API_KEY secret to validate live EIA-930 hourly records."
+    },
+    {
+      "source": "supabase_postgis_transmission_lines",
+      "checked_at": "2026-12-28T16:50:12.224861+00:00",
+      "status": "skipped_missing_secret",
+      "record_count": null,
+      "note": "Set DATABASE_URL secret to verify PostGIS transmission_lines row counts."
+    }
+  ]
+}
