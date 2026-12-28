@@ -17,6 +17,8 @@ from __future__ import annotations
 #   - accent_primary (#58a6ff): 7.49:1 /  6.85:1 (passes G18 >= 4.5:1)
 #   - accent_soft (#a5d6ff):  12.31:1 / 11.25:1 (passes G18 >= 4.5:1)
 #   - badge_fg (#58a6ff) on badge_bg (#1f2937): 5.81:1 (passes G18 >= 4.5:1)
+#   - fallback_badge_fg (#f5c542) on fallback_badge_bg (#3b2e13): 8.16:1 (passes G18 >= 4.5:1)
+#   - live_badge_fg (#3fb950) on live_badge_bg (#133124): 5.54:1 (passes G18 >= 4.5:1)
 #   - focus_ring (#58a6ff) on focus_offset (#0d1117): 7.49:1 (passes C40 >= 3.0:1)
 THEME_TOKENS: dict[str, str] = {
     "bg_primary": "#0d1117",
@@ -30,6 +32,12 @@ THEME_TOKENS: dict[str, str] = {
     "border_subtle": "#30363d",
     "badge_bg": "#1f2937",
     "badge_fg": "#58a6ff",
+    "fallback_badge_bg": "#3b2e13",
+    "fallback_badge_fg": "#f5c542",
+    "fallback_badge_border": "#d29922",
+    "live_badge_bg": "#133124",
+    "live_badge_fg": "#3fb950",
+    "live_badge_border": "#2ea043",
     "focus_ring": "#58a6ff",
     "focus_offset": "#0d1117",
 }
@@ -56,6 +64,40 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         white-space: normal;
         overflow-wrap: break-word;
     }
+
+    .fallback-badge {
+        background-color: var(--grid-fallback-badge-bg);
+        color: var(--grid-fallback-badge-fg);
+        padding: 0.25rem 0.6rem;
+        border-radius: 0.25rem;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid var(--grid-fallback-badge-border);
+        display: inline-block;
+        margin: 0.2rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+
+    .live-badge {
+        background-color: var(--grid-live-badge-bg);
+        color: var(--grid-live-badge-fg);
+        padding: 0.25rem 0.6rem;
+        border-radius: 0.25rem;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid var(--grid-live-badge-border);
+        display: inline-block;
+        margin: 0.2rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
 """
 
     return f"""
@@ -72,6 +114,12 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         --grid-border: {t["border_subtle"]};
         --grid-badge-bg: {t["badge_bg"]};
         --grid-badge-fg: {t["badge_fg"]};
+        --grid-fallback-badge-bg: {t["fallback_badge_bg"]};
+        --grid-fallback-badge-fg: {t["fallback_badge_fg"]};
+        --grid-fallback-badge-border: {t["fallback_badge_border"]};
+        --grid-live-badge-bg: {t["live_badge_bg"]};
+        --grid-live-badge-fg: {t["live_badge_fg"]};
+        --grid-live-badge-border: {t["live_badge_border"]};
         --grid-focus-ring: {t["focus_ring"]};
         --grid-focus-offset: {t["focus_offset"]};
     }}
