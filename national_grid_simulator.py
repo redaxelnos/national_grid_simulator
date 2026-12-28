@@ -9,6 +9,7 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from classification import classify_spatial_distance, classify_transmission_stress
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -374,35 +375,22 @@ if not df.empty:
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     if j40_filter:
-        df = df[df["is_j40_dac"] == True]
+        df = df[df["is_j40_dac"] == True].copy()
 
     is_stress_mode = "Transmission" in visual_mode
 
     if is_stress_mode:
         df["elevation"] = df["real_grid_stress"] * 25
-        def evaluate_transmission_stress(row):
-            score = row["real_grid_stress"]
-            dist = row["trans_dist_miles"]
-            if score >= 95.0 or dist > 3.0:
-                return pd.Series(["Critical Transmission Constraint", f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.", [255, 0, 128, 255], [255, 0, 128, 150]])
-            elif score >= 80.0:
-                return pd.Series(["Moderate Upgrade Needed", f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.", [255, 140, 0, 240], [255, 140, 0, 150]])
-            else:
-                return pd.Series(["Prime Interconnection", f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).", [0, 229, 255, 200], [0, 229, 255, 100]])
-        df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_transmission_stress, axis=1)
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_transmission_stress(df)
+        )
         metric_label = "Critical Transmission Nodes"
         metric_val = len(df[df["real_grid_stress"] >= 95.0])
     else:
         df["elevation"] = df["dist_miles"] * 200
-        def evaluate_distance(row):
-            dist = row["dist_miles"]
-            if dist >= 2.0:
-                return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
-            elif dist >= 1.0:
-                return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
-            else:
-                return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist}mi away.", [0, 229, 255, 160], [0, 229, 255, 80]])
-        df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_distance, axis=1)
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_spatial_distance(df)
+        )
         metric_label = "EV Deserts (>=2.0 mi)"
         metric_val = len(df[df["dist_miles"] >= 2.0])
 
