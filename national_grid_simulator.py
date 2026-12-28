@@ -7,21 +7,59 @@ from shapely.geometry import shape, box, Point
 import pandas as pd
 import psycopg2
 import json
+import math
 import requests
 import numpy as np
 
 # ---------------------------------------------------------
-# Grid Terminal CSS Styling
+# Grid Terminal Styling (Base dark surfaces managed by .streamlit/config.toml)
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
 st.markdown("""
 <style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
+    div[data-testid="stMetricValue"],
+    div[data-testid="stMetricValue"] > div {
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-variant-numeric: tabular-nums;
+        font-size: 1.75rem;
+        color: #f0f6fc;
+    }
+    div[data-testid="stMetricLabel"] {
+        font-size: 0.875rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05rem;
+        color: #8b949e;
+    }
+    .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
+    .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
+        color: #ff7b72;
+    }
+    .st-key-critical_kpi_alert div[data-testid="stMetric"] {
+        border-left: 3px solid #f5a623;
+        padding-left: 0.75rem;
+    }
     hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
+    .iso-badge {
+        background-color: #1f2937;
+        color: #c9d1d9;
+        padding: 4px 10px;
+        border-radius: 4px;
+        font-size: 0.875rem;
+        line-height: 1.4;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        border: 1px solid #30363d;
+        display: inline-block;
+        margin: 2px;
+    }
+    .iso-badge code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.8125rem;
+        color: #58a6ff;
+        background-color: rgba(88, 166, 255, 0.14);
+        padding: 1px 5px;
+        border-radius: 3px;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -67,6 +105,30 @@ def get_iso_for_point(lon, lat):
     if not governing:
         return [("MISO", "MISO (Midwest ISO)")]
     return governing
+
+
+def compute_zoom_for_bounds(
+    bounds,
+    map_width_px: int = 900,
+    map_height_px: int = 600,
+    min_zoom: float = 3.0,
+    max_zoom: float = 14.0,
+) -> float:
+    """Compute a PyDeck Web Mercator zoom level that frames the full (minx, miny, maxx, maxy) bounds."""
+    minx, miny, maxx, maxy = bounds
+    lon_span = max(float(maxx) - float(minx), 1e-4)
+
+    def _mercator_y(lat_deg: float) -> float:
+        clamped = max(min(float(lat_deg), 85.0), -85.0)
+        lat_rad = math.radians(clamped)
+        return math.log(math.tan(math.pi / 4.0 + lat_rad / 2.0))
+
+    lat_merc_span = max(abs(_mercator_y(maxy) - _mercator_y(miny)), 1e-4)
+
+    zoom_lon = math.log2((360.0 / lon_span) * (map_width_px / 512.0))
+    zoom_lat = math.log2((2.0 * math.pi / lat_merc_span) * (map_height_px / 512.0))
+    computed = min(zoom_lon, zoom_lat) - 0.35
+    return round(max(min_zoom, min(max_zoom, computed)), 2)
 
 # ---------------------------------------------------------
 # Sidebar Spatial & Visual Controls
@@ -223,7 +285,7 @@ primary_iso_code, primary_iso_label = region_governing_isos[0]
 st.sidebar.markdown("---")
 st.sidebar.markdown("⚡ **Governing Jurisdiction:**")
 for code, label in region_governing_isos:
-    st.sidebar.markdown(f"<span class='iso-badge'>{label} (`{code}`)</span>", unsafe_allow_html=True)
+    st.sidebar.markdown(f"<span class='iso-badge'>{label} <code>{code}</code></span>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
 # Live EIA-930 API Integration
@@ -367,6 +429,8 @@ if df.empty and chargers_df.empty:
     st.stop()
 
 # Enrich candidate data if present
+is_stress_mode = "Transmission" in visual_mode
+
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
     df["stress_score_str"] = df["real_grid_stress"].astype(str)
@@ -376,10 +440,8 @@ if not df.empty:
     if j40_filter:
         df = df[df["is_j40_dac"] == True]
 
-    is_stress_mode = "Transmission" in visual_mode
-
     if is_stress_mode:
-        df["elevation"] = df["real_grid_stress"] * 25
+        df["elevation"] = ((df["real_grid_stress"] - 60.0) * 8.0).clip(40, 400)
         def evaluate_transmission_stress(row):
             score = row["real_grid_stress"]
             dist = row["trans_dist_miles"]
@@ -393,7 +455,7 @@ if not df.empty:
         metric_label = "Critical Transmission Nodes"
         metric_val = len(df[df["real_grid_stress"] >= 95.0])
     else:
-        df["elevation"] = df["dist_miles"] * 200
+        df["elevation"] = (df["dist_miles"] * 80.0).clip(40, 400)
         def evaluate_distance(row):
             dist = row["dist_miles"]
             if dist >= 2.0:
@@ -429,7 +491,17 @@ if not chargers_df.empty:
 # ---------------------------------------------------------
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Selected Brownfield Sites", f"{len(df):,}")
-col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+with col2:
+    if metric_val > 0:
+        with st.container(key="critical_kpi_alert"):
+            st.metric(
+                metric_label,
+                f"{metric_val:,}",
+                delta="Action required",
+                delta_color="inverse",
+            )
+    else:
+        st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
 col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
 col4.metric(
     "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", 
@@ -443,36 +515,36 @@ st.markdown("---")
 st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
 
 iso_names_str = ", ".join([label for _, label in region_governing_isos])
-filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
+filter_actions = [f"- **Governing Jurisdiction:** {iso_names_str}"]
 
 if layer_focus == "Comparative (Both Layers)":
-    filter_actions.append("• **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
+    filter_actions.append("- **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
 elif layer_focus == "Candidate Gas Station Retrofits Only":
-    filter_actions.append("• **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
+    filter_actions.append("- **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
 else:
-    filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
+    filter_actions.append("- **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
 
 if show_transmission:
-    filter_actions.append("• **GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
+    filter_actions.append("- **GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
 
 if "Spatial" in visual_mode:
-    filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
+    filter_actions.append("- **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
 else:
-    filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
+    filter_actions.append(f"- **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
 
 if j40_filter:
-    filter_actions.append("• **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
+    filter_actions.append("- **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
 else:
-    filter_actions.append("• **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
+    filter_actions.append("- **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
 
 if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-    filter_actions.append("• **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
+    filter_actions.append("- **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
 else:
-    filter_actions.append("• **Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
+    filter_actions.append("- **Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
 
-filter_actions.append(f"• **Basemap:** {basemap_style} (powered by CARTO)")
+filter_actions.append(f"- **Basemap:** {basemap_style} (powered by CARTO)")
 
-st.info("**Active Filter Telemetry Actions:**\n" + "\n".join(filter_actions))
+st.info("**Active Filter Telemetry Actions:**\n\n" + "\n".join(filter_actions))
 st.markdown("---")
 
 # ---------------------------------------------------------
@@ -552,23 +624,30 @@ if show_chargers and not chargers_df.empty:
     layers.extend([layer_hub_halo, layer_hub_core])
 
 centroid = active_polygon.centroid
-view_state = pdk.ViewState(latitude=centroid.y, longitude=centroid.x, zoom=10 if input_mode == "Select Region / ISO (Instant Scope)" else 11, pitch=camera_pitch, bearing=camera_bearing)
+dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+view_state = pdk.ViewState(
+    latitude=centroid.y,
+    longitude=centroid.x,
+    zoom=dynamic_zoom,
+    pitch=camera_pitch,
+    bearing=camera_bearing,
+)
 
 tooltip_html = (
-    "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
-    "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
+    "<div style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 10px 12px; font-size: 13px; line-height: 1.45; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);\">"
+    "<b style='font-size: 14px; color: #58a6ff;'>{site_title}</b><br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
-    "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
+    "<span style='color: #8b949e;'>Classification:</span> <b style='color: #f0f6fc;'>{status}</b><br/>"
+    "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #56e39f;'>{j40_status}</b><br/>"
     "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
     "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
     "<b style='color: #c9d1d9;'>Federal Grid Telemetry:</b><br/>"
     "<span style='color: #8b949e;'>Governing Jurisdiction:</span> <b>" + iso_names_str + "</b><br/>"
-    "<span style='color: #8b949e;'>Live Load (" + primary_iso_code + "):</span> <b>" + str(live_region_load) + "%</b><br/>"
+    "<span style='color: #8b949e;'>Live Load (<code style=\"font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #58a6ff;\">" + primary_iso_code + "</code>):</span> <b>" + str(live_region_load) + "%</b><br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
     "<b style='color: #c9d1d9;'>Executive Insight:</b><br/>"
-    "<span style='color: #a5d6ff; line-height: 1.3;'>{insight}</span>"
+    "<span style='color: #a5d6ff; line-height: 1.4;'>{insight}</span>"
     "</div>"
 )
 
