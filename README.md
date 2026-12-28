@@ -1,5 +1,6 @@
 # Nationwide EV Grid Command & Kinetic Reach Simulator
 
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
 ![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B.svg)
 
@@ -19,6 +20,10 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 
 > A verified public deployment URL has not yet been linked. Once deployed (e.g., on Streamlit Community Cloud), add the active URL to both this section and the GitHub repository's `Website` (`homepageUrl`) field.
 
+## Live Demo
+
+Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a production deployment URL is verified, set it as the repository's GitHub `homepageUrl`.
+
 ## Repository Contents
 
 | Path | Description |
@@ -27,6 +32,9 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 | `requirements.txt` | Pinned Python 3.11 package dependencies (including `numpy`). |
 | `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 500` MB) and shared dark theme tokens. |
 | `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `CARTO_API_KEY`). |
+| `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
+| `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
+| `.github/workflows/` | CI linting/import verification (`ci.yml`) and weekly/manual data refresh (`data-refresh.yml`). |
 | `tests/` | Automated unit tests (`pytest`). |
 | `LICENSE` | MIT License. |
 
@@ -61,6 +69,7 @@ Supported keys in `.streamlit/secrets.toml` (or matching environment variables):
 | `EIA_API_KEY` | Recommended | Queries live hourly regional demand/forecast from the EIA-930 v2 API. If missing or unreachable, the app displays a visible fallback badge and uses the `85.0%` baseline estimate. |
 | `NREL_API_KEY` | Optional | Reserved for live NREL Alternative Fuel Stations API lookups when extending offline/live charger feeds. |
 | `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key for Voyager, Positron, and Dark Matter raster tile layers in the Folium boundary selector. |
+| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key (`voyager`, `positron`, `darkmatter`) for the Folium boundary selector. |
 
 ### Run the Application
 ```bash
@@ -84,6 +93,15 @@ pytest
 1. **EIA-930 Telemetry:** Refreshes automatically every 60 minutes (`ttl=3600`); press **C** in Streamlit or restart the server to force an immediate refresh.
 2. **PostGIS Spatial Tables:** Reload or upsert updated NREL EV charger, HIFLD transmission line, or fuel station geometries into the backing PostGIS database (`DATABASE_URL`), then run `ANALYZE` on spatial indexes (`GIST`).
 3. **Automated Refresh:** Scheduled GitHub Actions ETL workflows for backing PostGIS tables are tracked as a separate follow-up task.
+## Data Sources & Freshness
+
+| Source | Type | Upstream Endpoint / Store |
+| --- | --- | --- |
+| U.S. EIA-930 Hourly Grid Monitor | Live REST API | `https://api.eia.gov/v2/electricity/rto/region-data/data/` |
+| CARTO Basemaps | Live Raster Tiles | `https://basemaps.cartocdn.com/rastertiles/` |
+| Nationwide Infrastructure & Transmission Lines | Live PostGIS Database | Configured via `DATABASE_URL` |
+
+Automated endpoint verification runs weekly (and manually via `workflow_dispatch`) in `.github/workflows/data-refresh.yml`, recording source status, timestamps, and verified counts in [`data_manifest.json`](data_manifest.json).
 
 ## License
 
