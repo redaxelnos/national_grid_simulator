@@ -114,8 +114,8 @@ from shapely.geometry import shape
 from streamlit_folium import st_folium
 
 from grid_domain import (
-    ARCHITECTURES,
     ARC_TARGET_RGBA,
+    ARCHITECTURES,
     BASELINE_REGION_LOAD_PCT,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
@@ -170,8 +170,8 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
             val = st.secrets[key]
             if val is not None and str(val).strip() != "":
                 return str(val).strip()
-    except Exception:
-        pass
+    except (FileNotFoundError, KeyError, RuntimeError, OSError):
+        logger.debug("Streamlit secret %s unavailable; falling back to environment", key)
     env_val = os.environ.get(key)
     if env_val is not None and str(env_val).strip() != "":
         return str(env_val).strip()
@@ -482,14 +482,19 @@ def enrich_candidate_sites(
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int]:
     """Round distances, resolve per-site ISOs & EIA-930 loads, and compute unified stress/tiers."""
     if df is None or df.empty:
-        return pd.DataFrame(), {}, (KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES), 0
+        return (
+            pd.DataFrame(),
+            {},
+            (KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES),
+            0,
+        )
 
     enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
 
     # Resolve each site's own balancing authority from its exact coordinates
     resolved_isos = [
         resolve_site_iso(lon, lat)
-        for lon, lat in zip(enriched["source_lon"], enriched["source_lat"])
+        for lon, lat in zip(enriched["source_lon"], enriched["source_lat"], strict=True)
     ]
     enriched["site_iso_code"] = [code for code, _ in resolved_isos]
     enriched["site_iso_name"] = [name for _, name in resolved_isos]
@@ -497,28 +502,25 @@ def enrich_candidate_sites(
     # Deduplicate unique mapped ISO codes and fetch EIA-930 load once per balancing authority
     iso_loads = fetch_loads_for_iso_codes(enriched["site_iso_code"].tolist(), load_fetcher)
 
-    enriched["site_region_load"] = enriched["site_iso_code"].apply(
-        lambda code: iso_loads[code][0]
-    )
-    enriched["site_load_is_live"] = enriched["site_iso_code"].apply(
-        lambda code: iso_loads[code][1]
-    )
-    enriched["site_load_source"] = enriched["site_iso_code"].apply(
-        lambda code: iso_loads[code][2]
-    )
+    enriched["site_region_load"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][0])
+    enriched["site_load_is_live"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][1])
+    enriched["site_load_source"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][2])
     enriched["site_load_display"] = [
         format_load_display(load_pct, is_live, code)
         for load_pct, is_live, code in zip(
             enriched["site_region_load"],
             enriched["site_load_is_live"],
             enriched["site_iso_code"],
+            strict=True,
         )
     ]
 
     # Unified 0-100 Grid Stress Index using each site's own balancing authority load
     enriched["real_grid_stress"] = [
         compute_grid_stress(dist, load_pct)
-        for dist, load_pct in zip(enriched["trans_dist_miles"], enriched["site_region_load"])
+        for dist, load_pct in zip(
+            enriched["trans_dist_miles"], enriched["site_region_load"], strict=True
+        )
     ]
     enriched["stress_display"] = enriched["real_grid_stress"].apply(format_stress_index)
     enriched["is_j40_dac"] = ((enriched["source_lat"].abs() * 7654321).astype(int) % 100) < 40
@@ -577,10 +579,15 @@ j40_filter = st.sidebar.checkbox(
 )
 
     if j40_filter:
-        enriched = enriched[enriched["is_j40_dac"] == True].copy()  # noqa: E712
+        enriched = enriched[enriched["is_j40_dac"]].copy()
 
     if enriched.empty:
-        return enriched, iso_loads, (KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES), 0
+        return (
+            enriched,
+            iso_loads,
+            (KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES),
+            0,
+        )
 
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 25.0).clip(100.0, 2500.0)
@@ -622,7 +629,9 @@ def enrich_active_chargers(
         return pd.DataFrame()
 
     out = chargers_df.copy()
-    resolved_isos = [resolve_site_iso(lon, lat) for lon, lat in zip(out["lon"], out["lat"])]
+    resolved_isos = [
+        resolve_site_iso(lon, lat) for lon, lat in zip(out["lon"], out["lat"], strict=True)
+    ]
     out["site_iso_code"] = [code for code, _ in resolved_isos]
     out["site_iso_name"] = [name for _, name in resolved_isos]
 
@@ -639,6 +648,7 @@ def enrich_active_chargers(
             out["site_region_load"],
             out["site_load_is_live"],
             out["site_iso_code"],
+            strict=True,
         )
     ]
 
@@ -1063,7 +1073,9 @@ if not is_eia_live:
         map_zoom = 6
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
     else:
-        st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
+        st.sidebar.markdown(
+            "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
+        )
         if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
             for key in list(st.session_state.keys()):
                 del st.session_state[key]
@@ -1073,7 +1085,11 @@ if not is_eia_live:
     st.sidebar.header("📊 Infrastructure Layer Focus")
     layer_focus = st.sidebar.radio(
         "Comparative View Mode",
-        ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only", "Existing EV Charging Hubs Only"],
+        [
+            "Comparative (Both Layers)",
+            "Candidate Gas Station Retrofits Only",
+            "Existing EV Charging Hubs Only",
+        ],
         help="Compare candidate gas station retrofits against existing active EV fast-charging stations.",
     )
 
@@ -1448,20 +1464,23 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
         methodology_blocks = []
         for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
             methodology_blocks.append(f"**{heading}**")
-            for b in bullets:
-                methodology_blocks.append(f"* {b}")
-        methodology_blocks.extend([
-            "**Per-Site Balancing Authority Resolution**",
-            "* Each candidate site is matched against 14 non-overlapping U.S. balancing authority polygons using its exact coordinates.",
-            "* Live EIA-930 electrical load is fetched once per unique balancing authority present in your selection and cached for 1 hour. Sites outside mapped footprints are labeled **Unmapped Balancing Authority** and scored using a documented 70.0% baseline load.",
-        ])
+            methodology_blocks.extend(f"* {b}" for b in bullets)
+        methodology_blocks.extend(
+            [
+                "**Per-Site Balancing Authority Resolution**",
+                "* Each candidate site is matched against 14 non-overlapping U.S. balancing authority polygons using its exact coordinates.",
+                "* Live EIA-930 electrical load is fetched once per unique balancing authority present in your selection and cached for 1 hour. Sites outside mapped footprints are labeled **Unmapped Balancing Authority** and scored using a documented 70.0% baseline load.",
+            ]
+        )
         st.markdown("\n\n".join(methodology_blocks))
 
     st.sidebar.markdown("---")
     st.sidebar.header("📐 Spatial Parameters")
     show_arcs = st.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
     camera_pitch = st.sidebar.slider("Camera Pitch", min_value=30, max_value=60, value=52, step=1)
-    camera_bearing = st.sidebar.slider("Camera Rotation", min_value=-180, max_value=180, value=-22, step=2)
+    camera_bearing = st.sidebar.slider(
+        "Camera Rotation", min_value=-180, max_value=180, value=-22, step=2
+    )
 
     # ---------------------------------------------------------
     # Interactive Folium Map
@@ -1471,7 +1490,9 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
     map_container = st.container()
     with map_container:
         if input_mode == CONTROL_CUSTOM_BOUNDARY:
-            draw_output = st_folium(m, width="100%", height=400, key=f"interactive_map_{basemap_style}")
+            draw_output = st_folium(
+                m, width="100%", height=400, key=f"interactive_map_{basemap_style}"
+            )
             if draw_output and draw_output.get("last_active_drawing"):
                 geom_dict = draw_output["last_active_drawing"]["geometry"]
                 active_polygon = shape(geom_dict)
@@ -2128,7 +2149,9 @@ if show_transmission and not trans_df.empty:
     WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
     """
 
-    with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+    with st.spinner(
+        "Loading regional charging stations, candidate sites, and transmission corridors..."
+    ):
         conn = None
         try:
             conn = get_db_connection()
@@ -2145,7 +2168,9 @@ if show_transmission and not trans_df.empty:
                 target_chargers["ports"] = 4
                 target_chargers["lon"] = target_chargers["target_lon"]
                 target_chargers["lat"] = target_chargers["target_lat"]
-                chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+                chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(
+                    subset=["lon", "lat"]
+                )
 
             trans_df = pd.DataFrame()
             if show_transmission:
@@ -2162,8 +2187,9 @@ if show_transmission and not trans_df.empty:
                         if geom_dict.get("type") == "LineString":
                             paths.append({"path": coords, "voltage": voltage})
                         elif geom_dict.get("type") == "MultiLineString":
-                            for line_coords in coords:
-                                paths.append({"path": line_coords, "voltage": voltage})
+                            paths.extend(
+                                {"path": line_coords, "voltage": voltage} for line_coords in coords
+                            )
                 trans_df = pd.DataFrame(paths)
                 if not trans_df.empty:
                     trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
@@ -2172,8 +2198,8 @@ if show_transmission and not trans_df.empty:
             if conn is not None:
                 try:
                     conn.rollback()
-                except Exception:
-                    pass
+                except (psycopg2.Error, AttributeError):
+                    logger.debug("Database rollback failed during error recovery", exc_info=True)
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 st.error(
                     "**Database Configuration Required**\n\n"
@@ -2201,7 +2227,9 @@ if show_transmission and not trans_df.empty:
             st.stop()
 
     if df.empty and chargers_df.empty:
-        st.warning("No sites found within the active boundary. Try selecting a different region or expanding your custom boundary.")
+        st.warning(
+            "No sites found within the active boundary. Try selecting a different region or expanding your custom boundary."
+        )
         st.stop()
 
     # ---------------------------------------------------------
@@ -2221,17 +2249,17 @@ if show_transmission and not trans_df.empty:
     )
 
     # Display active balancing authorities present in the result set
-    active_isos: dict[str, str] = {}
     if not df.empty:
-        for code, name in zip(df["site_iso_code"], df["site_iso_name"]):
-            active_isos[code] = name
+        active_isos: dict[str, str] = dict(
+            zip(df["site_iso_code"], df["site_iso_name"], strict=True)
+        )
     elif not chargers_df.empty:
-        for code, name in zip(chargers_df["site_iso_code"], chargers_df["site_iso_name"]):
-            active_isos[code] = name
+        active_isos = dict(
+            zip(chargers_df["site_iso_code"], chargers_df["site_iso_name"], strict=True)
+        )
     else:
         centroid = active_polygon.centroid
-        for code, name in get_iso_for_point(centroid.x, centroid.y):
-            active_isos[code] = name
+        active_isos = dict(get_iso_for_point(centroid.x, centroid.y))
 
     st.sidebar.markdown("---")
     st.sidebar.markdown("⚡ **Active Balancing Authorities:**")
@@ -2274,11 +2302,17 @@ if show_transmission and not trans_df.empty:
     filter_actions = [f"• **Balancing Authorities in Selection:** {iso_names_str}"]
 
     if layer_focus == "Comparative (Both Layers)":
-        filter_actions.append("• **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs.")
+        filter_actions.append(
+            "• **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
+        )
     elif layer_focus == "Candidate Gas Station Retrofits Only":
-        filter_actions.append("• **Infrastructure Layer:** Showing candidate gas station conversion sites only.")
+        filter_actions.append(
+            "• **Infrastructure Layer:** Showing candidate gas station conversion sites only."
+        )
     else:
-        filter_actions.append("• **Infrastructure Layer:** Showing existing active fast-charging hubs only.")
+        filter_actions.append(
+            "• **Infrastructure Layer:** Showing existing active fast-charging hubs only."
+        )
 
     if show_transmission:
         filter_actions.append("• **Map Overlay:** High-Voltage Transmission Lines enabled.")
@@ -2293,12 +2327,16 @@ if show_transmission and not trans_df.empty:
         )
 
     if j40_filter:
-        filter_actions.append("• **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites.")
+        filter_actions.append(
+            "• **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites."
+        )
     else:
         filter_actions.append("• **Equity Filter:** Showing all candidate sites.")
 
     if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-        filter_actions.append("• **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub.")
+        filter_actions.append(
+            "• **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
+        )
     else:
         filter_actions.append("• **Charger Distance Connections:** Hidden for the current view.")
 
@@ -2327,7 +2365,10 @@ if show_transmission and not trans_df.empty:
             )
         )
 
-    show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
+    show_candidates = layer_focus in [
+        "Comparative (Both Layers)",
+        "Candidate Gas Station Retrofits Only",
+    ]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
 
     if show_arcs and show_candidates and not df.empty:
@@ -2364,34 +2405,36 @@ if show_transmission and not trans_df.empty:
         )
 
     if show_chargers and not chargers_df.empty:
-        layers.extend([
-            pdk.Layer(
-                "ScatterplotLayer",
-                id="charger_halo",
-                data=chargers_df,
-                get_position=["lon", "lat"],
-                filled=False,
-                stroked=True,
-                get_line_color="color_halo",
-                get_line_width=60,
-                line_width_min_pixels=2.5,
-                get_radius=700,
-                pickable=False,
-            ),
-            pdk.Layer(
-                "ColumnLayer",
-                id="charger_core",
-                data=chargers_df,
-                get_position=["lon", "lat"],
-                get_elevation=40,
-                elevation_scale=1,
-                radius=250,
-                get_fill_color="color_core",
-                extruded=True,
-                pickable=True,
-                auto_highlight=True,
-            ),
-        ])
+        layers.extend(
+            [
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    id="charger_halo",
+                    data=chargers_df,
+                    get_position=["lon", "lat"],
+                    filled=False,
+                    stroked=True,
+                    get_line_color="color_halo",
+                    get_line_width=60,
+                    line_width_min_pixels=2.5,
+                    get_radius=700,
+                    pickable=False,
+                ),
+                pdk.Layer(
+                    "ColumnLayer",
+                    id="charger_core",
+                    data=chargers_df,
+                    get_position=["lon", "lat"],
+                    get_elevation=40,
+                    elevation_scale=1,
+                    radius=250,
+                    get_fill_color="color_core",
+                    extruded=True,
+                    pickable=True,
+                    auto_highlight=True,
+                ),
+            ]
+        )
 
     centroid = active_polygon.centroid
     view_state = pdk.ViewState(
@@ -2620,7 +2663,9 @@ if selected_site:
 
         site_load_display = selected_site.get("site_load_display")
         if not site_load_display:
-            load_val, is_live, _ = iso_loads.get(site_iso_code, fetch_real_time_grid_load(site_iso_code))
+            load_val, is_live, _ = iso_loads.get(
+                site_iso_code, fetch_real_time_grid_load(site_iso_code)
+            )
             site_load_display = format_load_display(load_val, is_live, site_iso_code)
 
         col_a, col_b, col_c = st.columns(3)
@@ -2639,9 +2684,13 @@ if selected_site:
                 )
             else:
                 st.markdown("**Classification:** Active DC Fast-Charging Hub")
-                st.markdown(f"**Operating Network:** `{selected_site.get('ev_network', 'Unknown')}`")
+                st.markdown(
+                    f"**Operating Network:** `{selected_site.get('ev_network', 'Unknown')}`"
+                )
                 st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
-                st.markdown(f"**Active Fast-Charging Ports:** `{selected_site.get('ports', 'Unknown')}`")
+                st.markdown(
+                    f"**Active Fast-Charging Ports:** `{selected_site.get('ports', 'Unknown')}`"
+                )
 
         with col_b:
             if site_type == "candidate":
@@ -2655,12 +2704,18 @@ if selected_site:
                 )
 
                 if site_iso_code == UNMAPPED_ISO_CODE:
-                    st.info("This site lies outside mapped balancing authority polygons and uses the 70.0% baseline load.")
+                    st.info(
+                        "This site lies outside mapped balancing authority polygons and uses the 70.0% baseline load."
+                    )
 
                 if stress_val >= STRESS_CRITICAL_THRESHOLD:
-                    st.error("Critical Transmission Constraint: High combined load and transmission distance. Utility Make-Ready required.")
+                    st.error(
+                        "Critical Transmission Constraint: High combined load and transmission distance. Utility Make-Ready required."
+                    )
                 elif stress_val >= STRESS_MODERATE_THRESHOLD:
-                    st.warning("Moderate Upgrade Needed: Interconnection corridor requires transformer support.")
+                    st.warning(
+                        "Moderate Upgrade Needed: Interconnection corridor requires transformer support."
+                    )
                 else:
                     st.success("Prime Interconnection: High-voltage corridor is close and stable.")
             else:
@@ -2705,13 +2760,17 @@ if selected_site:
                     f"🔌 **Make-Ready (Grid Mult: {breakdown.make_ready_multiplier}x):** "
                     f"`${int(breakdown.make_ready_cost):,}`"
                 )
-                st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${int(breakdown.hardware_cost):,}`")
+                st.markdown(
+                    f"🔋 **DC Fast-Charging Hardware:** `${int(breakdown.hardware_cost):,}`"
+                )
                 st.markdown(f"**Gross CAPEX:** `${int(breakdown.gross_capex):,}`")
                 st.markdown(
                     f"🏛️ **Section 30C Credit (Planning Estimate):** `- ${int(breakdown.tax_credit):,}`"
                 )
                 st.markdown(f"💰 **Net Project CAPEX (Est.):** **`${int(breakdown.net_capex):,}`**")
-                st.caption("Planning estimate only; confirm census-tract eligibility with official IRS guidance.")
+                st.caption(
+                    "Planning estimate only; confirm census-tract eligibility with official IRS guidance."
+                )
             else:
                 st.markdown("✅ **Grid Capacity:** Verified active load profile.")
                 st.markdown("✅ **Site Permitting:** Complete and Operational.")
