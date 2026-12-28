@@ -14,6 +14,39 @@ import psycopg2
 import pydeck as pdk
 import requests
 import numpy as np
+from tract_lookup import (
+    TractLookupError,
+    fetch_tract_geoid,
+    format_30c_status,
+    format_j40_status,
+    is_lookup_disabled_by_env,
+    load_eligibility_table,
+    make_unverified_result,
+    resolve_tract_from_geoid,
+)
+
+
+@st.cache_resource(show_spinner=False)
+def get_tract_eligibility_table():
+    return load_eligibility_table()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_fetch_tract_geoid(lat_rounded: float, lon_rounded: float):
+    return fetch_tract_geoid(lat_rounded, lon_rounded)
+
+
+def verify_site_tract(lat: float, lon: float, enabled: bool):
+    if not enabled or is_lookup_disabled_by_env():
+        return make_unverified_result("Live Census/ArcGIS tract lookup is disabled.")
+    try:
+        table = get_tract_eligibility_table()
+        geoid, tract_name, source = cached_fetch_tract_geoid(
+            round(float(lat), 5), round(float(lon), 5)
+        )
+        return resolve_tract_from_geoid(geoid, tract_name, source, table)
+    except TractLookupError as exc:
+        return make_unverified_result(str(exc))
 from tract_eligibility import (
     DEFAULT_VINTAGE,
     build_candidates_query,
@@ -136,6 +169,7 @@ render_heading("Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Co
 """Nationwide EV Grid Command & Corridor Reach Simulator."""
 
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
+unverified_banner = st.empty()
 inject_a11y_styles()
 alert_live_region = mount_live_region("national-alert-status", politeness="assertive")
 kpi_live_region = mount_live_region("national-kpi-status", politeness="polite")
@@ -828,6 +862,21 @@ def _clear_j40_filter():
 
 
 st.sidebar.markdown("---")
+st.sidebar.header("⚖️ Equity & Policy Filters")
+env_lookup_disabled = is_lookup_disabled_by_env()
+live_lookup_enabled = st.sidebar.checkbox(
+    "Enable Live Census/ArcGIS Tract Lookup",
+    value=not env_lookup_disabled,
+    disabled=env_lookup_disabled,
+    help="Resolve selected site coordinates on-demand via U.S. Census Geocoder / federal TIGERweb ArcGIS REST against bundled CEJST v1.0 & IRS 30C tract tables. Uncheck to force Unverified Mode."
+)
+j40_filter = st.sidebar.checkbox(
+    "Isolate Justice40 DAC Sites (Disabled — On-Demand Verification)",
+    value=False,
+    disabled=True,
+    help="Regional map-wide Justice40 filtering is disabled without bulk tract verification to prevent API throttling and is unavailable in Unverified Mode."
+)
+st.sidebar.caption("ℹ️ Click any candidate site on the map to verify its Census tract GEOID, CEJST v1.0 DAC status, and IRS Section 30C status on-demand.")
 render_heading("Equity & Policy Filters", level=2, emoji="⚖️", sidebar=True)
 j40_filter = st.sidebar.checkbox("Isolate Justice40 DAC Sites", value=False, help="Filter candidate sites to Disadvantaged Communities.")
 
@@ -888,6 +937,8 @@ j40_filter = st.sidebar.checkbox(
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
 
+    **Justice40 & Section 30C On-Demand Verification:**
+    Justice40 Disadvantaged Community (CEJST v1.0) and IRS Section 30C tract eligibility are verified **on-demand** when you click an individual candidate site, resolving coordinates to an 11-digit Census tract GEOID via the U.S. Census Geocoder (with federal TIGERweb ArcGIS REST fallback) against a bundled federal GEOID table. Regional map-wide Justice40 filtering is disabled to prevent bulk API throttling; whenever live lookup is disabled, offline, or times out, the simulator enters explicit **Unverified Mode** and displays `Unverified` in the dossier.
     **Justice40 & IRS Section 30C Tract Verification:**
     *   **Justice40 DAC (`is_j40_dac`):** Candidate sites are joined in PostGIS (`census_tracts_eligibility`) against official 2020 Census Tracts mapped to **CEJST v1.0 (Nov 2022)** Disadvantaged Community designations.
     *   **IRS Section 30C (`is_30c_eligible`):** Tracked separately using official **IRS Notice 2024-20 / ANL 30C Portal (2020 Tracts)** Low-Income Community (NMTC) and Non-Urban tract criteria.
@@ -974,6 +1025,12 @@ def enrich_active_chargers(
     out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
     out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
     return out
+
+if not live_lookup_enabled:
+    unverified_banner.warning(
+        "⚠️ **Unverified Mode Active:** Live Census/ArcGIS tract lookup is disabled. "
+        "Regional Justice40 map filtering is disabled and site dossiers will display `Unverified`."
+    )
 
 st.sidebar.markdown("---")
 render_heading("Spatial Parameters", level=2, emoji="📐", sidebar=True)
@@ -2343,6 +2400,7 @@ is_stress_mode = "Transmission" in visual_mode
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
     df["stress_score_str"] = df["real_grid_stress"].astype(str)
+    df["j40_status"] = "Unverified (Click site to verify)"
     df, tract_warnings = normalize_tract_eligibility(
         df,
         table_available=tract_table_available,
@@ -2576,6 +2634,10 @@ else:
     load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
     filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
 
+if not live_lookup_enabled:
+    filter_actions.append("• **Equity Filter (Unverified Mode):** Regional Justice40 DAC filtering is disabled and live Census/ArcGIS tract lookup is offline/disabled. All candidate sites remain `Unverified`.")
+else:
+    filter_actions.append("• **Equity Filter (On-Demand Verification):** Regional map-wide Justice40 DAC filtering is disabled to avoid bulk API throttling. Select any candidate site below to verify its Census tract GEOID, CEJST v1.0 DAC status, and IRS Section 30C eligibility on-demand.")
 if j40_filter:
     filter_actions.append(
         f"• **Equity Filter:** *Justice40 DAC Isolation* is enabled via verified PostGIS census-tract joins "
@@ -3872,12 +3934,30 @@ if selected_site:
     site_iso_str = ", ".join([label for _, label in site_isos])
     site_primary_code = site_isos[0][0]
 
+    tract_result = None
+    if site_type == "candidate":
+        with st.spinner("Verifying Census tract GEOID via Census Geocoder / TIGERweb ArcGIS REST..."):
+            tract_result = verify_site_tract(site_lat, site_lon, enabled=live_lookup_enabled)
+        if tract_result.unverified_mode:
+            unverified_banner.warning(
+                f"⚠️ **Unverified Mode Active:** Live Census/ArcGIS tract verification unavailable "
+                f"({tract_result.error}). Regional Justice40 filtering is disabled and dossier "
+                f"eligibility is marked `Unverified`."
+            )
+
     col_a, col_b, col_c = st.columns(3)
 
     with col_a:
         render_heading(selected_site.get('site_title', 'Unknown Site'), level=3)
         if site_type == "candidate":
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
+            st.markdown(f"**Census Tract GEOID:** `{tract_result.geoid if (tract_result and tract_result.verified) else 'Unverified'}`")
+            st.markdown(f"**Justice40 DAC Status:** `{format_j40_status(tract_result)}`")
+            st.markdown(f"**Section 30C Tract Status:** `{format_30c_status(tract_result)}`")
+            if tract_result and tract_result.verified:
+                st.caption(f"Verified via {tract_result.source} • {tract_result.dataset_vintage}")
+            else:
+                st.warning(f"⚠️ **Unverified Mode:** {tract_result.error if tract_result else 'Tract verification not completed.'}")
             st.markdown(f"**Census Tract GEOID:** `{selected_site.get('tract_geoid', 'Unverified')}`")
             st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'Unverified')}`")
             st.markdown(f"**Justice40 Basis:** `{selected_site.get('j40_basis', 'Unverified')}`")
