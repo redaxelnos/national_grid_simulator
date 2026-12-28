@@ -11,6 +11,8 @@ from folium.plugins import Draw
 import numpy as np
 import pandas as pd
 import psycopg2
+import json
+import logging
 import pydeck as pdk
 import requests
 import numpy as np
@@ -155,6 +157,8 @@ from db_pool import (
     create_connection_pool,
     execute_regional_queries,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling (aligned with .streamlit/config.toml)
@@ -2160,6 +2164,7 @@ WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 
 tract_table_available = True
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
+    conn = None
     try:
         conn = get_db_connection()
         charger_columns = get_ev_chargers_columns(conn)
@@ -2228,6 +2233,9 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
                     else: return 2.5
 
                 trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+    except Exception:
+        logger.exception("Database query failed")
+        if conn is not None:
                 trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
     except Exception as e:
 def execute_postgis_queries(
@@ -2332,6 +2340,8 @@ def execute_postgis_queries(
                 conn.rollback()
             except Exception:
                 pass
+        st.error("Unable to load spatial grid data right now. Please try again later.")
+        df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
             if isinstance(e, RuntimeError) and str(e) == "MISSING_DATABASE_URL":
                 st.error(
                     "**PostGIS Database Configuration Required**\n\n"
