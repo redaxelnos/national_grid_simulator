@@ -3,63 +3,21 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import folium
-from folium.plugins import Draw
 import pytest
 import requests
 import streamlit as st
 
+import national_grid_simulator as ngs
+
 
 APP_PATH = Path(__file__).parent / "national_grid_simulator.py"
+APP_AST = ast.parse(APP_PATH.read_text(encoding="utf-8"), filename=str(APP_PATH))
 
-EXPORTED_NAMES = {
-    "DEFAULT_MAP_CENTER",
-    "DEFAULT_MAP_ZOOM",
-    "NOMINATIM_SEARCH_URL",
-    "NOMINATIM_HEADERS",
-    "STREET_ADDRESS_TYPES",
-    "STREET_ADDRESS_CLASSES",
-    "style_map",
-    "_determine_location_zoom",
-    "geocode_location",
-    "reset_drawn_boundary",
-    "create_folium_map",
-}
-
-
-def _load_spatial_helpers():
-    """Load only the spatial helper definitions from national_grid_simulator.py
-    without executing top-level Streamlit UI or database calls."""
-    source = APP_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(APP_PATH))
-
-    selected_nodes = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in EXPORTED_NAMES:
-            selected_nodes.append(node)
-        elif isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if any(name in EXPORTED_NAMES for name in targets):
-                selected_nodes.append(node)
-
-    module_ast = ast.Module(body=selected_nodes, type_ignores=[])
-    ast.fix_missing_locations(module_ast)
-
-    namespace = {
-        "st": st,
-        "requests": requests,
-        "folium": folium,
-        "Draw": Draw,
-    }
-    exec(compile(module_ast, str(APP_PATH), "exec"), namespace)
-    return namespace, tree
-
-
-HELPERS, APP_AST = _load_spatial_helpers()
-geocode_location = HELPERS["geocode_location"]
-reset_drawn_boundary = HELPERS["reset_drawn_boundary"]
-create_folium_map = HELPERS["create_folium_map"]
-NOMINATIM_SEARCH_URL = HELPERS["NOMINATIM_SEARCH_URL"]
-NOMINATIM_HEADERS = HELPERS["NOMINATIM_HEADERS"]
+geocode_location = ngs.geocode_location
+reset_drawn_boundary = ngs.reset_drawn_boundary
+create_folium_map = ngs.create_folium_map
+NOMINATIM_SEARCH_URL = ngs.NOMINATIM_SEARCH_URL
+NOMINATIM_HEADERS = ngs.NOMINATIM_HEADERS
 
 
 @pytest.fixture(autouse=True)
