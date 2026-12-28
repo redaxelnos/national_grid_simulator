@@ -2,28 +2,57 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
+  verify:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Install Ruff
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff==0.17.6
+          pip install -r requirements.txt
+          pip install ruff==0.17.6
 
       - name: Lint and format check with Ruff
         run: |
           ruff check .
           ruff format --check .
+
+      - name: Compile application entrypoint
+        run: python -m py_compile national_grid_simulator.py
+
+      - name: Verify dependency imports
+        run: |
+          python -c "
+          import streamlit
+          import streamlit_folium
+          import folium
+          import pydeck
+          import pandas
+          import numpy
+          import shapely
+          import requests
+          import psycopg2
+          print('All national_grid_simulator dependencies imported successfully')
+          "

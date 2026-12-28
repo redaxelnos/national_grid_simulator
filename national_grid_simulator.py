@@ -100,18 +100,25 @@ st.markdown("""
 from __future__ import annotations
 
 import json
+import math
 import logging
 import os
 from typing import Callable
 
 import folium
 import pandas as pd
-import psycopg2
 import pydeck as pdk
 import requests
 import streamlit as st
+from ev_grid_shared import (
+    build_pydeck_layers,
+    extract_transmission_paths,
+    inject_accessible_theme,
+    parse_map_selection,
+)
 from folium.plugins import Draw
 from shapely.geometry import shape
+from sqlalchemy import create_engine
 from streamlit_folium import st_folium
 
 from grid_domain import (
@@ -148,11 +155,16 @@ from grid_domain import (
     format_distance,
     format_stress_index,
     get_iso_for_point,
-    get_voltage_color,
-    get_voltage_width,
     is_unmapped_iso,
     resolve_site_iso,
     round_distance_columns,
+)
+from shortlist_utils import (
+    DEFAULT_WEIGHTS,
+    SHORTLIST_DISPLAY_COLUMNS,
+    compute_suitability_scores,
+    export_shortlist_csv,
+    export_shortlist_geojson,
 )
 
 # ---------------------------------------------------------
@@ -179,6 +191,20 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
     return default
 
 
+def _normalize_db_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg2://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
+@st.cache_resource
+def get_db_engine():
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    return create_engine(_normalize_db_url(db_url), pool_pre_ping=True)
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
 # ---------------------------------------------------------
@@ -465,6 +491,28 @@ def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
         eia_key = None
     return fetch_eia_region_load(respondent=respondent, api_key=eia_key)
 
+def compute_zoom_for_bounds(
+    bounds,
+    map_width_px: int = 900,
+    map_height_px: int = 600,
+    min_zoom: float = 3.0,
+    max_zoom: float = 14.0,
+) -> float:
+    """Compute a PyDeck Web Mercator zoom level that frames the full (minx, miny, maxx, maxy) bounds."""
+    minx, miny, maxx, maxy = bounds
+    lon_span = max(float(maxx) - float(minx), 1e-4)
+
+    def _mercator_y(lat_deg: float) -> float:
+        clamped = max(min(float(lat_deg), 85.0), -85.0)
+        lat_rad = math.radians(clamped)
+        return math.log(math.tan(math.pi / 4.0 + lat_rad / 2.0))
+
+    lat_merc_span = max(abs(_mercator_y(maxy) - _mercator_y(miny)), 1e-4)
+
+    zoom_lon = math.log2((360.0 / lon_span) * (map_width_px / 512.0))
+    zoom_lat = math.log2((2.0 * math.pi / lat_merc_span) * (map_height_px / 512.0))
+    computed = min(zoom_lon, zoom_lat) - 0.35
+    return round(max(min_zoom, min(max_zoom, computed)), 2)
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
     """Format regional grid load clearly distinguishing live telemetry vs. baseline fallback."""
@@ -479,7 +527,6 @@ def enrich_candidate_sites(
     df: pd.DataFrame,
     is_stress_mode: bool,
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
-    j40_filter: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int]:
     """Round distances, resolve per-site ISOs & EIA-930 loads, and compute unified stress/tiers."""
     if df is None or df.empty:
@@ -591,7 +638,7 @@ j40_filter = st.sidebar.checkbox(
         )
 
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 25.0).clip(100.0, 2500.0)
+        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
 
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
@@ -603,7 +650,7 @@ j40_filter = st.sidebar.checkbox(
         metric_label = KPI_CRITICAL_STRESS_SITES
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 200.0).clip(100.0, 2500.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
 
         def _apply_distance_tier(row):
             tier = classify_distance_tier(row["dist_miles"])
@@ -653,9 +700,19 @@ def enrich_active_chargers(
         )
     ]
 
+    if "ev_network" in out.columns:
+        out["ev_network"] = (
+            out["ev_network"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .replace("", "Unspecified Network")
+        )
+    else:
+        out["ev_network"] = "Unspecified Network"
+
     out["site_title"] = out["station_name"]
     out["status"] = "Active DC Fast-Charging Hub"
-    out["j40_status"] = "N/A (Existing Infrastructure)"
     out["dist_miles"] = 0.0
     out["trans_dist_miles"] = 0.0
     out["dist_miles_str"] = format_distance(0.0)
@@ -771,8 +828,20 @@ STYLE_MAP = {
     "Dark Matter": "darkmatter",
 }
 
+PDK_STYLE_MAP = {
+    "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+    "Positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+    "Dark Matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+}
 
 def create_folium_map(style_key: str, center: list[float], zoom: int) -> folium.Map:
+
+def create_folium_map(
+    style_key: str,
+    center: list[float],
+    zoom: int,
+    saved_geojson: dict | None = None,
+) -> folium.Map:
     carto_key = _get_secret("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
         f"https://basemaps.cartocdn.com/rastertiles/{STYLE_MAP[style_key]}/{{z}}/{{x}}/{{y}}.png"
@@ -786,7 +855,7 @@ def create_folium_map(style_key: str, center: list[float], zoom: int) -> folium.
         attr="&copy; CARTO",
     )
     Draw(
-        export=False,
+        export=True,
         draw_options={
             "polyline": False,
             "circle": False,
@@ -796,6 +865,17 @@ def create_folium_map(style_key: str, center: list[float], zoom: int) -> folium.
             "rectangle": True,
         },
     ).add_to(m)
+    if saved_geojson:
+        folium.GeoJson(
+            saved_geojson,
+            name="Active Boundary",
+            style_function=lambda _: {
+                "color": "#58a6ff",
+                "weight": 2,
+                "fillColor": "#58a6ff",
+                "fillOpacity": 0.15,
+            },
+        ).add_to(m)
     return m
 
 
@@ -965,16 +1045,78 @@ def render_app():
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
+    inject_accessible_theme(include_iso_badge=True, include_stapp=True)
     st.markdown(
         """
         <style>
-            .stApp { background-color: #0d1117; color: #c9d1d9; }
-            div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
-            div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
-            hr { border-color: #30363d; margin: 0.5rem 0; }
-            .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
             .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
             .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+            div[data-testid="stMetricValue"],
+            div[data-testid="stMetricValue"] > div {
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                font-variant-numeric: tabular-nums;
+                font-size: 1.75rem;
+                color: #f0f6fc;
+            }
+            div[data-testid="stMetricLabel"] {
+                font-size: 0.875rem;
+                text-transform: uppercase;
+                letter-spacing: 0.05rem;
+                color: #8b949e;
+            }
+            .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
+            .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
+                color: #ff7b72;
+            }
+            .st-key-critical_kpi_alert div[data-testid="stMetric"] {
+                border-left: 3px solid #f5a623;
+                padding-left: 0.75rem;
+            }
+            hr { border-color: #30363d; margin: 0.5rem 0; }
+            .iso-badge {
+                background-color: #1f2937;
+                color: #c9d1d9;
+                padding: 0.25rem 0.625rem;
+                border-radius: 0.25rem;
+                font-size: 0.875rem;
+                line-height: 1.4;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #30363d;
+                display: inline-block;
+                margin: 0.125rem;
+            }
+            .iso-badge code {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                font-size: 0.8125rem;
+                color: #58a6ff;
+                background-color: rgba(88, 166, 255, 0.14);
+                padding: 0.0625rem 0.3125rem;
+                border-radius: 0.1875rem;
+            }
+            .fallback-badge {
+                background-color: #3b2e13;
+                color: #f5c542;
+                padding: 0.25rem 0.6rem;
+                border-radius: 0.25rem;
+                font-size: 0.8125rem;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #d29922;
+                display: inline-block;
+                margin: 0.2rem 0;
+                font-weight: 600;
+            }
+            .live-badge {
+                background-color: #133124;
+                color: #3fb950;
+                padding: 0.25rem 0.6rem;
+                border-radius: 0.25rem;
+                font-size: 0.8125rem;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                border: 1px solid #2ea043;
+                display: inline-block;
+                margin: 0.2rem 0;
+                font-weight: 600;
+            }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1176,6 +1318,8 @@ if not is_eia_live:
         map_zoom = 6
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
     else:
+        st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
+        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
         st.sidebar.markdown(
             "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
         )
@@ -1211,6 +1355,8 @@ if not is_eia_live:
 
         if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
             reset_drawn_boundary(st.session_state)
+            st.session_state.pop("drawn_polygon_geojson", None)
+            st.session_state["draw_map_reset_id"] = st.session_state.get("draw_map_reset_id", 0) + 1
             st.rerun()
 
     st.sidebar.markdown("---")
@@ -1580,6 +1726,39 @@ def execute_postgis_queries(
     )
 
 
+    st.sidebar.markdown("---")
+    with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
+    st.sidebar.header("🏆 Suitability Ranking Weights")
+    w_ev_desert = st.sidebar.slider(
+        "EV Desert Distance Weight",
+        min_value=0,
+        max_value=100,
+        value=int(DEFAULT_WEIGHTS["ev_desert"]),
+        step=5,
+        help="Prioritize candidate sites farther from existing DC fast-charging hubs (dist_miles).",
+    )
+    w_grid_proximity = st.sidebar.slider(
+        "Grid Proximity & Low Stress Weight",
+        min_value=0,
+        max_value=100,
+        value=int(DEFAULT_WEIGHTS["grid_proximity"]),
+        step=5,
+        help="Prioritize candidate sites closer to transmission lines (trans_dist_miles) with lower composite grid stress (real_grid_stress).",
+    )
+    w_justice40 = st.sidebar.slider(
+        "Justice40 DAC Equity Weight",
+        min_value=0,
+        max_value=100,
+        value=int(DEFAULT_WEIGHTS["justice40"]),
+        step=5,
+        help="Prioritize candidate sites located in Justice40 Disadvantaged Communities (is_j40_dac).",
+    )
+    shortlist_weights = {
+        "ev_desert": float(w_ev_desert),
+        "grid_proximity": float(w_grid_proximity),
+        "justice40": float(w_justice40),
+    }
+
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     postgis_envelope = execute_postgis_queries(polygon_str, show_transmission)
     df, chargers_df, trans_df = postgis_envelope.data
@@ -1595,7 +1774,18 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
     with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
         methodology_blocks = []
         for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
+            if "Justice40" in heading:
+                continue
             methodology_blocks.append(f"**{heading}**")
+            for b in bullets:
+                methodology_blocks.append(f"* {b}")
+        methodology_blocks.extend([
+            "**Policy & Equity Verification Note**",
+            "* Federal Justice40 Disadvantaged Community (DAC) and IRS Section 30C census-tract eligibility are not computed inside this simulator. Planners should verify parcel-level census-tract eligibility directly against official CEJST and IRS/ANL Section 30C mapping portals.",
+            "**Per-Site Balancing Authority Resolution**",
+            "* Each candidate site is matched against 14 non-overlapping U.S. balancing authority polygons using its exact coordinates.",
+            "* Live EIA-930 electrical load is fetched once per unique balancing authority present in your selection and cached for 1 hour. Sites outside mapped footprints are labeled **Unmapped Balancing Authority** and scored using a documented 70.0% baseline load.",
+        ])
             methodology_blocks.extend(f"* {b}" for b in bullets)
         methodology_blocks.extend(
             [
@@ -1615,8 +1805,15 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
     )
 
     # ---------------------------------------------------------
-    # Interactive Folium Map
+    # Interactive Folium Map (Custom Drawing Mode Only)
     # ---------------------------------------------------------
+    if input_mode == CONTROL_CUSTOM_BOUNDARY:
+        saved_geojson = st.session_state.get("drawn_polygon_geojson")
+        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=saved_geojson)
+        draw_map_key = f"interactive_map_{st.session_state.get('draw_map_reset_id', 0)}"
+        map_container = st.container()
+        with map_container:
+            draw_output = st_folium(m, width="100%", height=400, key=draw_map_key)
     m = create_folium_map(basemap_style, map_center, map_zoom)
 
     map_container = st.container()
@@ -1632,9 +1829,11 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
             )
             if draw_output and draw_output.get("last_active_drawing"):
                 geom_dict = draw_output["last_active_drawing"]["geometry"]
-                active_polygon = shape(geom_dict)
-        else:
-            st_folium(m, width="100%", height=400, key=f"static_iso_map_{basemap_style}")
+                if geom_dict:
+                    st.session_state["drawn_polygon_geojson"] = geom_dict
+                    saved_geojson = geom_dict
+        if saved_geojson:
+            active_polygon = shape(saved_geojson)
 
     if not active_polygon:
         st.info(
@@ -2243,13 +2442,15 @@ if show_transmission and not trans_df.empty:
         ST_X(c.geom) AS source_lon,
         ST_Y(c.geom) AS source_lat,
         e.station_name AS nearest_charger,
+        e.ev_network AS nearest_ev_network,
+        e.ports AS nearest_ports,
         ST_X(e.geom) AS target_lon,
         ST_Y(e.geom) AS target_lat,
         ROUND((ST_Distance(c.geom::geography, e.geom::geography) / 1609.34)::numeric, 2)::double precision AS dist_miles,
         ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles
     FROM regional_candidates c
     CROSS JOIN LATERAL (
-        SELECT e_sub.station_name, e_sub.geom AS geom
+        SELECT e_sub.station_name, e_sub.ev_network, e_sub.ports, e_sub.geom AS geom
         FROM ev_chargers e_sub
         ORDER BY c.geom <-> e_sub.geom
         LIMIT 1
@@ -2268,6 +2469,7 @@ if show_transmission and not trans_df.empty:
     )
     SELECT
         ev_chargers.station_name,
+        ev_chargers.ev_network,
         ev_chargers.ports,
         ST_X(ev_chargers.geom) AS lon,
         ST_Y(ev_chargers.geom) AS lat
@@ -2286,6 +2488,45 @@ if show_transmission and not trans_df.empty:
     WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
     """
 
+    with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+        try:
+            engine = get_db_engine()
+            with engine.connect() as conn:
+                df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+                chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+
+                if not df.empty:
+                    target_chargers = (
+                        df[["nearest_charger", "target_lon", "target_lat"]]
+                        .drop_duplicates(subset=["target_lon", "target_lat"])
+                        .copy()
+                    )
+                    target_chargers["station_name"] = target_chargers["nearest_charger"]
+                    target_chargers["ports"] = 4
+                    target_chargers["lon"] = target_chargers["target_lon"]
+                    target_chargers["lat"] = target_chargers["target_lat"]
+                    chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+
+                trans_df = pd.DataFrame()
+                if show_transmission:
+                    rows = conn.exec_driver_sql(transmission_query, (polygon_str,)).fetchall()
+                    paths = []
+                    for row in rows:
+                        voltage = row[0]
+                        geojson_str = row[1]
+                        if geojson_str:
+                            geom_dict = json.loads(geojson_str)
+                            coords = geom_dict.get("coordinates", [])
+                            if geom_dict.get("type") == "LineString":
+                                paths.append({"path": coords, "voltage": voltage})
+                            elif geom_dict.get("type") == "MultiLineString":
+                                for line_coords in coords:
+                                    paths.append({"path": line_coords, "voltage": voltage})
+                    trans_df = pd.DataFrame(paths)
+                    if not trans_df.empty:
+                        trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+                        trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
+        except Exception as exc:
     with st.spinner(
         "Loading regional charging stations, candidate sites, and transmission corridors..."
     ):
@@ -2296,15 +2537,32 @@ if show_transmission and not trans_df.empty:
             chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
 
             if not df.empty:
+                target_cols = ["nearest_charger", "target_lon", "target_lat"]
+                if "nearest_ev_network" in df.columns:
+                    target_cols.append("nearest_ev_network")
+                if "nearest_ports" in df.columns:
+                    target_cols.append("nearest_ports")
                 target_chargers = (
-                    df[["nearest_charger", "target_lon", "target_lat"]]
+                    df[target_cols]
                     .drop_duplicates(subset=["target_lon", "target_lat"])
                     .copy()
                 )
                 target_chargers["station_name"] = target_chargers["nearest_charger"]
-                target_chargers["ports"] = 4
+                target_chargers["ev_network"] = (
+                    target_chargers["nearest_ev_network"]
+                    if "nearest_ev_network" in target_chargers.columns
+                    else None
+                )
+                target_chargers["ports"] = (
+                    target_chargers["nearest_ports"].fillna(4)
+                    if "nearest_ports" in target_chargers.columns
+                    else 4
+                )
                 target_chargers["lon"] = target_chargers["target_lon"]
                 target_chargers["lat"] = target_chargers["target_lat"]
+                target_chargers = target_chargers[["station_name", "ev_network", "ports", "lon", "lat"]]
+                chargers_df = pd.concat([chargers_df, target_chargers], ignore_index=True).drop_duplicates(
+                    subset=["lon", "lat"], keep="first"
                 chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(
                     subset=["lon", "lat"]
                 )
@@ -2314,6 +2572,7 @@ if show_transmission and not trans_df.empty:
                 cur = conn.cursor()
                 cur.execute(transmission_query, (polygon_str,))
                 rows = cur.fetchall()
+                trans_df = extract_transmission_paths(rows)
                 paths = []
                 for row in rows:
                     voltage = row[0]
@@ -2377,8 +2636,8 @@ if show_transmission and not trans_df.empty:
         df=df,
         is_stress_mode=is_stress_mode,
         load_fetcher=fetch_real_time_grid_load,
-        j40_filter=j40_filter,
     )
+    ranked_df = compute_suitability_scores(df, shortlist_weights)
     chargers_df = enrich_active_chargers(
         chargers_df=chargers_df,
         iso_loads=iso_loads,
@@ -2404,7 +2663,7 @@ if show_transmission and not trans_df.empty:
         load_val, is_live, _ = iso_loads.get(code, fetch_real_time_grid_load(code))
         load_tag = format_load_display(load_val, is_live, code)
         st.sidebar.markdown(
-            f"<span class='iso-badge'>{name} ({code}) · {load_tag}</span>",
+            f"<span class='iso-badge'>{name} <code>{code}</code> · {load_tag}</span>",
             unsafe_allow_html=True,
         )
 
@@ -2413,7 +2672,17 @@ if show_transmission and not trans_df.empty:
     # ---------------------------------------------------------
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Selected Candidate Sites", f"{len(df):,}")
-    col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+    with col2:
+        if metric_val > 0:
+            with st.container(key="critical_kpi_alert"):
+                st.metric(
+                    metric_label,
+                    f"{metric_val:,}",
+                    delta="Action required",
+                    delta_color="inverse",
+                )
+        else:
+            st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
     col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
     col4.metric(
         KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
@@ -2436,9 +2705,14 @@ if show_transmission and not trans_df.empty:
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
-    filter_actions = [f"• **Balancing Authorities in Selection:** {iso_names_str}"]
+    filter_actions = [f"- **Balancing Authorities in Selection:** {iso_names_str}"]
 
     if layer_focus == "Comparative (Both Layers)":
+        filter_actions.append("- **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs.")
+    elif layer_focus == "Candidate Gas Station Retrofits Only":
+        filter_actions.append("- **Infrastructure Layer:** Showing candidate gas station conversion sites only.")
+    else:
+        filter_actions.append("- **Infrastructure Layer:** Showing existing active fast-charging hubs only.")
         filter_actions.append(
             "• **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
         )
@@ -2452,38 +2726,55 @@ if show_transmission and not trans_df.empty:
         )
 
     if show_transmission:
-        filter_actions.append("• **Map Overlay:** High-Voltage Transmission Lines enabled.")
+        filter_actions.append("- **Map Overlay:** High-Voltage Transmission Lines enabled.")
 
     if is_stress_mode:
         filter_actions.append(
-            "• **Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
+            "- **Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
         )
     else:
         filter_actions.append(
-            "• **Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
+            "- **Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
         )
 
     if j40_filter:
+        filter_actions.append("- **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites.")
         filter_actions.append(
             "• **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites."
         )
     else:
-        filter_actions.append("• **Equity Filter:** Showing all candidate sites.")
+        filter_actions.append("- **Equity Filter:** Showing all candidate sites.")
 
     if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
+        filter_actions.append("- **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub.")
         filter_actions.append(
             "• **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
         )
     else:
-        filter_actions.append("• **Charger Distance Connections:** Hidden for the current view.")
+        filter_actions.append("- **Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"• **Basemap:** {basemap_style}")
-    st.info("**Active Evaluation Settings:**\n" + "\n".join(filter_actions))
+    filter_actions.append(f"- **Basemap:** {basemap_style}")
+    st.info("**Active Evaluation Settings:**\n\n" + "\n".join(filter_actions))
     st.markdown("---")
 
     # ---------------------------------------------------------
     # PyDeck 3D Visualization Layer & Shared Persistent Legend
     # ---------------------------------------------------------
+    show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
+    show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
+
+    # Shared PyDeck layer stack (includes id="charger_core", id="charger_halo", and id="candidate_sites")
+    layers = build_pydeck_layers(
+        trans_df=trans_df,
+        candidates_df=df,
+        chargers_df=chargers_df,
+        show_transmission=show_transmission,
+        show_arcs=show_arcs,
+        show_candidates=show_candidates,
+        show_chargers=show_chargers,
+        charger_core_elevation=40,
+        charger_halo_stroked=True,
+    )
     layers = []
 
     if show_transmission and not trans_df.empty:
@@ -2574,10 +2865,11 @@ if show_transmission and not trans_df.empty:
         )
 
     centroid = active_polygon.centroid
+    dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
     view_state = pdk.ViewState(
         latitude=centroid.y,
         longitude=centroid.x,
-        zoom=10 if input_mode == CONTROL_SELECT_REGION else 11,
+        zoom=dynamic_zoom,
         pitch=camera_pitch,
         bearing=camera_bearing,
     )
@@ -2594,7 +2886,7 @@ if show_transmission and not trans_df.empty:
     }
 
     r = pdk.Deck(
-        map_style="dark",
+        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Voyager"]),
         layers=layers,
         initial_view_state=view_state,
         tooltip=tooltip,
@@ -2773,22 +3065,93 @@ if selected_site:
             st.markdown("✅ **Site Permitting:** Complete and Operational.")
             st.markdown("✅ **Utility Interconnection:** Fully Energized.")
     # ---------------------------------------------------------
+    # Ranked Candidate Shortlist Table & CSV / GeoJSON Export
+    # ---------------------------------------------------------
+    st.markdown("---")
+    header_col, csv_col, geojson_col = st.columns([3, 1, 1])
+    with header_col:
+        st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
+
+    csv_payload = export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
+    geojson_payload = (
+        export_shortlist_geojson(ranked_df)
+        if not ranked_df.empty
+        else b'{"type":"FeatureCollection","features":[]}'
+    )
+    export_disabled = ranked_df.empty
+
+    with csv_col:
+        st.download_button(
+            label="⬇️ Export Ranked CSV",
+            data=csv_payload,
+            file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
+            mime="text/csv",
+            disabled=export_disabled,
+            use_container_width=True,
+            key="national_download_csv",
+        )
+
+    with geojson_col:
+        st.download_button(
+            label="🗺️ Export GeoJSON",
+            data=geojson_payload,
+            file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
+            mime="application/geo+json",
+            disabled=export_disabled,
+            use_container_width=True,
+            key="national_download_geojson",
+        )
+
+    table_selection = None
+    if ranked_df.empty:
+        st.warning(
+            "No candidate sites match the active filters. Adjust your boundary or disable the "
+            "Justice40 DAC filter to view and export ranked candidates."
+        )
+    else:
+        display_cols = [c for c in SHORTLIST_DISPLAY_COLUMNS if c in ranked_df.columns]
+        table_selection = st.dataframe(
+            ranked_df[display_cols],
+            width="stretch",
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="national_shortlist_table",
+            column_config={
+                "rank": st.column_config.NumberColumn("Rank", format="%d"),
+                "site_title": st.column_config.TextColumn("Site Name"),
+                "suitability_score": st.column_config.ProgressColumn(
+                    "Suitability Score",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f",
+                ),
+                "status": st.column_config.TextColumn("Classification"),
+                "dist_miles": st.column_config.NumberColumn("Nearest DCFC (mi)", format="%.2f"),
+                "trans_dist_miles": st.column_config.NumberColumn("Transmission Gap (mi)", format="%.2f"),
+                "real_grid_stress": st.column_config.NumberColumn("Grid Stress", format="%.1f"),
+                "j40_status": st.column_config.TextColumn("Justice40 DAC"),
+                "source_lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
+                "source_lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
+                "nearest_charger": st.column_config.TextColumn("Nearest Active DCFC"),
+            },
+        )
+
+    # ---------------------------------------------------------
     # Dynamic Bottom Drawer: Site Due Diligence Dossier & Unified CAPEX
     # ---------------------------------------------------------
     st.markdown("---")
     st.subheader("📋 Site Due Diligence Dossier")
 
-    selected_site = None
-    site_type = None
+    selected_site, site_type = parse_map_selection(map_selection)
 
-    if map_selection and getattr(map_selection, "selection", None):
-        sel_objects = map_selection.selection.get("objects", {})
-        if sel_objects.get("candidate_sites"):
-            selected_site = sel_objects["candidate_sites"][0]
-            site_type = "candidate"
-        elif sel_objects.get("charger_core"):
-            selected_site = sel_objects["charger_core"][0]
-            site_type = "charger"
+    if selected_site is None and table_selection and getattr(table_selection, "selection", None):
+        selected_rows = table_selection.selection.get("rows", [])
+        if selected_rows:
+            row_idx = selected_rows[0]
+            if 0 <= row_idx < len(ranked_df):
+                selected_site = ranked_df.iloc[row_idx].to_dict()
+                site_type = "candidate"
 
     if selected_site:
         site_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
@@ -2810,8 +3173,10 @@ if selected_site:
         with col_a:
             st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
             if site_type == "candidate":
+                if "suitability_score" in selected_site and pd.notna(selected_site.get("suitability_score")):
+                    rank_text = f" (#{int(selected_site['rank'])})" if pd.notna(selected_site.get("rank")) else ""
+                    st.markdown(f"**Suitability Score:** `{float(selected_site['suitability_score']):.1f} / 100`{rank_text}")
                 st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
-                st.markdown(f"**Justice40 Status:** `{selected_site.get('j40_status', 'No')}`")
                 st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
                 st.markdown(
                     f"**Distance to Nearest Fast Charger:** `{format_distance(selected_site.get('dist_miles'))} mi`"
@@ -2822,6 +3187,7 @@ if selected_site:
             else:
                 st.markdown("**Classification:** Active DC Fast-Charging Hub")
                 st.markdown(
+                    f"**Operating Network:** `{selected_site.get('ev_network') or 'Unspecified Network'}`"
                     f"**Operating Network:** `{selected_site.get('ev_network', 'Unknown')}`"
                 )
                 st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
@@ -2917,7 +3283,6 @@ if selected_site:
             "👆 Click any 3D pillar (candidate gas station) or green marker (active EV charger) "
             "on the map above to load its Site Due Diligence Dossier and CAPEX breakdown here."
         )
-
 
 if __name__ == "__main__":
     render_app()
