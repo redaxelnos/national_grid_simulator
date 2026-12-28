@@ -274,6 +274,7 @@ from grid_domain import (
     get_iso_for_point,
     is_unmapped_iso,
     resolve_site_iso,
+    resolve_site_isos,
     round_distance_columns,
 )
 from shortlist_utils import (
@@ -1144,10 +1145,7 @@ def enrich_candidate_sites(
     enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
 
     # Resolve each site's own balancing authority from its exact coordinates
-    resolved_isos = [
-        resolve_site_iso(lon, lat)
-        for lon, lat in zip(enriched["source_lon"], enriched["source_lat"], strict=True)
-    ]
+    resolved_isos = resolve_site_isos(enriched["source_lon"], enriched["source_lat"])
     enriched["site_iso_code"] = [code for code, _ in resolved_isos]
     enriched["site_iso_name"] = [name for _, name in resolved_isos]
 
@@ -1346,9 +1344,7 @@ def enrich_active_chargers(
         return pd.DataFrame()
 
     out = chargers_df.copy()
-    resolved_isos = [
-        resolve_site_iso(lon, lat) for lon, lat in zip(out["lon"], out["lat"], strict=True)
-    ]
+    resolved_isos = resolve_site_isos(out["lon"], out["lat"])
     out["site_iso_code"] = [code for code, _ in resolved_isos]
     out["site_iso_name"] = [name for _, name in resolved_isos]
 
