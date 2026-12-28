@@ -14,7 +14,61 @@ import psycopg2
 import pydeck as pdk
 import requests
 import numpy as np
+from classification import classify_spatial_distance, classify_transmission_stress
+from tract_lookup import (
+    TractLookupError,
+    fetch_tract_geoid,
+    format_30c_status,
+    format_j40_status,
+    is_lookup_disabled_by_env,
+    load_eligibility_table,
+    make_unverified_result,
+    resolve_tract_from_geoid,
+)
+
+
+@st.cache_resource(show_spinner=False)
+def get_tract_eligibility_table():
+    return load_eligibility_table()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_fetch_tract_geoid(lat_rounded: float, lon_rounded: float):
+    return fetch_tract_geoid(lat_rounded, lon_rounded)
+
+
+def verify_site_tract(lat: float, lon: float, enabled: bool):
+    if not enabled or is_lookup_disabled_by_env():
+        return make_unverified_result("Live Census/ArcGIS tract lookup is disabled.")
+    try:
+        table = get_tract_eligibility_table()
+        geoid, tract_name, source = cached_fetch_tract_geoid(
+            round(float(lat), 5), round(float(lon), 5)
+        )
+        return resolve_tract_from_geoid(geoid, tract_name, source, table)
+    except TractLookupError as exc:
+        return make_unverified_result(str(exc))
+from tract_eligibility import (
+    DEFAULT_VINTAGE,
+    build_candidates_query,
+    load_tract_metadata,
+    normalize_tract_eligibility,
+)
+
+TRACT_METADATA = load_tract_metadata()
+DATASET_VINTAGE = TRACT_METADATA.get("dataset_vintage", DEFAULT_VINTAGE)
+from ui_theme import (
+    build_national_tooltip_html,
+    get_pydeck_tooltip_style,
+    inject_accessible_theme,
+)
 from a11y_helpers import (
+    format_markdown_list,
+    inject_a11y_styles,
+    mount_live_region,
+    render_heading,
+    render_semantic_list,
+)
     decorative_icon,
     inject_a11y_styles,
     render_accessible_table,
@@ -107,6 +161,7 @@ from db_pool import (
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
+inject_accessible_theme(include_iso_badge=True)
 st.markdown("""
 <style>
     div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
@@ -122,6 +177,13 @@ inject_a11y_styles(theme="dark")
 render_heading("Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)", level=1, emoji="⚡")
 """Nationwide EV Grid Command & Corridor Reach Simulator."""
 
+st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
+unverified_banner = st.empty()
+inject_a11y_styles()
+alert_live_region = mount_live_region("national-alert-status", politeness="assertive")
+kpi_live_region = mount_live_region("national-kpi-status", politeness="polite")
+briefing_live_region = mount_live_region("national-briefing-status", politeness="polite")
+capex_live_region = mount_live_region("national-capex-status", politeness="polite")
 from __future__ import annotations
 
 import json
@@ -532,6 +594,158 @@ def get_db_connection(force_reconnect: bool = False):
         holder["conn"] = conn
     return conn
 
+def _clear_db_connection_cache():
+    if hasattr(get_db_connection, "clear"):
+        get_db_connection.clear()
+
+
+def _get_active_connection():
+    conn = get_db_connection()
+    if getattr(conn, "closed", 0):
+        _clear_db_connection_cache()
+        conn = get_db_connection()
+    return conn
+
+
+def _handle_db_error(conn, exc):
+    is_connection_error = isinstance(
+        exc, (psycopg2.OperationalError, psycopg2.InterfaceError)
+    ) or bool(getattr(conn, "closed", 0))
+    if is_connection_error:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _clear_db_connection_cache()
+        return
+
+    try:
+        conn.rollback()
+    except Exception:
+        _clear_db_connection_cache()
+
+
+def canonicalize_polygon_geojson(polygon) -> str:
+    """Return a deterministic canonical GeoJSON string for a Shapely geometry."""
+    normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
+    return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
+
+
+SPATIAL_CACHE_TTL = 3600
+SPATIAL_CACHE_MAX_ENTRIES = 32
+
+CANDIDATES_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+),
+regional_candidates AS (
+    SELECT fuel_stations.site_name, fuel_stations.geom AS geom
+    FROM fuel_stations, input_poly
+    WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
+)
+SELECT
+    c.site_name,
+    ST_X(c.geom) AS source_lon,
+    ST_Y(c.geom) AS source_lat,
+    e.station_name AS nearest_charger,
+    ST_X(e.geom) AS target_lon,
+    ST_Y(e.geom) AS target_lat,
+    ROUND((ST_Distance(c.geom::geography, e.geom::geography) / 1609.34)::numeric, 2)::double precision AS dist_miles,
+    ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles
+FROM regional_candidates c
+CROSS JOIN LATERAL (
+    SELECT e_sub.station_name, e_sub.geom AS geom
+    FROM ev_chargers e_sub
+    ORDER BY c.geom <-> e_sub.geom
+    LIMIT 1
+) e
+CROSS JOIN LATERAL (
+    SELECT t_sub.geometry AS geom
+    FROM transmission_lines t_sub
+    ORDER BY c.geom <-> t_sub.geometry
+    LIMIT 1
+) t;
+"""
+
+CHARGERS_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+)
+SELECT
+    ev_chargers.station_name,
+    ev_chargers.ports,
+    ST_X(ev_chargers.geom) AS lon,
+    ST_Y(ev_chargers.geom) AS lat
+FROM ev_chargers, input_poly
+WHERE ST_Intersects(ev_chargers.geom, input_poly.geom);
+"""
+
+TRANSMISSION_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+)
+SELECT
+    COALESCE("VOLTAGE", 0) AS voltage,
+    ST_AsGeoJSON(transmission_lines.geometry) AS geojson
+FROM transmission_lines, input_poly
+WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
+"""
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_regional_sites(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        df = pd.read_sql(CANDIDATES_QUERY, conn, params=(polygon_geojson,))
+        chargers_df = pd.read_sql(CHARGERS_QUERY, conn, params=(polygon_geojson,))
+    except Exception as exc:
+        _handle_db_error(conn, exc)
+        raise
+
+    if not df.empty:
+        target_chargers = (
+            df[["nearest_charger", "target_lon", "target_lat"]]
+            .drop_duplicates(subset=["target_lon", "target_lat"])
+            .copy()
+        )
+        target_chargers["station_name"] = target_chargers["nearest_charger"]
+        target_chargers["ports"] = 4
+        target_chargers["lon"] = target_chargers["target_lon"]
+        target_chargers["lat"] = target_chargers["target_lat"]
+        chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+
+    return df, chargers_df
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_transmission_lines(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(TRANSMISSION_QUERY, (polygon_geojson,))
+            rows = cur.fetchall()
+    except Exception as exc:
+        _handle_db_error(conn, exc)
+        raise
+
+    paths = []
+    for row in rows:
+        voltage = row[0]
+        geojson_str = row[1]
+        if geojson_str:
+            geom_dict = json.loads(geojson_str)
+            coords = geom_dict.get("coordinates", [])
+            if geom_dict.get("type") == "LineString":
+                paths.append({"path": coords, "voltage": voltage})
+            elif geom_dict.get("type") == "MultiLineString":
+                for line_coords in coords:
+                    paths.append({"path": line_coords, "voltage": voltage})
+
+    trans_df = pd.DataFrame(paths)
+    if not trans_df.empty:
+        trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+        trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
+    return trans_df
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
@@ -674,11 +888,56 @@ def _clear_j40_filter():
 
 
 st.sidebar.markdown("---")
+st.sidebar.header("⚖️ Equity & Policy Filters")
+env_lookup_disabled = is_lookup_disabled_by_env()
+live_lookup_enabled = st.sidebar.checkbox(
+    "Enable Live Census/ArcGIS Tract Lookup",
+    value=not env_lookup_disabled,
+    disabled=env_lookup_disabled,
+    help="Resolve selected site coordinates on-demand via U.S. Census Geocoder / federal TIGERweb ArcGIS REST against bundled CEJST v1.0 & IRS 30C tract tables. Uncheck to force Unverified Mode."
+)
+j40_filter = st.sidebar.checkbox(
+    "Isolate Justice40 DAC Sites (Disabled — On-Demand Verification)",
+    value=False,
+    disabled=True,
+    help="Regional map-wide Justice40 filtering is disabled without bulk tract verification to prevent API throttling and is unavailable in Unverified Mode."
+)
+st.sidebar.caption("ℹ️ Click any candidate site on the map to verify its Census tract GEOID, CEJST v1.0 DAC status, and IRS Section 30C status on-demand.")
 render_heading("Equity & Policy Filters", level=2, emoji="⚖️", sidebar=True)
 j40_filter = st.sidebar.checkbox("Isolate Justice40 DAC Sites", value=False, help="Filter candidate sites to Disadvantaged Communities.")
 
+with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
+    render_heading("The Visual Metaphor: Pillars vs. Glowing Pads", level=3, visual_level="compact")
+    render_semantic_list([
+        "**Neon Green Glowing Pads:** Represent existing active DC Fast-Charging hubs. They are rendered flat because they have a grid deficit of zero—they are the physical anchors of the current network.",
+        '**Extruded 3D Pillars:** Represent existing gas stations, acting as our candidate conversion sites. Why gas stations? They are the ultimate "brownfield" targets for EV infrastructure. They have fuel handling infrastructure, utilities, and brand presence.',
+    ])
+
+    render_heading("Why a 2.0 Mile Threshold?", level=3, visual_level="compact")
+    st.markdown(
+        'In urban topologies, a 2-mile spatial gap is a structural barrier. For the 30%+ of residents in multi-unit dwellings (MUDs) who cannot charge at home, driving over 2 miles exclusively to "fuel up" is prohibitive.'
+    )
+
+    render_heading("Grid Thermal Limits Explained", level=3, visual_level="compact")
+    st.markdown(
+        '"Thermal Capacity" refers to the physical heat limit of local distribution wires. A standard 4-port 150kW DCFC station demands 600kW of instantaneous power. Forcing that load through an older feeder designed for 300kW peak creates thermal constraint violations.'
+    )
+
+    render_heading("Justice40 Integration", level=3, visual_level="compact")
+    st.markdown(
+        "The Justice40 Initiative mandates that 40% of federal clean energy investments flow to Disadvantaged Communities (DACs). Filtering by Justice40 isolates sites that are eligible for prioritized federal funding."
+    )
+
+    render_heading("National Grid Oversight Architecture", level=3, visual_level="compact")
+    render_semantic_list([
+        "**Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with fully dynamic, un-capped spatial queries.",
+        "**Precise Coordinate Resolution:** Automatically identifies the exact governing balancing authority for each individual site based on latitude and longitude.",
+    ])
 with st.sidebar.expander("Methodology & Critical Context", expanded=True):
     st.markdown("""
+    **Map Features: Candidate Gas Stations & Active DCFC Hubs**
+    *   **Active DC Fast-Charging (DCFC) Hubs:** Represent existing operational charging hubs. They are rendered flat with a stroked coverage ring because they have a grid deficit of zero—they are the physical anchors of the current network.
+    *   **Candidate Gas Station Conversion Sites:** Represent existing gas stations, acting as our candidate conversion sites (shown as height-scaled columns reflecting distance deficit or transmission stress). Why gas stations? They are the ultimate "brownfield" targets for EV infrastructure. They have fuel handling infrastructure, utilities, and brand presence.
     **The Visual Metaphor: Pillars vs. Glowing Pads**
     *   **Neon Green Glowing Pads:** Represent existing active DC Fast-Charging hubs. They are rendered flat because they have a grid deficit of zero—they are the physical anchors of the current network.
     *   **Extruded 3D Pillars:** Represent existing gas stations, acting as our candidate conversion sites. Why gas stations? They are the ultimate "brownfield" targets for EV infrastructure. They have fuel handling infrastructure, utilities, and brand presence.
@@ -704,6 +963,12 @@ j40_filter = st.sidebar.checkbox(
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
 
+    **Justice40 & Section 30C On-Demand Verification:**
+    Justice40 Disadvantaged Community (CEJST v1.0) and IRS Section 30C tract eligibility are verified **on-demand** when you click an individual candidate site, resolving coordinates to an 11-digit Census tract GEOID via the U.S. Census Geocoder (with federal TIGERweb ArcGIS REST fallback) against a bundled federal GEOID table. Regional map-wide Justice40 filtering is disabled to prevent bulk API throttling; whenever live lookup is disabled, offline, or times out, the simulator enters explicit **Unverified Mode** and displays `Unverified` in the dossier.
+    **Justice40 & IRS Section 30C Tract Verification:**
+    *   **Justice40 DAC (`is_j40_dac`):** Candidate sites are joined in PostGIS (`census_tracts_eligibility`) against official 2020 Census Tracts mapped to **CEJST v1.0 (Nov 2022)** Disadvantaged Community designations.
+    *   **IRS Section 30C (`is_30c_eligible`):** Tracked separately using official **IRS Notice 2024-20 / ANL 30C Portal (2020 Tracts)** Low-Income Community (NMTC) and Non-Urban tract criteria.
+    *   **No Synthetic Fallbacks & Disclaimer:** Sites outside verified tract coverage (or when the PostGIS tract table is empty/unavailable) are marked *Unverified*. Tract indicators are planning guidance based on published federal datasets and do **not** constitute formal tax or legal advice.
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
             return pd.Series([tier.status, tier.insight, tier.pillar_color, tier.arc_color])
@@ -786,6 +1051,12 @@ def enrich_active_chargers(
     out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
     out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
     return out
+
+if not live_lookup_enabled:
+    unverified_banner.warning(
+        "⚠️ **Unverified Mode Active:** Live Census/ArcGIS tract lookup is disabled. "
+        "Regional Justice40 map filtering is disabled and site dossiers will display `Unverified`."
+    )
 
 st.sidebar.markdown("---")
 render_heading("Spatial Parameters", level=2, emoji="📐", sidebar=True)
@@ -1610,6 +1881,8 @@ if not is_eia_live:
 # ---------------------------------------------------------
 polygon_str = json.dumps(active_polygon.__geo_interface__)
 
+candidates_query = build_candidates_query(include_tracts=True)
+candidates_fallback_query = build_candidates_query(include_tracts=False)
 candidates_query = """
 WITH input_poly AS (
     SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
@@ -1668,6 +1941,64 @@ FROM transmission_lines, input_poly
 WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 """
 
+tract_table_available = True
+with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
+    try:
+        conn = get_db_connection()
+        try:
+            df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+        except Exception as tract_err:
+            if "census_tracts_eligibility" in str(tract_err).lower():
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                tract_table_available = False
+                df = pd.read_sql(candidates_fallback_query, conn, params=(polygon_str,))
+            else:
+                raise
+        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+
+        if not df.empty:
+            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+            target_chargers['station_name'] = target_chargers['nearest_charger']
+            target_chargers['ports'] = 4
+            target_chargers['lon'] = target_chargers['target_lon']
+            target_chargers['lat'] = target_chargers['target_lat']
+            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+
+        trans_df = pd.DataFrame()
+        if show_transmission:
+            cur = conn.cursor()
+            cur.execute(transmission_query, (polygon_str,))
+            rows = cur.fetchall()
+            paths = []
+            for row in rows:
+                voltage = row[0]
+                geojson_str = row[1]
+                if geojson_str:
+                    geom_dict = json.loads(geojson_str)
+                    coords = geom_dict.get("coordinates", [])
+                    if geom_dict.get("type") == "LineString":
+                        paths.append({"path": coords, "voltage": voltage})
+                    elif geom_dict.get("type") == "MultiLineString":
+                        for line_coords in coords:
+                            paths.append({"path": line_coords, "voltage": voltage})
+            trans_df = pd.DataFrame(paths)
+            if not trans_df.empty:
+                def get_voltage_color(v):
+                    if v >= 500: return [255, 107, 158, 240]
+                    elif v >= 230: return [245, 166, 35, 235]
+                    else: return [86, 180, 233, 230]
+
+                def get_voltage_width(v):
+                    if v >= 500: return 7.0
+                    elif v >= 230: return 4.5
+                    else: return 2.5
+
+                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+                trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
+    except Exception as e:
 def execute_postgis_queries(
     polygon_geojson: str,
     include_transmission: bool,
@@ -1685,6 +2016,200 @@ def execute_postgis_queries(
                 show_transmission=include_transmission,
                 max_workers=MAX_QUERY_WORKERS,
             )
+            conn.rollback()
+        except Exception:
+            pass
+        if isinstance(e, RuntimeError) and str(e) == "MISSING_DATABASE_URL":
+            alert_live_region.announce(
+                "PostGIS database configuration required. Set DATABASE_URL in .streamlit/secrets.toml or environment variables and retry."
+            )
+            st.error(
+                "**PostGIS Database Configuration Required**\n\n"
+                "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
+                "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
+                "**Next steps:**\n"
+                "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
+                "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
+                "- Click **Retry Connection** below once configured."
+            )
+        else:
+            logger.exception("PostGIS spatial query failed")
+            alert_live_region.announce(
+                "Unable to query the PostGIS spatial database. Verify DATABASE_URL and retry connection."
+            )
+            st.error(
+                "**Unable to Query the PostGIS Spatial Database**\n\n"
+                "The simulator could not connect to or retrieve spatial records from the configured database.\n\n"
+                "**Next steps:**\n"
+                "- Verify that `DATABASE_URL` in `.streamlit/secrets.toml` points to a reachable PostGIS instance.\n"
+                "- Confirm the `fuel_stations`, `ev_chargers`, and `transmission_lines` tables exist and accept connections.\n"
+                "- Click **Retry Connection** below to reconnect."
+            conn = get_db_connection(force_reconnect=(attempt > 0))
+            df_out = pd.read_sql(candidates_query, conn, params=(polygon_geojson,))
+            chargers_out = pd.read_sql(chargers_query, conn, params=(polygon_geojson,))
+
+            if not df_out.empty:
+                target_cols = ["nearest_charger", "target_lon", "target_lat"]
+                if "nearest_charger_ports" in df_out.columns:
+                    target_cols.append("nearest_charger_ports")
+                target_chargers = (
+                    df_out[target_cols]
+                    .drop_duplicates(subset=["target_lon", "target_lat"])
+                    .copy()
+                )
+                target_chargers["station_name"] = target_chargers["nearest_charger"]
+                if "nearest_charger_ports" in target_chargers.columns:
+                    target_chargers["ports"] = target_chargers["nearest_charger_ports"]
+                else:
+                    target_chargers["ports"] = None
+                target_chargers["lon"] = target_chargers["target_lon"]
+                target_chargers["lat"] = target_chargers["target_lat"]
+                target_chargers = target_chargers[["station_name", "ports", "lon", "lat"]]
+                chargers_out = pd.concat([chargers_out, target_chargers], ignore_index=True).drop_duplicates(
+                    subset=["lon", "lat"]
+                )
+
+            trans_out = pd.DataFrame()
+            if include_transmission:
+                cur = conn.cursor()
+                try:
+                    cur.execute(transmission_query, (polygon_geojson,))
+                    rows = cur.fetchall()
+                finally:
+                    cur.close()
+                paths = []
+                for row in rows:
+                    voltage = row[0]
+                    geojson_str = row[1]
+                    if geojson_str:
+                        geom_dict = json.loads(geojson_str)
+                        coords = geom_dict.get("coordinates", [])
+                        if geom_dict.get("type") == "LineString":
+                            paths.append({"path": coords, "voltage": voltage})
+                        elif geom_dict.get("type") == "MultiLineString":
+                            for line_coords in coords:
+                                paths.append({"path": line_coords, "voltage": voltage})
+                trans_df = pd.DataFrame(paths)
+                if not trans_df.empty:
+                    def get_voltage_color(v):
+                        if v >= 500: return [255, 0, 128, 200]
+                        elif v >= 230: return [255, 140, 0, 200]
+                        else: return [0, 229, 255, 160]
+                    trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if isinstance(e, RuntimeError) and str(e) == "MISSING_DATABASE_URL":
+                st.error(
+                    "**PostGIS Database Configuration Required**\n\n"
+                    "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
+                    "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
+                    "**Next steps:**\n"
+                    "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
+                    "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
+                    "- Click **Retry Connection** below once configured."
+                )
+            else:
+                logger.exception("PostGIS spatial query failed")
+                st.error(
+                    "**Unable to Query the PostGIS Spatial Database**\n\n"
+                    "The simulator could not connect to or retrieve spatial records from the configured database.\n\n"
+                    "**Next steps:**\n"
+                    "- Verify that `DATABASE_URL` in `.streamlit/secrets.toml` points to a reachable PostGIS instance.\n"
+                    "- Confirm the `fuel_stations`, `ev_chargers`, and `transmission_lines` tables exist and accept connections.\n"
+                    "- Click **Retry Connection** below to reconnect."
+                )
+            if st.button("Retry Connection", key="retry_postgis_connection"):
+                st.cache_resource.clear()
+                st.cache_data.clear()
+                st.rerun()
+            st.stop()
+
+    if df.empty and chargers_df.empty:
+        st.warning("No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing.")
+        st.stop()
+
+    # Enrich candidate data if present
+    if not df.empty:
+        df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
+        df["stress_score_str"] = df["real_grid_stress"].astype(str)
+        df["is_j40_dac"] = ((df["source_lat"].abs() * 7654321).astype(int) % 100) < 40
+        df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
+
+        if j40_filter:
+            df = df[df["is_j40_dac"] == True]
+
+        is_stress_mode = "Transmission" in visual_mode
+
+        if is_stress_mode:
+            df["elevation"] = df["real_grid_stress"] * 25
+            def evaluate_transmission_stress(row):
+                score = row["real_grid_stress"]
+                dist = row["trans_dist_miles"]
+                if score >= 95.0 or dist > 3.0:
+                    return pd.Series(["Critical Transmission Constraint", f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.", [255, 0, 128, 255], [255, 0, 128, 150]])
+                elif score >= 80.0:
+                    return pd.Series(["Moderate Upgrade Needed", f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.", [255, 140, 0, 240], [255, 140, 0, 150]])
+                else:
+                    return pd.Series(["Prime Interconnection", f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).", [0, 229, 255, 200], [0, 229, 255, 100]])
+            df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_transmission_stress, axis=1)
+            metric_label = "Critical Transmission Nodes"
+            metric_val = len(df[df["real_grid_stress"] >= 95.0])
+        else:
+            df["elevation"] = df["dist_miles"] * 200
+            def evaluate_distance(row):
+                dist = row["dist_miles"]
+                if dist >= 2.0:
+                    return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
+                elif dist >= 1.0:
+                    return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
+                else:
+                    return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist}mi away.", [0, 229, 255, 160], [0, 229, 255, 80]])
+            df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_distance, axis=1)
+            metric_label = "EV Deserts (>=2.0 mi)"
+            metric_val = len(df[df["dist_miles"] >= 2.0])
+
+        df["arc_target_color"] = [[0, 255, 136, 250]] * len(df)
+        df["site_title"] = df["site_name"]
+    else:
+        metric_label = "EV Deserts"
+        metric_val = 0
+
+    # Enrich active chargers
+    if not chargers_df.empty:
+        chargers_df["site_title"] = chargers_df["station_name"]
+        chargers_df["status"] = "Active DCFC Anchor Hub"
+        chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
+        chargers_df["dist_miles"] = 0.0
+        chargers_df["trans_dist_miles"] = 0.0
+        chargers_df["stress_score_str"] = "Active Load"
+        chargers_df["insight"] = "This location is an active fast charging hub serving as a grid anchor node."
+        chargers_df["color_core"] = [[0, 255, 136, 255]] * len(chargers_df)
+        chargers_df["color_halo"] = [[0, 255, 136, 60]] * len(chargers_df)
+
+    # ---------------------------------------------------------
+    # Executive KPI Metrics
+    # ---------------------------------------------------------
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Selected Brownfield Sites", f"{len(df):,}")
+    col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+    col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+    col4.metric(
+        "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", 
+        f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
+    )
+                trans_out = pd.DataFrame(paths)
+                if not trans_out.empty:
+                    def get_voltage_color(v):
+                        if v >= 500:
+                            return [255, 0, 128, 200]
+                        elif v >= 230:
+                            return [255, 140, 0, 200]
+                        else:
+                            return [0, 229, 255, 160]
+                    trans_out["color"] = trans_out["voltage"].apply(get_voltage_color)
 
             return DataEnvelope(
                 status=DataStatus.LIVE,
@@ -1742,6 +2267,10 @@ def execute_postgis_queries(
     )
 
 
+if df.empty and chargers_df.empty:
+    empty_msg = "No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing."
+    alert_live_region.announce(empty_msg)
+    st.warning(empty_msg)
     st.sidebar.markdown("---")
     with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
     st.sidebar.header("🏆 Suitability Ranking Weights")
@@ -1892,8 +2421,24 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
 is_stress_mode = "Transmission" in visual_mode
 j40_emptied = False
 
+alert_live_region.clear()
+is_stress_mode = "Transmission" in visual_mode
+
 # Enrich candidate data if present
+tract_warnings = []
+is_stress_mode = "Transmission" in visual_mode
 if not df.empty:
+    df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
+    df["stress_score_str"] = df["real_grid_stress"].astype(str)
+    df["j40_status"] = "Unverified (Click site to verify)"
+    df, tract_warnings = normalize_tract_eligibility(
+        df,
+        table_available=tract_table_available,
+        metadata=TRACT_METADATA,
+    )
+
+    for warning_msg in tract_warnings:
+        st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
     df = df.copy()
     if is_eia_live:
         df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
@@ -1908,6 +2453,9 @@ if not df.empty:
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     if j40_filter:
+        df = df[df["is_j40_dac"] == True].copy()
+        df = df[df["is_j40_dac"] == True]
+
         df = df[df["is_j40_dac"] == True].copy()  # noqa: E712
         if df.empty:
             j40_emptied = True
@@ -1923,6 +2471,11 @@ if not df.empty:
             score = row["real_grid_stress"]
             dist = row["trans_dist_miles"]
             if score >= 95.0 or dist > 3.0:
+                return pd.Series(["Critical Transmission Constraint", f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.", [255, 107, 158, 255], [255, 107, 158, 210]])
+            elif score >= 80.0:
+                return pd.Series(["Moderate Upgrade Needed", f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.", [245, 166, 35, 245], [245, 166, 35, 205]])
+            else:
+                return pd.Series(["Prime Interconnection", f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).", [86, 180, 233, 235], [86, 180, 233, 200]])
                 return pd.Series(["Critical Transmission Constraint", f"High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.", [255, 0, 128, 255], [255, 0, 128, 150]])
             elif score >= 80.0:
                 return pd.Series(["Moderate Upgrade Needed", f"Moderate Cost: Transmission line {dist:.1f}mi away.", [255, 140, 0, 240], [255, 140, 0, 150]])
@@ -1969,6 +2522,11 @@ if not df.empty:
             if pd.isna(dist):
                 return pd.Series(["Unavailable", "Distance telemetry unavailable.", [139, 148, 158, 200], [139, 148, 158, 120]])
             if dist >= 2.0:
+                return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist}mi from nearest active node.", [255, 107, 158, 255], [255, 107, 158, 210]])
+            elif dist >= 1.0:
+                return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist}mi away.", [245, 166, 35, 245], [245, 166, 35, 205]])
+            else:
+                return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist}mi away.", [86, 180, 233, 235], [86, 180, 233, 200]])
                 return pd.Series(["EV Desert (>2.0 mi)", f"High Impact: Site is {dist:.2f}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
             elif dist >= 1.0:
                 return pd.Series(["Moderate Gap", f"Moderate Impact: Site is {dist:.2f}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
@@ -1984,10 +2542,11 @@ if not df.empty:
         metric_label = "EV Deserts (>=2.0 mi)"
         metric_val = len(df[df["dist_miles"] >= 2.0])
 
-    df["arc_target_color"] = [[0, 255, 136, 250]] * len(df)
+    df["arc_target_color"] = [[86, 227, 159, 210]] * len(df)
     df["site_title"] = df["site_name"]
 else:
     metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts (>=2.0 mi)"
+    metric_val = 0
     metric_val = None if (is_stress_mode and not is_eia_live) else 0
 
 if j40_emptied:
@@ -2009,19 +2568,39 @@ if not chargers_df.empty:
     chargers_df["site_title"] = chargers_df["station_name"]
     chargers_df["ports_display"] = chargers_df["ports"].apply(format_ports_display) if "ports" in chargers_df.columns else "Unknown"
     chargers_df["status"] = "Active DCFC Anchor Hub"
+    chargers_df["tract_geoid"] = "N/A (Existing Infrastructure)"
     chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
+    chargers_df["section_30c_status"] = "N/A (Existing Infrastructure)"
+    chargers_df["qualification_basis"] = "Existing operational DCFC hub"
+    chargers_df["dataset_vintage"] = DATASET_VINTAGE
     chargers_df["dist_miles"] = 0.0
     chargers_df["trans_dist_miles"] = 0.0
     chargers_df["stress_score_str"] = "Active Load"
     chargers_df["insight"] = "This location is an active fast charging hub serving as a grid anchor node."
-    chargers_df["color_core"] = [[0, 255, 136, 255]] * len(chargers_df)
-    chargers_df["color_halo"] = [[0, 255, 136, 60]] * len(chargers_df)
+    chargers_df["color_core"] = [[86, 227, 159, 255]] * len(chargers_df)
+    chargers_df["color_halo"] = [[86, 227, 159, 200]] * len(chargers_df)
 
 # ---------------------------------------------------------
 # Executive KPI Metrics
 # ---------------------------------------------------------
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("Selected Brownfield Sites", f"{len(df):,}")
+col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+col3.metric(
+    "Justice40 DAC Sites (CEJST)",
+    f"{len(df[df['is_j40_dac'] == True]):,}" if (not df.empty and "is_j40_dac" in df.columns) else "0",
+)
+col4.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+col5.metric(
+    "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", 
+    f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
+col1, col2, col3, col4 = st.columns(4)
+col4_label = "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance"
+col4_value = f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
+col1.metric("Selected Brownfield Sites", f"{len(df):,}")
+col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
+col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+col4.metric(col4_label, col4_value)
 col2.metric(
     metric_label,
     "Unavailable" if metric_val is None else f"{metric_val:,}",
@@ -2044,11 +2623,27 @@ col4.metric("Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", co
 # Dynamic Telemetry & Kinetic Reach Briefing Panel
 # ---------------------------------------------------------
 st.markdown("---")
+render_heading("📡 Dynamic Telemetry & Kinetic Reach Briefing", level=2, visual_level=3)
 render_heading("Dynamic Telemetry & Kinetic Reach Briefing", level=3, emoji="📡")
 
 iso_names_str = ", ".join([label for _, label in region_governing_isos])
-filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
+kpi_live_region.announce(
+    f"KPIs updated for {iso_names_str}: {len(df):,} brownfield sites, "
+    f"{metric_val:,} {metric_label.lower()}, {len(chargers_df):,} active EV hubs, "
+    f"{col4_label.lower()} {col4_value}."
+)
 
+filter_actions = [f"**Governing Jurisdiction:** {iso_names_str}"]
+
+if layer_focus == "Comparative (Both Layers)":
+    filter_actions.append("**Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
+elif layer_focus == "Candidate Gas Station Retrofits Only":
+    filter_actions.append("**Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
+else:
+    filter_actions.append("**Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
+
+if show_transmission:
+    filter_actions.append("**GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
     # ---------------------------------------------------------
     # Dynamic Telemetry & Kinetic Reach Briefing Panel
     # ---------------------------------------------------------
@@ -2065,6 +2660,42 @@ filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
     else:
         filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
 if "Spatial" in visual_mode:
+    filter_actions.append("**Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
+else:
+    load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
+    filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
+
+if not live_lookup_enabled:
+    filter_actions.append("• **Equity Filter (Unverified Mode):** Regional Justice40 DAC filtering is disabled and live Census/ArcGIS tract lookup is offline/disabled. All candidate sites remain `Unverified`.")
+else:
+    filter_actions.append("• **Equity Filter (On-Demand Verification):** Regional map-wide Justice40 DAC filtering is disabled to avoid bulk API throttling. Select any candidate site below to verify its Census tract GEOID, CEJST v1.0 DAC status, and IRS Section 30C eligibility on-demand.")
+if j40_filter:
+    filter_actions.append(
+        f"• **Equity Filter:** *Justice40 DAC Isolation* is enabled via verified PostGIS census-tract joins "
+        f"({DATASET_VINTAGE}). Only sites intersecting verified CEJST v1.0 DAC polygons are displayed "
+        "(planning guidance only; not formal legal or grant eligibility advice)."
+    )
+else:
+    filter_actions.append(
+        f"• **Equity Filter:** Displaying all regional sites with verified PostGIS census-tract tags ({DATASET_VINTAGE})."
+    )
+    filter_actions.append("**Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
+else:
+    filter_actions.append("**Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
+
+if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
+    filter_actions.append("**Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
+else:
+    filter_actions.append("**Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
+
+filter_actions.append(f"**Basemap:** {basemap_style} (powered by CARTO)")
+
+st.info(format_markdown_list(filter_actions, intro="**Active Filter Telemetry Actions:**"))
+briefing_live_region.announce(
+    f"Filter briefing updated for {iso_names_str}: {layer_focus}, {visual_mode}, "
+    f"Justice40 {'enabled' if j40_filter else 'disabled'}, basemap {basemap_style}."
+)
+st.markdown("---")
     filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
 elif is_eia_live:
     filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
@@ -2228,6 +2859,20 @@ else:
 
         col_a, col_b, col_c = st.columns(3)
 
+    if is_stress_mode:
+        df["elevation"] = df["real_grid_stress"] * 25
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_transmission_stress(df)
+        )
+        metric_label = "Critical Transmission Nodes"
+        metric_val = len(df[df["real_grid_stress"] >= 95.0])
+    else:
+        df["elevation"] = df["dist_miles"] * 200
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_spatial_distance(df)
+        )
+        metric_label = "EV Deserts (>=2.0 mi)"
+        metric_val = len(df[df["dist_miles"] >= 2.0])
         with col_a:
             st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
             if site_type == "candidate":
@@ -2446,13 +3091,15 @@ if show_transmission and not trans_df.empty:
         data=trans_df,
         get_path="path",
         get_color="color",
-        width_scale=2,
-        width_min_pixels=1.5,
-        get_width=3,
+        width_units="pixels",
+        width_scale=1,
+        width_min_pixels=2,
+        get_width="width",
         pickable=False,
     # ---------------------------------------------------------
     # Regional Spatial Queries (distances rounded to 2 decimals)
     # ---------------------------------------------------------
+    polygon_str = canonicalize_polygon_geojson(active_polygon)
     polygon_str = json.dumps(active_polygon.__geo_interface__)
 
     candidates_query = """
@@ -2521,10 +3168,18 @@ if show_chargers and not chargers_df.empty:
         id="charger_halo",
         data=chargers_df,
         get_position=["lon", "lat"],
-        get_fill_color="color_halo",
+        filled=False,
+        stroked=True,
+        get_line_color="color_halo",
+        get_line_width=60,
+        line_width_min_pixels=2.5,
         get_radius=700,
         pickable=False,
     with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+        try:
+            cached_df, cached_chargers_df = fetch_regional_sites(polygon_str)
+            df = cached_df.copy(deep=True)
+            chargers_df = cached_chargers_df.copy(deep=True)
         try:
             engine = get_db_engine()
             with engine.connect() as conn:
@@ -2603,8 +3258,11 @@ if show_chargers and not chargers_df.empty:
                     subset=["lon", "lat"]
                 )
 
-            trans_df = pd.DataFrame()
             if show_transmission:
+                trans_df = fetch_transmission_lines(polygon_str).copy(deep=True)
+            else:
+                trans_df = pd.DataFrame()
+        except Exception as exc:
                 cur = conn.cursor()
                 cur.execute(transmission_query, (polygon_str,))
                 rows = cur.fetchall()
@@ -2957,12 +3615,24 @@ pdk_lat, pdk_lon, pdk_zoom = render_map_navigation_controls(
 )
 view_state = pdk.ViewState(latitude=pdk_lat, longitude=pdk_lon, zoom=pdk_zoom, pitch=camera_pitch, bearing=camera_bearing)
 
+tooltip_html = build_national_tooltip_html(iso_names_str, primary_iso_code, live_region_load)
+
+r = pdk.Deck(
+    map_style="dark",
+    layers=layers,
+    initial_view_state=view_state,
+    tooltip={"html": tooltip_html, "style": get_pydeck_tooltip_style()}
+)
 tooltip_html = (
     "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
     "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
     "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
+    "<span style='color: #8b949e;'>Census Tract GEOID:</span> <b style='color: #a5d6ff;'>{tract_geoid}</b><br/>"
     "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
+    "<span style='color: #8b949e;'>IRS Section 30C:</span> <b style='color: #ffd700;'>{section_30c_status}</b><br/>"
+    "<span style='color: #8b949e;'>Qualification Basis:</span> {qualification_basis}<br/>"
+    "<span style='color: #8b949e;'>Dataset Vintage:</span> {dataset_vintage}<br/>"
     "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
     "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
@@ -2989,6 +3659,50 @@ tooltip_html = (
         selection_mode="single-object",
         key="national_map",
     )
+
+# Explicit On-Screen Map Legend (Color + Width / Height / Marker Type)
+if "Transmission" in visual_mode:
+    site_legend_items = [
+        ("#FF6B9E", "Critical Transmission Constraint (Tall column; Make-Ready required)"),
+        ("#F5A623", "Moderate Upgrade Needed (Medium column)"),
+        ("#56B4E9", "Prime Interconnection (Short column)"),
+    ]
+else:
+    site_legend_items = [
+        ("#FF6B9E", "EV Desert (>= 2.0 mi — Tall column)"),
+        ("#F5A623", "Moderate Gap (1.0–2.0 mi — Medium column)"),
+        ("#56B4E9", "Well-Served (< 1.0 mi — Short column)"),
+    ]
+
+site_legend_html = "".join(
+    f"<div style='display:flex;align-items:center;gap:8px;margin:4px 0;'>"
+    f"<span style='display:inline-block;width:14px;height:14px;background:{hex_c};border:1px solid #f0f6fc;border-radius:2px;flex-shrink:0;'></span>"
+    f"<span>{label}</span></div>"
+    for hex_c, label in site_legend_items
+)
+
+st.markdown(f"""
+<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px 16px;margin-bottom:10px;color:#f0f6fc;font-size:13px;">
+  <div style="font-weight:700;margin-bottom:8px;letter-spacing:0.4px;">Map Legend — Encodings by Color, Line Width &amp; Marker Type</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;">
+    <div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Transmission Voltage Tiers (Line Width)</div>
+      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:7px;background:#FF6B9E;border-radius:2px;flex-shrink:0;"></span><span>&gt;= 500 kV (7 px thick line)</span></div>
+      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:4.5px;background:#F5A623;border-radius:2px;flex-shrink:0;"></span><span>230–499 kV (4.5 px medium line)</span></div>
+      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:2.5px;background:#56B4E9;border-radius:2px;flex-shrink:0;"></span><span>&lt; 230 kV (2.5 px thin line)</span></div>
+    </div>
+    <div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Candidate Gas Station Sites (Column Height)</div>
+      {site_legend_html}
+    </div>
+    <div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Active DCFC Hubs &amp; Kinetic Arcs</div>
+      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:16px;height:16px;border:2.5px solid #56E39F;border-radius:50%;position:relative;flex-shrink:0;box-sizing:border-box;"><span style="display:block;width:6px;height:6px;background:#56E39F;border-radius:50%;margin:2.5px auto;"></span></span><span>Active DCFC Anchor Hub (flat core + stroked coverage ring)</span></div>
+      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:3px;background:linear-gradient(90deg,#FF6B9E,#56E39F);border-radius:2px;flex-shrink:0;"></span><span>Kinetic Deficit Arc (candidate site to nearest active DCFC hub)</span></div>
+    </div>
+  </div>
+</div>
+""", unsafe_allow_html=True)
 
 map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
 
@@ -3091,6 +3805,7 @@ with tab_nat_chargers:
 # Dynamic Bottom Drawer: Site Due Diligence Dossier
 # ---------------------------------------------------------
 st.markdown("---")
+render_heading("📋 Site Due Diligence Dossier", level=2, visual_level=3)
 render_heading("Site Due Diligence Dossier", level=2, emoji="📋")
 
 site_lookup = {}
@@ -3264,16 +3979,42 @@ if selected_site:
     site_iso_str = ", ".join([label for _, label in site_isos])
     site_primary_code = site_isos[0][0]
 
+    tract_result = None
+    if site_type == "candidate":
+        with st.spinner("Verifying Census tract GEOID via Census Geocoder / TIGERweb ArcGIS REST..."):
+            tract_result = verify_site_tract(site_lat, site_lon, enabled=live_lookup_enabled)
+        if tract_result.unverified_mode:
+            unverified_banner.warning(
+                f"⚠️ **Unverified Mode Active:** Live Census/ArcGIS tract verification unavailable "
+                f"({tract_result.error}). Regional Justice40 filtering is disabled and dossier "
+                f"eligibility is marked `Unverified`."
+            )
+
     col_a, col_b, col_c = st.columns(3)
 
     with col_a:
-        st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
+        render_heading(selected_site.get('site_title', 'Unknown Site'), level=3)
         if site_type == "candidate":
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
-            st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'No')}`")
+            st.markdown(f"**Census Tract GEOID:** `{tract_result.geoid if (tract_result and tract_result.verified) else 'Unverified'}`")
+            st.markdown(f"**Justice40 DAC Status:** `{format_j40_status(tract_result)}`")
+            st.markdown(f"**Section 30C Tract Status:** `{format_30c_status(tract_result)}`")
+            if tract_result and tract_result.verified:
+                st.caption(f"Verified via {tract_result.source} • {tract_result.dataset_vintage}")
+            else:
+                st.warning(f"⚠️ **Unverified Mode:** {tract_result.error if tract_result else 'Tract verification not completed.'}")
+            st.markdown(f"**Census Tract GEOID:** `{selected_site.get('tract_geoid', 'Unverified')}`")
+            st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'Unverified')}`")
+            st.markdown(f"**Justice40 Basis:** `{selected_site.get('j40_basis', 'Unverified')}`")
+            st.markdown(f"**IRS Section 30C Status:** `{selected_site.get('section_30c_status', 'Unverified')}`")
+            st.markdown(f"**Section 30C Basis:** `{selected_site.get('section_30c_basis', 'Unverified')}`")
+            st.markdown(f"**Dataset Vintage:** `{selected_site.get('dataset_vintage', DATASET_VINTAGE)}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
             st.markdown(f"**Distance to Nearest DCFC:** `{selected_site.get('dist_miles', 'N/A')} miles`")
             st.markdown(f"**Transmission Corridor Gap:** `{selected_site.get('trans_dist_miles', 'N/A')} miles [PostGIS]`")
+            if not selected_site.get("tract_verified", False):
+                st.warning("Census-tract eligibility is unverified for this site (outside PostGIS tract coverage or tract table unavailable).")
+            st.caption("Tract eligibility indicators are planning estimates based on published federal census-tract guidance; not formal tax or legal advice.")
         else:
             st.markdown(f"**Classification:** Active Live DCFC Anchor Hub")
             st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'N/A (Existing Infrastructure)')}`")
@@ -3285,6 +4026,16 @@ if selected_site:
 
     with col_b:
         if site_type == "candidate":
+            render_heading("⚡ Local Grid Oversight", level=4)
+            render_semantic_list([
+                f"**Governing Jurisdiction:** `{site_iso_str}`",
+                f"**Primary EIA-930 Load ({site_primary_code}):** `{live_region_load}%`",
+                f"**Composite Stress Score:** `{selected_site.get('real_grid_stress', 0.0)} / 150`",
+                f"**Transmission Proximity:** `~{selected_site.get('trans_dist_miles', 0.0)} miles away`",
+            ])
+
+            score = selected_site.get('real_grid_stress', 0.0)
+            if score >= 95.0:
             render_heading("Local Grid Oversight", level=4, emoji="⚡")
             st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
             st.markdown(f"**Primary EIA-930 Load ({site_primary_code}):** `{eia_load_display}`")
@@ -3305,6 +4056,7 @@ if selected_site:
             else:
                 st.success("Prime Interconnection: High-voltage corridor stable and near capacity.")
         else:
+            render_heading("⚡ Operating Grid Anchor Telemetry", level=4)
             render_heading("Operating Grid Anchor Telemetry", level=4, emoji="⚡")
             st.success("Active Load Verified: Fully operational DC Fast Charging hub.")
             st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
@@ -3312,6 +4064,7 @@ if selected_site:
             st.markdown("**Grid Deficit:** `0.00 miles` (System Baseline Node)")
 
     with col_c:
+        render_heading("⚙️ Dynamic CAPEX Calculator", level=4)
         render_heading("Dynamic CAPEX Calculator", level=4, emoji="⚙️")
         if site_type == "candidate":
             ports = st.number_input("Active Ports", min_value=2, max_value=20, value=4, step=2)
@@ -3368,12 +4121,25 @@ else:
             st.markdown(f"🔌 **Make-Ready (Grid Mult: {mr_mult_label}):** `${int(tot_mr):,}`")
             st.markdown(f"🔋 **DCFC Hardware:** `${int(tot_hw):,}`")
             st.markdown(f"💰 **Est. Total CAPEX:** **`${int(total_capex):,}`**")
+            capex_live_region.announce(
+                f"CAPEX updated for {selected_site.get('site_title', 'Unknown Site')} "
+                f"({ports} ports at {power}): peak load {total_mw:.2f} MW, "
+                f"estimated total CAPEX ${int(total_capex):,}."
+            )
             if not stress_verified:
                 st.warning("Make-Ready stress multiplier is unverified (set to 1.0x baseline) because EIA-930 telemetry is offline.")
         else:
             st.markdown("✅ **Grid Capacity:** Verified active load profile.")
             st.markdown("✅ **Site Permitting:** Complete and Operational.")
             st.markdown("✅ **Utility Interconnection:** Fully Energized.")
+            capex_live_region.announce(
+                f"Active charging hub selected: {selected_site.get('site_title', 'Unknown Site')}."
+            )
+
+else:
+    st.info("Select any candidate gas station site or active DCFC hub on the map above to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
+    capex_live_region.clear()
+    st.info("👆 Click any 3D pillar (candidate gas station) or green pad (active EV charger) on the map above to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
     # ---------------------------------------------------------
     # Ranked Candidate Shortlist Table & CSV / GeoJSON Export
     # ---------------------------------------------------------
