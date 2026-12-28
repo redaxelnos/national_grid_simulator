@@ -3,7 +3,7 @@ streamlit-folium==0.29.0
 folium==1.0.0
 pydeck==0.9.4
 pandas==3.1.2
+numpy==2.4.6
 shapely==2.2.0
 requests==2.34.2
 psycopg2-binary==2.9.13
-numpy==2.4.6

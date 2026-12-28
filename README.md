@@ -1,45 +1,79 @@
 # Nationwide EV Grid Command & Kinetic Reach Simulator
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Python](https://img.shields.io/badge/Python-3.11-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
 ![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B.svg)
+
+**Author:** Alexander Morrison, MPP
 
 ## Overview
 
-A nationwide 3D geospatial Streamlit, Folium, and PyDeck command terminal for evaluating EV DC Fast-Charging (DCFC) coverage gaps, candidate brownfield gas station retrofits, and live regional transmission corridor stress across all 14 Lower-48 U.S. EIA-930 Balancing Authorities (PJM, MISO, CAISO, ERCOT, SPP, NYISO, ISO-NE, BPA, NWMT, APS, SOCO, DUK, FPL, and TVA).
+An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator evaluating EV DC Fast-Charging (DCFC) infrastructure deficits, candidate brownfield gas-station retrofits, and high-voltage transmission corridor stress across all 14 Lower-48 EIA-930 balancing authority regions (PJM, MISO, CAISO, ERCOT, SPP, NYISO, ISO-NE, BPA, NWMT, APS, Southern Company, Duke Energy, FPL, and TVA).
 
-Key capabilities include:
-- **Regional ISO Scope & Custom Boundary Drawing:** Instantly focus on any of 14 balancing authority footprints or draw custom polygons/rectangles on an interactive Folium map.
-- **Live EIA-930 Grid Load Integration:** Fetches hourly actual vs. forecast demand ratios from the U.S. Energy Information Administration (EIA) API v2.
-- **PostGIS Spatial Engine:** Queries high-voltage transmission corridors, gas stations, and active EV charging hubs dynamically from Supabase PostGIS.
-- **Justice40 & Equity Filtering:** Isolates candidate sites in Disadvantaged Communities (DACs) to prioritize federal clean energy funding.
+### Key Capabilities
+- **National ISO & Custom Boundary Selection:** Instant regional scope across 14 U.S. balancing authorities or custom polygon/rectangle drawing on an interactive Folium basemap.
+- **Live EIA-930 Grid Load Integration:** Queries hourly regional electricity demand vs. forecast from the U.S. Energy Information Administration (EIA) v2 API, with a visible fallback status badge whenever `EIA_API_KEY` is absent or the API falls back to the `85.0%` default estimate.
+- **Dynamic PostGIS Spatial Queries:** Computes nearest DCFC hub distances, nearest high-voltage transmission line proximity, and Justice40 Disadvantaged Community overlays.
+- **3D Kinetic Reach & CAPEX Dossier:** Extruded PyDeck 3D pillars, kinetic deficit arcs, and an interactive site due diligence and CAPEX calculator.
 
 ## Live Demo
 
 Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a production deployment URL is verified, set it as the repository's GitHub `homepageUrl`.
 
-## Local Setup
+## Repository Contents
 
+| Path | Description |
+| --- | --- |
+| `national_grid_simulator.py` | Main Streamlit application, EIA-930 loader, PostGIS spatial queries, Folium boundary drawer, PyDeck 3D engine, and CAPEX dossier. |
+| `requirements.txt` | Pinned Python package dependencies (including `numpy`). |
+| `.streamlit/config.toml` | Streamlit server limits and shared dark theme tokens. |
+| `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `CARTO_API_KEY`). |
+| `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
+| `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
+| `.github/workflows/` | CI linting/import verification (`ci.yml`) and weekly/manual data refresh (`data-refresh.yml`). |
+| `tests/` | Automated unit tests (`pytest`). |
+
+## Local Setup & Running
+
+### Prerequisites
+- Python 3.11+
+- PostgreSQL / Supabase PostGIS database hosting `fuel_stations`, `ev_chargers`, and `transmission_lines` spatial tables.
+- Optional: U.S. EIA Open Data v2 API key (`EIA_API_KEY`) for live regional grid load telemetry.
+
+### Installation
 ```bash
 git clone https://github.com/redaxelnos/national_grid_simulator.git
 cd national_grid_simulator
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .streamlit/secrets.toml.example .streamlit/secrets.toml
-# Edit .streamlit/secrets.toml with your own credentials
-streamlit run national_grid_simulator.py
 ```
 
-## Environment Variables & Secrets
+### Environment Variables & Secrets
+Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill in your credentials (never commit `.streamlit/secrets.toml` with real keys):
 
-Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (never commit `.streamlit/secrets.toml`):
+```bash
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+```
+
+Supported keys in `.streamlit/secrets.toml` (or matching environment variables):
 
 | Secret Key | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | Required | PostgreSQL / Supabase PostGIS connection URI hosting nationwide transmission and station tables. |
-| `CARTO_API_KEY` | Recommended | Authenticates CARTO raster basemap tiles (`voyager`, `positron`, `darkmatter`). |
-| `EIA_API_KEY` | Required for live grid load | Authenticates U.S. EIA API v2 (`electricity/rto/region-data/data/`) hourly balancing-authority load telemetry. |
+| `DATABASE_URL` | Required for PostGIS queries | PostgreSQL / Supabase PostGIS connection URI hosting `fuel_stations`, `ev_chargers`, and `transmission_lines`. If missing or unreachable, the app renders a plain-language setup banner with a Retry action. |
+| `EIA_API_KEY` | Recommended | Queries live hourly regional demand/forecast from the EIA-930 v2 API. If missing or unreachable, the app displays a visible fallback badge and uses the `85.0%` baseline estimate. |
+| `NREL_API_KEY` | Optional | Reserved for live NREL Alternative Fuel Stations API lookups when extending offline/live charger feeds. |
+| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key (`voyager`, `positron`, `darkmatter`) for the Folium boundary selector. |
+
+### Run the Application
+```bash
+streamlit run national_grid_simulator.py
+```
+
+### Run Automated Tests
+```bash
+pytest
+```
 
 ## Data Sources & Freshness
 
