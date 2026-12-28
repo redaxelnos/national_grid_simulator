@@ -7,3 +7,4 @@ numpy==2.4.6
 shapely==2.2.0
 requests==2.34.2
 psycopg2-binary==2.9.13
+sqlalchemy==2.1.10
