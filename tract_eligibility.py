@@ -1,0 +1,228 @@
+"""
+Verified PostGIS census-tract spatial join query builder and result normalizer
+for National Grid Simulator.
+
+Uses only Python stdlib + pandas so runtime dependencies in requirements.txt
+remain unchanged (no GeoPandas required at runtime).
+Never falls back to synthetic coordinate hashes when tract data is missing or
+a site falls outside tract polygon coverage.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+DEFAULT_METADATA_PATH = Path("data/census_tracts_metadata.json")
+DEFAULT_VINTAGE = "CEJST v1.0 (Nov 2022) | IRS Notice 2024-20 / ANL 30C Portal (2020 Tracts)"
+
+
+def load_tract_metadata(metadata_path: str | Path = DEFAULT_METADATA_PATH) -> dict[str, Any]:
+    """Load recorded vintage metadata JSON if present."""
+    path = Path(metadata_path)
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {"dataset_vintage": DEFAULT_VINTAGE}
+
+
+def build_candidates_query(include_tracts: bool = True) -> str:
+    """
+    Build the PostGIS candidates_query SQL.
+
+    When `include_tracts=True`, performs a LEFT JOIN LATERAL point-in-polygon
+    join against the spatially indexed `census_tracts_eligibility` table using
+    `ST_Intersects(c.geom, tr.geom)` (LIMIT 1 prevents duplicate candidate rows
+    if a coordinate lies on a shared tract boundary).
+    """
+    if include_tracts:
+        tract_select = """,
+    tr.tract_geoid,
+    tr.is_j40_dac,
+    tr.j40_basis,
+    tr.is_30c_eligible,
+    tr.section_30c_basis,
+    tr.dataset_vintage"""
+        tract_join = """
+LEFT JOIN LATERAL (
+    SELECT
+        t_elig.tract_geoid,
+        t_elig.is_j40_dac,
+        t_elig.j40_basis,
+        t_elig.is_30c_eligible,
+        t_elig.section_30c_basis,
+        t_elig.dataset_vintage
+    FROM census_tracts_eligibility t_elig
+    WHERE ST_Intersects(c.geom, t_elig.geom)
+    LIMIT 1
+) tr ON TRUE"""
+    else:
+        tract_select = """,
+    NULL::text AS tract_geoid,
+    NULL::boolean AS is_j40_dac,
+    NULL::text AS j40_basis,
+    NULL::boolean AS is_30c_eligible,
+    NULL::text AS section_30c_basis,
+    NULL::text AS dataset_vintage"""
+        tract_join = ""
+
+    return f"""
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+),
+regional_candidates AS (
+    SELECT fuel_stations.site_name, fuel_stations.geom AS geom
+    FROM fuel_stations, input_poly
+    WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
+)
+SELECT
+    c.site_name,
+    ST_X(c.geom) AS source_lon,
+    ST_Y(c.geom) AS source_lat,
+    e.station_name AS nearest_charger,
+    ST_X(e.geom) AS target_lon,
+    ST_Y(e.geom) AS target_lat,
+    ST_Distance(c.geom::geography, e.geom::geography) / 1609.34 AS dist_miles,
+    ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles{tract_select}
+FROM regional_candidates c
+CROSS JOIN LATERAL (
+    SELECT e_sub.station_name, e_sub.geom AS geom
+    FROM ev_chargers e_sub
+    ORDER BY c.geom <-> e_sub.geom
+    LIMIT 1
+) e
+CROSS JOIN LATERAL (
+    SELECT t_sub.geometry AS geom
+    FROM transmission_lines t_sub
+    ORDER BY c.geom <-> t_sub.geometry
+    LIMIT 1
+) t{tract_join};
+"""
+
+
+def normalize_tract_eligibility(
+    df: pd.DataFrame,
+    table_available: bool = True,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Normalize PostGIS tract-join columns into verified Justice40 DAC and IRS
+    Section 30C eligibility attributes.
+
+    Never falls back to any coordinate hash. If `table_available=False` or a
+    row has NULL `tract_geoid` (empty PostGIS table or point outside tract
+    boundaries), marks `tract_verified=False`, `is_j40_dac=False`, and
+    `is_30c_eligible=False`, returning an explicit warning message.
+    """
+    result = df.copy()
+    warnings_list: list[str] = []
+    vintage_fallback = (metadata or {}).get("dataset_vintage", DEFAULT_VINTAGE)
+
+    if result.empty:
+        for col in (
+            "tract_verified",
+            "tract_geoid",
+            "is_j40_dac",
+            "j40_status",
+            "j40_basis",
+            "is_30c_eligible",
+            "section_30c_status",
+            "section_30c_basis",
+            "qualification_basis",
+            "dataset_vintage",
+        ):
+            if col not in result.columns:
+                result[col] = pd.Series(dtype=object)
+        return result, warnings_list
+
+    if not table_available or "tract_geoid" not in result.columns:
+        result["tract_verified"] = False
+        result["tract_geoid"] = "Unverified"
+        result["is_j40_dac"] = False
+        result["j40_status"] = "Unverified (Tract Table Unavailable)"
+        result["j40_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        result["is_30c_eligible"] = False
+        result["section_30c_status"] = "Unverified (Credits Disabled)"
+        result["section_30c_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        result["qualification_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        result["dataset_vintage"] = "Unavailable"
+        warnings_list.append(
+            "PostGIS table `census_tracts_eligibility` is unavailable. "
+            "Justice40 DAC and IRS Section 30C eligibility are marked Unverified (no synthetic fallback)."
+        )
+        return result, warnings_list
+
+    geoid_series = result["tract_geoid"]
+    matched = geoid_series.notna() & (geoid_series.astype(str).str.strip() != "")
+    unmatched_count = int((~matched).sum())
+
+    result["tract_verified"] = matched.astype(bool)
+    result["tract_geoid"] = geoid_series.where(matched, "Unverified").astype(str)
+
+    raw_j40 = result["is_j40_dac"] if "is_j40_dac" in result.columns else pd.Series(False, index=result.index)
+    raw_30c = result["is_30c_eligible"] if "is_30c_eligible" in result.columns else pd.Series(False, index=result.index)
+
+    result["is_j40_dac"] = (matched & raw_j40.fillna(False).astype(bool)).astype(bool)
+    result["is_30c_eligible"] = (matched & raw_30c.fillna(False).astype(bool)).astype(bool)
+
+    raw_j40_basis = (
+        result["j40_basis"]
+        if "j40_basis" in result.columns
+        else pd.Series("Not Designated (CEJST v1.0)", index=result.index)
+    )
+    raw_30c_basis = (
+        result["section_30c_basis"]
+        if "section_30c_basis" in result.columns
+        else pd.Series("Ineligible (Urban, Non-LIC)", index=result.index)
+    )
+    raw_vintage = (
+        result["dataset_vintage"]
+        if "dataset_vintage" in result.columns
+        else pd.Series(vintage_fallback, index=result.index)
+    )
+
+    result["j40_basis"] = raw_j40_basis.where(
+        matched, "Unverified — outside PostGIS census-tract coverage"
+    ).fillna("Not Designated (CEJST v1.0)")
+    result["section_30c_basis"] = raw_30c_basis.where(
+        matched, "Unverified — outside PostGIS census-tract coverage"
+    ).fillna("Ineligible (Urban, Non-LIC)")
+    result["dataset_vintage"] = raw_vintage.where(matched, vintage_fallback).fillna(vintage_fallback)
+
+    def _j40_status(row: pd.Series) -> str:
+        if not row["tract_verified"]:
+            return "Unverified (Outside Tract Coverage)"
+        return "Yes (Verified CEJST v1.0 DAC)" if row["is_j40_dac"] else "No (Not CEJST DAC)"
+
+    def _30c_status(row: pd.Series) -> str:
+        if not row["tract_verified"]:
+            return "Unverified (Credits Disabled)"
+        return "Eligible (Verified IRS 30C Tract)" if row["is_30c_eligible"] else "Ineligible (Non-30C Tract)"
+
+    def _combined_basis(row: pd.Series) -> str:
+        if not row["tract_verified"]:
+            return "Unverified — outside PostGIS census-tract coverage"
+        return f"J40: {row['j40_basis']} | 30C: {row['section_30c_basis']}"
+
+    result["j40_status"] = result.apply(_j40_status, axis=1)
+    result["section_30c_status"] = result.apply(_30c_status, axis=1)
+    result["qualification_basis"] = result.apply(_combined_basis, axis=1)
+
+    if unmatched_count == len(result):
+        warnings_list.append(
+            "No candidate sites matched PostGIS `census_tracts_eligibility` polygons "
+            "(table may be empty or missing coverage for this region). "
+            "All sites are marked Unverified with no synthetic fallback."
+        )
+    elif unmatched_count > 0:
+        warnings_list.append(
+            f"{unmatched_count} candidate site(s) fall outside verified PostGIS census-tract coverage "
+            "and are marked Unverified."
+        )
+
+    return result, warnings_list

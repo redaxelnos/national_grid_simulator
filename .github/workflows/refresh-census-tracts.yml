@@ -1,0 +1,67 @@
+name: Refresh National PostGIS Census Tracts
+
+on:
+  schedule:
+    # Monthly on the 1st at 07:00 UTC
+    - cron: "0 7 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate upstream CEJST and IRS 30C releases without writing to PostGIS"
+        required: false
+        default: "false"
+        type: boolean
+      states:
+        description: "Optional space-separated 2-digit state FIPS codes (empty = all US)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-postgis-tracts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime and ETL dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt geopandas pyarrow pytest
+
+      - name: Refresh and validate national CEJST & IRS 30C tracts
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ] || [ -z "$DATABASE_URL" ]; then
+            echo "Running in dry-run validation mode (sample state PA=42, county Allegheny=42003)."
+            python scripts/refresh_postgis_tracts.py --dry-run --states 42 --counties 42003 --min-rows 350
+          elif [ -n "${{ inputs.states }}" ]; then
+            python scripts/refresh_postgis_tracts.py --states ${{ inputs.states }}
+          else
+            python scripts/refresh_postgis_tracts.py --min-rows 70000
+          fi
+
+      - name: Run tract eligibility test suite
+        run: pytest -v tests/
+
+      - name: Commit updated vintage metadata
+        if: ${{ inputs.dry_run != 'true' && github.event_name != 'pull_request' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet data/census_tracts_metadata.json; then
+            git add data/census_tracts_metadata.json
+            git commit -m "chore(data): update PostGIS census-tract vintage metadata"
+            git push
+          else
+            echo "No census-tract metadata changes detected."
+          fi
