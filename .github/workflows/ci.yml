@@ -2,26 +2,83 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [ "main" ]
   pull_request:
-    branches: ["main"]
+    branches: [ "main" ]
 
 jobs:
-  lint:
+  verify-dependencies:
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Ruff
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Verify requirements.txt matches pyproject.toml
+        run: |
+          uv pip compile pyproject.toml --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt
+          git diff --exit-code requirements.txt
+
+      - name: Verify LF line endings and exact == pins
+        run: |
+          python -c "
+          from pathlib import Path
+          data = Path('requirements.txt').read_bytes()
+          assert b'\r' not in data, 'requirements.txt contains CRLF line endings'
+          for i, line in enumerate(data.decode('utf-8').splitlines(), 1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  continue
+              assert '==' in stripped, f'Line {i} is not exact-pinned: {line}'
+          print('requirements.txt format verified (LF + exact == pins)')
+          "
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff==0.17.6
+          pip install -r requirements.txt
+
+      - name: Verify syntax and direct dependency imports
+        run: |
+          python -m py_compile national_grid_simulator.py
+          python -c "
+          import folium
+          import numpy
+          import pandas
+          import psycopg2
+          import pydeck
+          import requests
+          import shapely
+          import streamlit
+          import streamlit_folium
+          pip install ruff==0.17.6
 
       - name: Lint and format check with Ruff
         run: |
@@ -47,6 +104,11 @@ jobs:
       - name: Verify syntax and dependency imports
         run: |
           python -m py_compile national_grid_simulator.py scripts/refresh_data.py
+      - name: Compile application entrypoint
+        run: python -m py_compile national_grid_simulator.py
+
+      - name: Verify dependency imports
+        run: |
           python -c "
           import streamlit
           import streamlit_folium
@@ -57,5 +119,9 @@ jobs:
           import requests
           import psycopg2
           import numpy
+          import numpy
+          import shapely
+          import requests
+          import psycopg2
           print('All national_grid_simulator dependencies imported successfully')
           "

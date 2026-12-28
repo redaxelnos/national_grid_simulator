@@ -1,3 +1,19 @@
+[project]
+name = "national-grid-simulator"
+version = "0.1.0"
+description = "National grid simulator Streamlit application"
+requires-python = ">=3.11"
+dependencies = [
+    "folium",
+    "numpy",
+    "pandas",
+    "psycopg2-binary",
+    "pydeck",
+    "requests",
+    "shapely",
+    "streamlit",
+    "streamlit-folium",
+]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
