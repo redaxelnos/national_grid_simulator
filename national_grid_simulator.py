@@ -14,6 +14,7 @@ import psycopg2
 import pydeck as pdk
 import requests
 import numpy as np
+from classification import classify_spatial_distance, classify_transmission_stress
 from tract_lookup import (
     TractLookupError,
     fetch_tract_geoid,
@@ -2423,6 +2424,7 @@ if not df.empty:
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     if j40_filter:
+        df = df[df["is_j40_dac"] == True].copy()
         df = df[df["is_j40_dac"] == True]
 
         df = df[df["is_j40_dac"] == True].copy()  # noqa: E712
@@ -2828,6 +2830,20 @@ else:
 
         col_a, col_b, col_c = st.columns(3)
 
+    if is_stress_mode:
+        df["elevation"] = df["real_grid_stress"] * 25
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_transmission_stress(df)
+        )
+        metric_label = "Critical Transmission Nodes"
+        metric_val = len(df[df["real_grid_stress"] >= 95.0])
+    else:
+        df["elevation"] = df["dist_miles"] * 200
+        df["status"], df["insight"], df["pillar_color"], df["arc_color"] = (
+            classify_spatial_distance(df)
+        )
+        metric_label = "EV Deserts (>=2.0 mi)"
+        metric_val = len(df[df["dist_miles"] >= 2.0])
         with col_a:
             st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
             if site_type == "candidate":
