@@ -9,6 +9,15 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from tract_eligibility import (
+    DEFAULT_VINTAGE,
+    build_candidates_query,
+    load_tract_metadata,
+    normalize_tract_eligibility,
+)
+
+TRACT_METADATA = load_tract_metadata()
+DATASET_VINTAGE = TRACT_METADATA.get("dataset_vintage", DEFAULT_VINTAGE)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -143,8 +152,10 @@ with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
     **Grid Thermal Limits Explained:**
     "Thermal Capacity" refers to the physical heat limit of local distribution wires. A standard 4-port 150kW DCFC station demands 600kW of instantaneous power. Forcing that load through an older feeder designed for 300kW peak creates thermal constraint violations.
 
-    **Justice40 Integration:**
-    The Justice40 Initiative mandates that 40% of federal clean energy investments flow to Disadvantaged Communities (DACs). Filtering by Justice40 isolates sites that are eligible for prioritized federal funding.
+    **Justice40 & IRS Section 30C Tract Verification:**
+    *   **Justice40 DAC (`is_j40_dac`):** Candidate sites are joined in PostGIS (`census_tracts_eligibility`) against official 2020 Census Tracts mapped to **CEJST v1.0 (Nov 2022)** Disadvantaged Community designations.
+    *   **IRS Section 30C (`is_30c_eligible`):** Tracked separately using official **IRS Notice 2024-20 / ANL 30C Portal (2020 Tracts)** Low-Income Community (NMTC) and Non-Urban tract criteria.
+    *   **No Synthetic Fallbacks & Disclaimer:** Sites outside verified tract coverage (or when the PostGIS tract table is empty/unavailable) are marked *Unverified*. Tract indicators are planning guidance based on published federal datasets and do **not** constitute formal tax or legal advice.
 
     **National Grid Oversight Architecture:**
     *   **Full Lower 48 Coverage:** Encompasses all 14 EIA-930 operating regions with fully dynamic, un-capped spatial queries.
@@ -259,38 +270,8 @@ live_region_load = fetch_real_time_grid_load(primary_iso_code)
 # ---------------------------------------------------------
 polygon_str = json.dumps(active_polygon.__geo_interface__)
 
-candidates_query = """
-WITH input_poly AS (
-    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
-),
-regional_candidates AS (
-    SELECT fuel_stations.site_name, fuel_stations.geom AS geom 
-    FROM fuel_stations, input_poly
-    WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
-)
-SELECT 
-    c.site_name,
-    ST_X(c.geom) AS source_lon,
-    ST_Y(c.geom) AS source_lat,
-    e.station_name AS nearest_charger,
-    ST_X(e.geom) AS target_lon,
-    ST_Y(e.geom) AS target_lat,
-    ST_Distance(c.geom::geography, e.geom::geography) / 1609.34 AS dist_miles,
-    ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles
-FROM regional_candidates c
-CROSS JOIN LATERAL (
-    SELECT e_sub.station_name, e_sub.geom AS geom 
-    FROM ev_chargers e_sub 
-    ORDER BY c.geom <-> e_sub.geom 
-    LIMIT 1
-) e
-CROSS JOIN LATERAL (
-    SELECT t_sub.geometry AS geom 
-    FROM transmission_lines t_sub 
-    ORDER BY c.geom <-> t_sub.geometry 
-    LIMIT 1
-) t;
-"""
+candidates_query = build_candidates_query(include_tracts=True)
+candidates_fallback_query = build_candidates_query(include_tracts=False)
 
 chargers_query = """
 WITH input_poly AS (
@@ -316,10 +297,22 @@ FROM transmission_lines, input_poly
 WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 """
 
+tract_table_available = True
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     try:
         conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+        try:
+            df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+        except Exception as tract_err:
+            if "census_tracts_eligibility" in str(tract_err).lower():
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                tract_table_available = False
+                df = pd.read_sql(candidates_fallback_query, conn, params=(polygon_str,))
+            else:
+                raise
         chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
 
         if not df.empty:
@@ -367,17 +360,24 @@ if df.empty and chargers_df.empty:
     st.stop()
 
 # Enrich candidate data if present
+tract_warnings = []
+is_stress_mode = "Transmission" in visual_mode
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
     df["stress_score_str"] = df["real_grid_stress"].astype(str)
-    df["is_j40_dac"] = ((df["source_lat"].abs() * 7654321).astype(int) % 100) < 40
-    df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
+    df, tract_warnings = normalize_tract_eligibility(
+        df,
+        table_available=tract_table_available,
+        metadata=TRACT_METADATA,
+    )
+
+    for warning_msg in tract_warnings:
+        st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
 
     if j40_filter:
         df = df[df["is_j40_dac"] == True]
 
-    is_stress_mode = "Transmission" in visual_mode
-
+if not df.empty:
     if is_stress_mode:
         df["elevation"] = df["real_grid_stress"] * 25
         def evaluate_transmission_stress(row):
@@ -409,14 +409,18 @@ if not df.empty:
     df["arc_target_color"] = [[0, 255, 136, 250]] * len(df)
     df["site_title"] = df["site_name"]
 else:
-    metric_label = "EV Deserts"
+    metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts (>=2.0 mi)"
     metric_val = 0
 
 # Enrich active chargers
 if not chargers_df.empty:
     chargers_df["site_title"] = chargers_df["station_name"]
     chargers_df["status"] = "Active DCFC Anchor Hub"
+    chargers_df["tract_geoid"] = "N/A (Existing Infrastructure)"
     chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
+    chargers_df["section_30c_status"] = "N/A (Existing Infrastructure)"
+    chargers_df["qualification_basis"] = "Existing operational DCFC hub"
+    chargers_df["dataset_vintage"] = DATASET_VINTAGE
     chargers_df["dist_miles"] = 0.0
     chargers_df["trans_dist_miles"] = 0.0
     chargers_df["stress_score_str"] = "Active Load"
@@ -427,11 +431,15 @@ if not chargers_df.empty:
 # ---------------------------------------------------------
 # Executive KPI Metrics
 # ---------------------------------------------------------
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("Selected Brownfield Sites", f"{len(df):,}")
 col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
-col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
-col4.metric(
+col3.metric(
+    "Justice40 DAC Sites (CEJST)",
+    f"{len(df[df['is_j40_dac'] == True]):,}" if (not df.empty and "is_j40_dac" in df.columns) else "0",
+)
+col4.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+col5.metric(
     "Avg Region Stress" if is_stress_mode else "Avg Feeder Distance", 
     f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
 )
@@ -461,9 +469,15 @@ else:
     filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
 
 if j40_filter:
-    filter_actions.append("• **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
+    filter_actions.append(
+        f"• **Equity Filter:** *Justice40 DAC Isolation* is enabled via verified PostGIS census-tract joins "
+        f"({DATASET_VINTAGE}). Only sites intersecting verified CEJST v1.0 DAC polygons are displayed "
+        "(planning guidance only; not formal legal or grant eligibility advice)."
+    )
 else:
-    filter_actions.append("• **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
+    filter_actions.append(
+        f"• **Equity Filter:** Displaying all regional sites with verified PostGIS census-tract tags ({DATASET_VINTAGE})."
+    )
 
 if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
     filter_actions.append("• **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
@@ -559,7 +573,11 @@ tooltip_html = (
     "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
     "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
+    "<span style='color: #8b949e;'>Census Tract GEOID:</span> <b style='color: #a5d6ff;'>{tract_geoid}</b><br/>"
     "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
+    "<span style='color: #8b949e;'>IRS Section 30C:</span> <b style='color: #ffd700;'>{section_30c_status}</b><br/>"
+    "<span style='color: #8b949e;'>Qualification Basis:</span> {qualification_basis}<br/>"
+    "<span style='color: #8b949e;'>Dataset Vintage:</span> {dataset_vintage}<br/>"
     "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
     "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
     "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
@@ -612,10 +630,18 @@ if selected_site:
         st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
         if site_type == "candidate":
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
-            st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'No')}`")
+            st.markdown(f"**Census Tract GEOID:** `{selected_site.get('tract_geoid', 'Unverified')}`")
+            st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'Unverified')}`")
+            st.markdown(f"**Justice40 Basis:** `{selected_site.get('j40_basis', 'Unverified')}`")
+            st.markdown(f"**IRS Section 30C Status:** `{selected_site.get('section_30c_status', 'Unverified')}`")
+            st.markdown(f"**Section 30C Basis:** `{selected_site.get('section_30c_basis', 'Unverified')}`")
+            st.markdown(f"**Dataset Vintage:** `{selected_site.get('dataset_vintage', DATASET_VINTAGE)}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
             st.markdown(f"**Distance to Nearest DCFC:** `{selected_site.get('dist_miles', 'N/A')} miles`")
             st.markdown(f"**Transmission Corridor Gap:** `{selected_site.get('trans_dist_miles', 'N/A')} miles [PostGIS]`")
+            if not selected_site.get("tract_verified", False):
+                st.warning("Census-tract eligibility is unverified for this site (outside PostGIS tract coverage or tract table unavailable).")
+            st.caption("Tract eligibility indicators are planning estimates based on published federal census-tract guidance; not formal tax or legal advice.")
         else:
             st.markdown(f"**Classification:** Active Live DCFC Anchor Hub")
             st.markdown(f"**Operating Network:** `{selected_site.get('ev_network', 'Unknown')}`")
