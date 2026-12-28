@@ -202,19 +202,17 @@ def test_canonicalize_polygon_geojson_is_deterministic():
         ]
     )
 
-    # Extract canonicalize_polygon_geojson from source via AST/exec of function only
-    with open(APP_PATH, "r", encoding="utf-8") as f:
-        source = f.read()
+    import sys
 
-    namespace = {"json": json}
-    func_start = source.index("def canonicalize_polygon_geojson")
-    func_end = source.index("\n# ---", func_start)
-    exec(source[func_start:func_end], namespace)
-    canonicalize = namespace["canonicalize_polygon_geojson"]
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
 
-    key_a = canonicalize(poly_a)
-    key_b = canonicalize(poly_b)
-    key_c = canonicalize(poly_c)
+    from national_grid_simulator import canonicalize_polygon_geojson
+
+    key_a = canonicalize_polygon_geojson(poly_a)
+    key_b = canonicalize_polygon_geojson(poly_b)
+    key_c = canonicalize_polygon_geojson(poly_c)
 
     assert key_a == key_b == key_c
     parsed = json.loads(key_a)
@@ -248,7 +246,7 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         at.sidebar.radio[1].set_value("Candidate Gas Station Retrofits Only").run(timeout=30)
         at.sidebar.selectbox[1].set_value("Dark Matter").run(timeout=30)
         at.sidebar.radio[2].set_value(
-            "Live Transmission Corridor Stress (EIA-930 + PostGIS)"
+            "Grid Stress Index (0-100)"
         ).run(timeout=30)
         at.sidebar.checkbox[2].set_value(False).run(timeout=30)  # show_arcs
         at.sidebar.slider[0].set_value(45).run(timeout=30)  # camera_pitch
@@ -351,7 +349,7 @@ def test_transient_query_error_rolls_back_and_recovers_without_caching_failure()
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "Database Query Error: statement timeout" in at.error[0].value
+        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
         assert conn.rollback_count == 1
         assert counts["connects"] == 1
 
@@ -382,7 +380,7 @@ def test_dropped_connection_clears_cached_resource_and_reconnects():
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "server closed connection" in at.error[0].value
+        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
         assert conn1.close_count == 1
         assert counts["connects"] == 1
 
@@ -412,7 +410,7 @@ def test_transmission_transient_error_reuses_cached_sites_on_retry():
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "Database Query Error: transmission timeout" in at.error[0].value
+        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
         assert conn.rollback_count == 1
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
