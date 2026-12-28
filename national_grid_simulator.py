@@ -9,6 +9,13 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from shortlist_utils import (
+    DEFAULT_WEIGHTS,
+    SHORTLIST_DISPLAY_COLUMNS,
+    compute_suitability_scores,
+    export_shortlist_csv,
+    export_shortlist_geojson,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -131,6 +138,38 @@ st.sidebar.markdown("---")
 st.sidebar.header("⚖️ Equity & Policy Filters")
 j40_filter = st.sidebar.checkbox("Isolate Justice40 DAC Sites", value=False, help="Filter candidate sites to Disadvantaged Communities.")
 
+st.sidebar.markdown("---")
+st.sidebar.header("🏆 Suitability Ranking Weights")
+w_ev_desert = st.sidebar.slider(
+    "EV Desert Distance Weight",
+    min_value=0,
+    max_value=100,
+    value=int(DEFAULT_WEIGHTS["ev_desert"]),
+    step=5,
+    help="Prioritize candidate sites farther from existing DC fast-charging hubs (dist_miles).",
+)
+w_grid_proximity = st.sidebar.slider(
+    "Grid Proximity & Low Stress Weight",
+    min_value=0,
+    max_value=100,
+    value=int(DEFAULT_WEIGHTS["grid_proximity"]),
+    step=5,
+    help="Prioritize candidate sites closer to transmission lines (trans_dist_miles) with lower composite grid stress (real_grid_stress).",
+)
+w_justice40 = st.sidebar.slider(
+    "Justice40 DAC Equity Weight",
+    min_value=0,
+    max_value=100,
+    value=int(DEFAULT_WEIGHTS["justice40"]),
+    step=5,
+    help="Prioritize candidate sites located in Justice40 Disadvantaged Communities (is_j40_dac).",
+)
+shortlist_weights = {
+    "ev_desert": float(w_ev_desert),
+    "grid_proximity": float(w_grid_proximity),
+    "justice40": float(w_justice40),
+}
+
 with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=True):
     st.markdown("""
     **The Visual Metaphor: Pillars vs. Glowing Pads**
@@ -181,7 +220,7 @@ def create_folium_map(style_key, center, zoom):
         attr="&copy; CARTO"
     )
     Draw(
-        export=False,
+        export=True,
         draw_options={
             'polyline': False,
             'circle': False,
@@ -367,6 +406,10 @@ if df.empty and chargers_df.empty:
     st.stop()
 
 # Enrich candidate data if present
+is_stress_mode = "Transmission" in visual_mode
+metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts (>=2.0 mi)"
+metric_val = 0
+
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
     df["stress_score_str"] = df["real_grid_stress"].astype(str)
@@ -374,10 +417,9 @@ if not df.empty:
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     if j40_filter:
-        df = df[df["is_j40_dac"] == True]
+        df = df[df["is_j40_dac"] == True].copy()
 
-    is_stress_mode = "Transmission" in visual_mode
-
+if not df.empty:
     if is_stress_mode:
         df["elevation"] = df["real_grid_stress"] * 25
         def evaluate_transmission_stress(row):
@@ -408,9 +450,8 @@ if not df.empty:
 
     df["arc_target_color"] = [[0, 255, 136, 250]] * len(df)
     df["site_title"] = df["site_name"]
-else:
-    metric_label = "EV Deserts"
-    metric_val = 0
+
+ranked_df = compute_suitability_scores(df, shortlist_weights)
 
 # Enrich active chargers
 if not chargers_df.empty:
@@ -582,6 +623,72 @@ r = pdk.Deck(
 map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
 
 # ---------------------------------------------------------
+# Ranked Candidate Shortlist Table & CSV / GeoJSON Export
+# ---------------------------------------------------------
+st.markdown("---")
+header_col, csv_col, geojson_col = st.columns([3, 1, 1])
+with header_col:
+    st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
+
+csv_payload = export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
+geojson_payload = export_shortlist_geojson(ranked_df) if not ranked_df.empty else b'{"type":"FeatureCollection","features":[]}'
+export_disabled = ranked_df.empty
+
+with csv_col:
+    st.download_button(
+        label="⬇️ Export Ranked CSV",
+        data=csv_payload,
+        file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
+        mime="text/csv",
+        disabled=export_disabled,
+        use_container_width=True,
+        key="national_download_csv",
+    )
+
+with geojson_col:
+    st.download_button(
+        label="🗺️ Export GeoJSON",
+        data=geojson_payload,
+        file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
+        mime="application/geo+json",
+        disabled=export_disabled,
+        use_container_width=True,
+        key="national_download_geojson",
+    )
+
+table_selection = None
+if ranked_df.empty:
+    st.warning("No candidate sites match the active filters. Adjust your boundary or disable the Justice40 DAC filter to view and export ranked candidates.")
+else:
+    display_cols = [c for c in SHORTLIST_DISPLAY_COLUMNS if c in ranked_df.columns]
+    table_selection = st.dataframe(
+        ranked_df[display_cols],
+        width="stretch",
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="national_shortlist_table",
+        column_config={
+            "rank": st.column_config.NumberColumn("Rank", format="%d"),
+            "site_title": st.column_config.TextColumn("Site Name"),
+            "suitability_score": st.column_config.ProgressColumn(
+                "Suitability Score",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f",
+            ),
+            "status": st.column_config.TextColumn("Classification"),
+            "dist_miles": st.column_config.NumberColumn("Nearest DCFC (mi)", format="%.2f"),
+            "trans_dist_miles": st.column_config.NumberColumn("Transmission Gap (mi)", format="%.2f"),
+            "real_grid_stress": st.column_config.NumberColumn("Grid Stress", format="%.1f"),
+            "j40_status": st.column_config.TextColumn("Justice40 DAC"),
+            "source_lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
+            "source_lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
+            "nearest_charger": st.column_config.TextColumn("Nearest Active DCFC"),
+        },
+    )
+
+# ---------------------------------------------------------
 # Dynamic Bottom Drawer: Site Due Diligence Dossier
 # ---------------------------------------------------------
 st.markdown("---")
@@ -599,6 +706,14 @@ if map_selection and getattr(map_selection, "selection", None):
         selected_site = sel_objects["charger_core"][0]
         site_type = "charger"
 
+if selected_site is None and table_selection and getattr(table_selection, "selection", None):
+    selected_rows = table_selection.selection.get("rows", [])
+    if selected_rows:
+        row_idx = selected_rows[0]
+        if 0 <= row_idx < len(ranked_df):
+            selected_site = ranked_df.iloc[row_idx].to_dict()
+            site_type = "candidate"
+
 if selected_site:
     site_lon = selected_site.get('source_lon', selected_site.get('lon', 0))
     site_lat = selected_site.get('source_lat', selected_site.get('lat', 0))
@@ -611,6 +726,9 @@ if selected_site:
     with col_a:
         st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
         if site_type == "candidate":
+            if "suitability_score" in selected_site and pd.notna(selected_site.get("suitability_score")):
+                rank_text = f" (#{int(selected_site['rank'])})" if pd.notna(selected_site.get("rank")) else ""
+                st.markdown(f"**Suitability Score:** `{float(selected_site['suitability_score']):.1f} / 100`{rank_text}")
             st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
             st.markdown(f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'No')}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
