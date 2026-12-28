@@ -1,13 +1,17 @@
-"""Smoke tests for national_grid_simulator integration with ev_grid_shared."""
+"""Tests for national_grid_simulator integration with ev_grid_shared, manifests, and UI fallback states."""
 
 from __future__ import annotations
 
 import ast
 import json
+import re
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from ev_grid_shared import (
@@ -19,6 +23,17 @@ from ev_grid_shared import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
+SCRIPT_PATH = str(APP_PATH)
+VCS_COMMIT_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*@\s*git\+https://.+@[0-9a-f]{40}(#.*)?$")
+
+
+@pytest.fixture(autouse=True)
+def _clear_streamlit_caches():
+    st.cache_resource.clear()
+    st.cache_data.clear()
+    yield
+    st.cache_resource.clear()
+    st.cache_data.clear()
 
 
 def test_national_grid_simulator_delegates_to_ev_grid_shared():
@@ -31,8 +46,10 @@ def test_national_grid_simulator_delegates_to_ev_grid_shared():
     assert "build_pydeck_layers(" in source
     assert "parse_map_selection(" in source
     assert "calculate_capex(" in source
-    # Ensure duplicated inline CSS and voltage color helpers were removed
-    assert "<style>" not in source
+    # Ensure duplicated base CSS and voltage color helpers were removed
+    assert 'div[data-testid="stMetricValue"]' not in source
+    assert 'div[data-testid="stMetricLabel"]' not in source
+    assert ".iso-badge" not in source
     assert "def get_voltage_color" not in source
 
 
@@ -156,3 +173,65 @@ def test_national_app_starts_cleanly_with_mocked_services():
     metric_labels = [m.label for m in at.metric]
     assert "Selected Brownfield Sites" in metric_labels
     assert "Existing Active EV Hubs" in metric_labels
+
+
+def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
+    lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lines, "requirements.txt must not be empty"
+    pkg_names: set[str] = set()
+    for line in lines:
+        if "==" in line:
+            pkg_names.add(line.split("==", 1)[0].strip().lower())
+        elif VCS_COMMIT_PIN_RE.match(line):
+            pkg_names.add(line.split("@", 1)[0].strip().lower())
+        else:
+            raise AssertionError(f"Unpinned dependency found: {line}")
+    assert "numpy" in pkg_names, "numpy must be declared in requirements.txt"
+    assert "ev-grid-shared" in pkg_names, "ev-grid-shared must be declared in requirements.txt"
+
+
+def test_streamlit_config_declares_dark_theme_and_server_limit() -> None:
+    config = tomllib.loads((REPO_ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+    assert config.get("server", {}).get("maxMessageSize") == 500
+    theme = config.get("theme", {})
+    assert theme.get("base") == "dark"
+    assert theme.get("backgroundColor") == "#0d1117"
+    assert theme.get("secondaryBackgroundColor") == "#161b22"
+    assert theme.get("textColor") == "#c9d1d9"
+    assert theme.get("primaryColor") == "#58a6ff"
+
+
+def test_secrets_example_documents_required_keys() -> None:
+    secrets_example = tomllib.loads(
+        (REPO_ROOT / ".streamlit" / "secrets.toml.example").read_text(encoding="utf-8")
+    )
+    assert "DATABASE_URL" in secrets_example
+    assert "EIA_API_KEY" in secrets_example
+    assert "NREL_API_KEY" in secrets_example
+
+
+def test_missing_secrets_renders_eia_fallback_badge_and_db_setup_banner(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("EIA_API_KEY", raising=False)
+
+    at = AppTest.from_file(SCRIPT_PATH, default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    # Visible EIA fallback status badge and warning
+    sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
+    assert "FALLBACK LOAD ESTIMATE: 85.0%" in sidebar_md
+    assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
+
+    # Plain-language DB setup banner instead of raw exception
+    errors = [e.value for e in at.error]
+    assert any("PostGIS Database Configuration Required" in e for e in errors)
+    assert any(".streamlit/secrets.toml.example" in e for e in errors)
+    assert not any("KeyError" in e or "Traceback" in e for e in errors)
+
+    # Retry button present
+    assert any(b.label == "Retry Connection" for b in at.button)
