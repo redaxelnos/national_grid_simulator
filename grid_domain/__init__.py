@@ -36,6 +36,7 @@ from grid_domain.iso import (
     get_iso_for_point,
     is_unmapped_iso,
     resolve_site_iso,
+    resolve_site_isos,
 )
 from grid_domain.legends import (
     ARC_CRITICAL_RGBA,
@@ -134,6 +135,7 @@ __all__ = [
     "get_voltage_width",
     "is_unmapped_iso",
     "resolve_site_iso",
+    "resolve_site_isos",
     "round_distance",
     "round_distance_columns",
 ]

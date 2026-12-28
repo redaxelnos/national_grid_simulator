@@ -5,8 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pandas as pd
 import pytest
+import shapely
+from shapely.geometry import Polygon
 
 from grid_domain import (
     ARCHITECTURE_MODULAR,
@@ -29,6 +32,7 @@ from grid_domain import (
     get_voltage_color,
     get_voltage_width,
     resolve_site_iso,
+    resolve_site_isos,
     round_distance,
     round_distance_columns,
 )
@@ -259,3 +263,112 @@ def test_legend_and_tooltip_cover_all_required_elements():
 
     assert get_voltage_color(500) != get_voltage_color(230)
     assert get_voltage_width(500) > get_voltage_width(230) > get_voltage_width(115)
+
+
+def test_iso_polygons_are_prepared_valid_polygons():
+    """Every ISO_FOOTPRINTS polygon is prepared once at import time and remains a valid Polygon."""
+    for key, data in ISO_FOOTPRINTS.items():
+        poly = data["polygon"]
+        assert isinstance(poly, Polygon), f"Expected Polygon for {key}"
+        assert poly.is_valid, f"Invalid polygon for {key}"
+        assert shapely.is_prepared(poly), f"Polygon for {key} should be prepared"
+
+
+def test_resolve_site_isos_matches_scalar_lookup_across_cities_and_unmapped():
+    """Vectorized resolve_site_isos matches resolve_site_iso on mapped, unmapped, and Series inputs."""
+    coords = [
+        (-79.9959, 40.4406),  # PJM
+        (-83.0007, 39.9612),  # PJM
+        (-86.1581, 39.7684),  # MISO
+        (-83.0458, 42.3314),  # MISO
+        (-74.0060, 40.7128),  # NYIS
+        (-71.0589, 42.3601),  # ISNE
+        (-86.7816, 36.1627),  # TVA
+        (-80.8431, 35.2271),  # DUK
+        (-84.3880, 33.7490),  # SOCO
+        (-80.1918, 25.7617),  # FPL
+        (-97.7431, 30.2672),  # ERCO
+        (-97.5164, 35.4676),  # SWPP
+        (-108.5007, 45.7833),  # NWMT
+        (-122.3321, 47.6062),  # BPAT
+        (-118.2437, 34.0522),  # CISO
+        (-112.0740, 33.4484),  # AZPS
+        (-104.9903, 39.7392),  # Denver (unmapped)
+        (-157.8583, 21.3069),  # Honolulu (unmapped)
+        (-149.9003, 61.2181),  # Anchorage (unmapped)
+        (-70.0, 35.0),  # Atlantic Ocean (unmapped)
+        (0.0, 0.0),  # Null Island (unmapped)
+    ]
+    lons = [lon for lon, _ in coords]
+    lats = [lat for _, lat in coords]
+    expected = [resolve_site_iso(lon, lat) for lon, lat in coords]
+
+    assert resolve_site_isos(lons, lats) == expected
+    assert resolve_site_isos(np.array(lons), np.array(lats)) == expected
+    assert resolve_site_isos(pd.Series(lons), pd.Series(lats)) == expected
+    assert resolve_site_isos((x for x in lons), (y for y in lats)) == expected
+    assert resolve_site_isos([], []) == []
+
+
+def test_shared_boundary_points_resolve_deterministically_to_lowest_index():
+    """Points on shared polygon edges deterministically resolve to the first ISO_FOOTPRINTS entry."""
+    boundary_cases = [
+        (-84.82, 39.0, "PJM"),  # PJM (0) / MISO (1)
+        (-77.0, 42.0, "PJM"),  # PJM (0) / NYISO (5)
+        (-97.0, 33.6, "ERCO"),  # ERCOT (3) / SPP (4)
+        (-116.0, 46.5, "BPAT"),  # NW_BPAT (7) / NW_NWMT (8)
+        (-84.0, 31.0, "SOCO"),  # SE_SOCO (10) / FLA_FPL (12)
+    ]
+    lons = [lon for lon, _, _ in boundary_cases]
+    lats = [lat for _, lat, _ in boundary_cases]
+    batch_results = resolve_site_isos(lons, lats)
+
+    for (lon, lat, expected_code), batch_res in zip(boundary_cases, batch_results, strict=True):
+        scalar_res = resolve_site_iso(lon, lat)
+        assert scalar_res[0] == expected_code
+        assert batch_res == scalar_res
+
+
+def test_resolve_site_iso_and_isos_handle_invalid_and_non_finite_coordinates():
+    """None, NaN, inf, and non-numeric inputs return UNMAPPED without raising."""
+    unmapped = (UNMAPPED_ISO_CODE, UNMAPPED_ISO_NAME)
+    mixed_cases = [
+        (-79.9959, 40.4406, "PJM"),
+        ("-86.1581", "39.7684", "MISO"),
+        (None, 40.4406, UNMAPPED_ISO_CODE),
+        (-79.9959, None, UNMAPPED_ISO_CODE),
+        (float("nan"), 40.4406, UNMAPPED_ISO_CODE),
+        (-79.9959, float("nan"), UNMAPPED_ISO_CODE),
+        (float("inf"), 40.4406, UNMAPPED_ISO_CODE),
+        (-79.9959, float("-inf"), UNMAPPED_ISO_CODE),
+        ("not-a-lon", 40.4406, UNMAPPED_ISO_CODE),
+        (-79.9959, "", UNMAPPED_ISO_CODE),
+        (pd.NA, 40.4406, UNMAPPED_ISO_CODE),
+    ]
+
+    lons = [lon for lon, _, _ in mixed_cases]
+    lats = [lat for _, lat, _ in mixed_cases]
+    batch_results = resolve_site_isos(lons, lats)
+
+    for (lon, lat, expected_code), batch_res in zip(mixed_cases, batch_results, strict=True):
+        scalar_res = resolve_site_iso(lon, lat)
+        assert scalar_res[0] == expected_code
+        assert batch_res == scalar_res
+        if expected_code == UNMAPPED_ISO_CODE:
+            assert scalar_res == unmapped
+            assert batch_res == unmapped
+
+    # All-invalid batch short-circuits cleanly
+    assert resolve_site_isos([None, float("nan"), float("inf")], [1.0, 2.0, 3.0]) == [unmapped] * 3
+
+    # Mismatched sequence lengths raise ValueError
+    with pytest.raises(ValueError, match="same length"):
+        resolve_site_isos([-79.9959, -86.1581], [40.4406])
+
+
+def test_simulator_enrichment_uses_vectorized_resolve_site_isos():
+    """enrich_candidate_sites and enrich_active_chargers resolve ISOs in bulk via resolve_site_isos."""
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    assert 'resolve_site_isos(enriched["source_lon"], enriched["source_lat"])' in source
+    assert 'resolve_site_isos(out["lon"], out["lat"])' in source
+    assert "resolve_site_iso(lon, lat)" not in source
