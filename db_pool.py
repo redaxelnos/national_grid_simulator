@@ -10,6 +10,17 @@ from psycopg2.pool import ThreadedConnectionPool
 DB_POOL_MINCONN = 1
 DB_POOL_MAXCONN = 12
 MAX_QUERY_WORKERS = 3
+STALE_CONNECTION_MAX_RETRIES = 1
+_CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
+
+
+class AutocommitThreadedConnectionPool(ThreadedConnectionPool):
+    """ThreadedConnectionPool that enables autocommit on every newly opened connection."""
+
+    def _connect(self, key=None):
+        conn = super()._connect(key=key)
+        conn.autocommit = True
+        return conn
 
 
 def create_connection_pool(
@@ -17,36 +28,24 @@ def create_connection_pool(
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
 ) -> ThreadedConnectionPool:
-    """Create a bounded psycopg2 ThreadedConnectionPool for concurrent sessions."""
-    return ThreadedConnectionPool(minconn=minconn, maxconn=maxconn, dsn=dsn)
+    """Create a bounded psycopg2 ThreadedConnectionPool with autocommit enabled."""
+    return AutocommitThreadedConnectionPool(minconn=minconn, maxconn=maxconn, dsn=dsn)
 
 
-def _is_connection_healthy(conn) -> bool:
-    """Validate that a checked-out connection is open and responsive."""
-    if getattr(conn, "closed", 0) != 0:
-        return False
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1")
-        if (
-            not getattr(conn, "autocommit", False)
-            and getattr(conn, "status", None) == pg_extensions.STATUS_IN_TRANSACTION
-        ):
-            conn.rollback()
-        return getattr(conn, "closed", 0) == 0
-    except (psycopg2.Error, OSError, AttributeError):
-        return False
+def _is_connection_open(conn) -> bool:
+    """Return True if a checked-out connection is locally open (zero round-trips)."""
+    return getattr(conn, "closed", 0) == 0
 
 
 @contextmanager
 def db_connection(pool: ThreadedConnectionPool):
-    """Check out a healthy pooled connection, roll back on error, and always return or close it."""
+    """Check out an open pooled connection, clean up transactions if needed, and return or close."""
     max_attempts = max(getattr(pool, "maxconn", 3), 1) + 1
     conn = None
 
     for attempt in range(max_attempts):
         candidate = pool.getconn()
-        if _is_connection_healthy(candidate):
+        if _is_connection_open(candidate):
             conn = candidate
             break
         pool.putconn(candidate, close=True)
@@ -59,11 +58,9 @@ def db_connection(pool: ThreadedConnectionPool):
     try:
         yield conn
     except Exception as exc:
-        if getattr(conn, "closed", 0) != 0 or isinstance(
-            exc, (psycopg2.OperationalError, psycopg2.InterfaceError)
-        ):
+        if getattr(conn, "closed", 0) != 0 or isinstance(exc, _CONNECTION_ERRORS):
             discard = True
-        else:
+        elif not getattr(conn, "autocommit", False):
             try:
                 conn.rollback()
             except (psycopg2.Error, OSError):
@@ -85,13 +82,24 @@ def db_connection(pool: ThreadedConnectionPool):
             pool.putconn(conn, close=should_close)
 
 
+def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
+    """Execute a read-only SQL query with bounded retry on stale connection errors."""
+    for attempt in range(STALE_CONNECTION_MAX_RETRIES + 1):
+        try:
+            with db_connection(pool) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(query, params)
+                    columns = [desc[0] for desc in cur.description] if cur.description else []
+                    rows = cur.fetchall()
+            return columns, rows
+        except _CONNECTION_ERRORS:
+            if attempt >= STALE_CONNECTION_MAX_RETRIES:
+                raise
+
+
 def fetch_dataframe(pool: ThreadedConnectionPool, query: str, params=None) -> pd.DataFrame:
     """Execute a parameterized SQL query on a pooled connection and return a DataFrame."""
-    with db_connection(pool) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            columns = [desc[0] for desc in cur.description] if cur.description else []
-            rows = cur.fetchall()
+    columns, rows = _execute_read_query(pool, query, params)
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -126,10 +134,7 @@ def fetch_transmission_dataframe(
     pool: ThreadedConnectionPool, query: str, params=None
 ) -> pd.DataFrame:
     """Execute the transmission lines query on a pooled connection with a managed cursor."""
-    with db_connection(pool) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            rows = cur.fetchall()
+    _, rows = _execute_read_query(pool, query, params)
     return parse_transmission_rows(rows)
 
 

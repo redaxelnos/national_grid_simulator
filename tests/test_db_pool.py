@@ -478,16 +478,19 @@ class FakeCursor:
     def execute(self, query, params=None):
         if self.conn.closed != 0:
             raise psycopg2.InterfaceError("connection already closed")
+        self.conn.executed_queries.append(query)
         if query.strip().upper() == "SELECT 1":
             if self.conn.fail_health_check:
                 self.conn.closed = 2
                 raise psycopg2.OperationalError("server closed the connection unexpectedly")
-            self.conn.status = pg_extensions.STATUS_IN_TRANSACTION
+            if not self.conn.autocommit:
+                self.conn.status = pg_extensions.STATUS_IN_TRANSACTION
             self.description = [("?column?",)]
             self._rows = [(1,)]
             return
 
-        self.conn.status = pg_extensions.STATUS_IN_TRANSACTION
+        if not self.conn.autocommit:
+            self.conn.status = pg_extensions.STATUS_IN_TRANSACTION
         if self.execute_handler is not None:
             desc, rows = self.execute_handler(self.conn, query, params)
             self.description = desc
@@ -508,15 +511,20 @@ class FakeConnection:
         closed: int = 0,
         fail_health_check: bool = False,
         fail_rollback: bool = False,
+        autocommit: bool = True,
     ):
         self.conn_id = conn_id
         self.execute_handler = execute_handler
         self.closed = closed
         self.fail_health_check = fail_health_check
         self.fail_rollback = fail_rollback
-        self.autocommit = False
+        self.autocommit = autocommit
         self.status = pg_extensions.STATUS_READY
+        self.info = SimpleNamespace(
+            transaction_status=pg_extensions.TRANSACTION_STATUS_IDLE
+        )
         self.rollback_calls = 0
+        self.executed_queries: list[str] = []
         self.cursors: list[FakeCursor] = []
 
     def cursor(self):
@@ -530,6 +538,9 @@ class FakeConnection:
             self.closed = 2
             raise psycopg2.OperationalError("rollback failed on broken socket")
         self.status = pg_extensions.STATUS_READY
+
+    def close(self):
+        self.closed = 1
 
 
 class FakePool:
@@ -565,19 +576,35 @@ class FakePool:
 
 
 def test_create_connection_pool_uses_bounded_threaded_pool():
-    with patch("db_pool.ThreadedConnectionPool") as mock_pool_cls:
+    created_conns: list[FakeConnection] = []
+
+    def fake_connect(*args, **kwargs):
+        conn = FakeConnection(len(created_conns) + 1, autocommit=False)
+        created_conns.append(conn)
+        return conn
+
+    with patch("psycopg2.connect", side_effect=fake_connect) as mock_connect:
         pool = db_pool.create_connection_pool("postgresql://user:pass@localhost/db")
-        mock_pool_cls.assert_called_once_with(
-            minconn=db_pool.DB_POOL_MINCONN,
-            maxconn=db_pool.DB_POOL_MAXCONN,
-            dsn="postgresql://user:pass@localhost/db",
-        )
-        assert pool is mock_pool_cls.return_value
+        assert isinstance(pool, db_pool.ThreadedConnectionPool)
+        assert pool.minconn == db_pool.DB_POOL_MINCONN
+        assert pool.maxconn == db_pool.DB_POOL_MAXCONN
         assert 1 <= db_pool.DB_POOL_MINCONN <= db_pool.DB_POOL_MAXCONN
+        assert len(created_conns) == db_pool.DB_POOL_MINCONN
+        assert all(conn.autocommit is True for conn in created_conns)
+        mock_connect.assert_called_with(dsn="postgresql://user:pass@localhost/db")
+
+        # Verify replacement connections also get autocommit enabled
+        first = pool.getconn()
+        pool.putconn(first, close=True)
+        replacement = pool.getconn()
+        assert replacement is not first
+        assert replacement.autocommit is True
+        pool.putconn(replacement)
+        pool.closeall()
 
 
 def test_db_connection_checks_out_returns_and_closes_cursor():
-    conn = FakeConnection(1)
+    conn = FakeConnection(1, autocommit=True)
     pool = FakePool([conn])
 
     df = db_pool.fetch_dataframe(pool, "SELECT 1 AS a", ("{}",))
@@ -586,14 +613,41 @@ def test_db_connection_checks_out_returns_and_closes_cursor():
     assert len(df) == 1
     assert pool.checked_out_count == 0
     assert pool.putconn_calls == [(1, False)]
+    assert conn.executed_queries == ["SELECT 1 AS a"]
+    assert conn.rollback_calls == 0
     assert all(cur.entered and cur.exited and cur.closed for cur in conn.cursors)
 
 
-def test_db_connection_rolls_back_and_returns_on_query_error():
+def test_fetch_helpers_execute_single_round_trip_without_probe_or_rollback():
+    """Regression test: healthy read queries must not run SELECT 1 or ROLLBACK."""
+    line = json.dumps({"type": "LineString", "coordinates": [[-79.5, 40.0], [-79.6, 40.1]]})
+
+    def handler(conn, query, params):
+        if "TRANSMISSION" in query:
+            return ([("voltage",), ("geojson",)], [(500, line)])
+        return ([("val",)], [(42,)])
+
+    conn = FakeConnection(1, execute_handler=handler, autocommit=True)
+    pool = FakePool([conn])
+
+    df = db_pool.fetch_dataframe(pool, "SELECT val FROM candidates", ("{}",))
+    assert list(df["val"]) == [42]
+    assert conn.executed_queries == ["SELECT val FROM candidates"]
+    assert conn.rollback_calls == 0
+
+    trans_df = db_pool.fetch_transmission_dataframe(pool, "SELECT TRANSMISSION", ("{}",))
+    assert len(trans_df) == 1
+    assert conn.executed_queries == ["SELECT val FROM candidates", "SELECT TRANSMISSION"]
+    assert "SELECT 1" not in [q.strip().upper() for q in conn.executed_queries]
+    assert conn.rollback_calls == 0
+    assert pool.putconn_calls == [(1, False), (1, False)]
+
+
+def test_db_connection_rolls_back_and_returns_on_query_error_non_autocommit():
     def failing_handler(conn, query, params):
         raise psycopg2.DataError("invalid GeoJSON geometry")
 
-    conn = FakeConnection(1, execute_handler=failing_handler)
+    conn = FakeConnection(1, execute_handler=failing_handler, autocommit=False)
     pool = FakePool([conn])
 
     with pytest.raises(psycopg2.DataError, match="invalid GeoJSON geometry"):
@@ -601,25 +655,121 @@ def test_db_connection_rolls_back_and_returns_on_query_error():
 
     assert pool.checked_out_count == 0
     assert pool.putconn_calls == [(1, False)]
-    # Health check rollback + error rollback
-    assert conn.rollback_calls == 2
+    assert conn.executed_queries == ["SELECT bad"]
+    # Non-autocommit connection rolls back once on error (no pre-checkout rollback)
+    assert conn.rollback_calls == 1
     assert conn.status == pg_extensions.STATUS_READY
     assert all(cur.closed for cur in conn.cursors)
+
+
+def test_db_connection_rolls_back_non_autocommit_connection_left_in_transaction():
+    conn = FakeConnection(1, autocommit=False)
+    pool = FakePool([conn])
+
+    df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
+
+    assert len(df) == 1
+    assert conn.executed_queries == ["SELECT ok"]
+    assert conn.rollback_calls == 1
+    assert conn.status == pg_extensions.STATUS_READY
+    assert pool.putconn_calls == [(1, False)]
+
+
+@pytest.mark.parametrize(
+    "error_exc",
+    [
+        psycopg2.DataError("invalid GeoJSON geometry"),
+        psycopg2.ProgrammingError("relation does not exist"),
+    ],
+)
+def test_non_connection_errors_propagate_without_retry_or_rollback_in_autocommit(error_exc):
+    attempts = 0
+
+    def failing_handler(conn, query, params):
+        nonlocal attempts
+        attempts += 1
+        raise error_exc
+
+    conn = FakeConnection(1, execute_handler=failing_handler, autocommit=True)
+    pool = FakePool([conn])
+
+    with pytest.raises(type(error_exc)):
+        db_pool.fetch_dataframe(pool, "SELECT bad", ("bad",))
+
+    assert attempts == 1
+    assert conn.rollback_calls == 0
+    assert pool.checked_out_count == 0
+    assert pool.putconn_calls == [(1, False)]
+    assert conn.closed == 0
 
 
 def test_db_connection_discards_broken_connection_on_operational_error():
     def operational_failure(conn, query, params):
         raise psycopg2.OperationalError("connection terminated by server restart")
 
-    conn = FakeConnection(1, execute_handler=operational_failure)
-    pool = FakePool([conn])
+    conn1 = FakeConnection(1, execute_handler=operational_failure, autocommit=True)
+    conn2 = FakeConnection(2, execute_handler=operational_failure, autocommit=True)
+    pool = FakePool([conn1, conn2])
 
     with pytest.raises(psycopg2.OperationalError, match="server restart"):
         db_pool.fetch_dataframe(pool, "SELECT broken", ("{}",))
 
     assert pool.checked_out_count == 0
-    assert pool.putconn_calls == [(1, True)]
-    assert conn.closed != 0
+    assert pool.putconn_calls == [(1, True), (2, True)]
+    assert conn1.closed != 0
+    assert conn2.closed != 0
+
+
+@pytest.mark.parametrize(
+    "stale_error",
+    [
+        psycopg2.OperationalError("server closed the connection unexpectedly"),
+        psycopg2.InterfaceError("connection already closed"),
+    ],
+)
+def test_fetch_dataframe_retries_once_on_stale_connection_error(stale_error):
+    def stale_handler(conn, query, params):
+        raise stale_error
+
+    def healthy_handler(conn, query, params):
+        return ([("val",)], [(99,)])
+
+    stale_conn = FakeConnection(1, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = FakeConnection(2, execute_handler=healthy_handler, autocommit=True)
+    pool = FakePool([stale_conn, healthy_conn], maxconn=2)
+
+    df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
+
+    assert list(df["val"]) == [99]
+    assert stale_conn.closed != 0
+    assert stale_conn.rollback_calls == 0
+    assert healthy_conn.closed == 0
+    assert healthy_conn.rollback_calls == 0
+    assert pool.putconn_calls == [(1, True), (2, False)]
+    assert pool.checked_out_count == 0
+
+
+def test_fetch_transmission_dataframe_retries_once_on_stale_connection_error():
+    line = json.dumps({"type": "LineString", "coordinates": [[-79.5, 40.0], [-79.6, 40.1]]})
+
+    def stale_handler(conn, query, params):
+        raise psycopg2.OperationalError("EOF detected on idle socket")
+
+    def healthy_handler(conn, query, params):
+        return ([("voltage",), ("geojson",)], [(230, line)])
+
+    stale_conn = FakeConnection(1, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = FakeConnection(2, execute_handler=healthy_handler, autocommit=True)
+    pool = FakePool([stale_conn, healthy_conn], maxconn=2)
+
+    trans_df = db_pool.fetch_transmission_dataframe(pool, "SELECT TRANSMISSION", ("{}",))
+
+    assert len(trans_df) == 1
+    assert trans_df.iloc[0]["voltage"] == 230
+    assert stale_conn.closed != 0
+    assert healthy_conn.closed == 0
+    assert pool.putconn_calls == [(1, True), (2, False)]
+    assert pool.checked_out_count == 0
 
 
 def test_db_connection_discards_connection_when_rollback_fails():
@@ -627,7 +777,7 @@ def test_db_connection_discards_connection_when_rollback_fails():
         conn.fail_rollback = True
         raise ValueError("unexpected error")
 
-    conn = FakeConnection(1, execute_handler=query_error)
+    conn = FakeConnection(1, execute_handler=query_error, autocommit=False)
     pool = FakePool([conn])
 
     with pytest.raises(ValueError, match="unexpected error"):
@@ -638,14 +788,20 @@ def test_db_connection_discards_connection_when_rollback_fails():
 
 
 def test_db_connection_discards_closed_and_stale_connections_on_checkout():
-    closed_conn = FakeConnection(1, closed=1)
-    stale_conn = FakeConnection(2, fail_health_check=True)
-    healthy_conn = FakeConnection(3)
+    def stale_handler(conn, query, params):
+        raise psycopg2.OperationalError("server closed the connection unexpectedly")
+
+    closed_conn = FakeConnection(1, closed=1, autocommit=True)
+    stale_conn = FakeConnection(2, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = FakeConnection(3, autocommit=True)
     pool = FakePool([closed_conn, stale_conn, healthy_conn], maxconn=3)
 
     df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
 
     assert len(df) == 1
+    assert closed_conn.executed_queries == []
+    assert stale_conn.executed_queries == ["SELECT ok"]
+    assert healthy_conn.executed_queries == ["SELECT ok"]
     assert pool.putconn_calls == [
         (1, True),
         (2, True),
@@ -723,6 +879,10 @@ def test_execute_regional_queries_runs_in_parallel_and_preserves_shapes():
     assert len(used_conn_ids) == 3
     assert pool.checked_out_count == 0
     assert all(all(c.closed for c in conn.cursors) for conn in conns)
+    all_executed = [q for conn in conns for q in conn.executed_queries]
+    assert len(all_executed) == 3
+    assert "SELECT 1" not in [q.strip().upper() for q in all_executed]
+    assert sum(conn.rollback_calls for conn in conns) == 0
 
     assert list(df.columns) == [
         "site_name",
