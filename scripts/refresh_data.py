@@ -1,14 +1,13 @@
 """Verify live upstream APIs and PostGIS tables for national_grid_simulator and write data_manifest.json."""
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
 import psycopg2
 import requests
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 15
@@ -30,7 +29,7 @@ def check_carto_tiles() -> dict:
         if not resp.ok:
             entry["status"] = "error"
             entry["error"] = f"CARTO tile endpoint returned HTTP {resp.status_code}"
-    except Exception as exc:
+    except (requests.RequestException, OSError) as exc:
         entry["status"] = "error"
         entry["error"] = str(exc)
     return entry
@@ -70,7 +69,7 @@ def check_eia_api() -> dict:
         if not records:
             entry["status"] = "error"
             entry["error"] = "EIA-930 API returned 0 records for PJM"
-    except Exception as exc:
+    except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
         entry["status"] = "error"
         entry["error"] = str(exc)
     return entry
@@ -102,7 +101,7 @@ def check_postgis() -> dict:
                     entry["error"] = "transmission_lines table is empty"
         finally:
             conn.close()
-    except Exception as exc:
+    except (psycopg2.Error, ValueError, TypeError, OSError) as exc:
         entry["status"] = "error"
         entry["error"] = str(exc)
     return entry
