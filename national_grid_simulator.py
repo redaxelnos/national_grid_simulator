@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Callable
 
@@ -18,6 +19,7 @@ from streamlit_folium import st_folium
 from grid_domain import (
     ARCHITECTURES,
     ARC_TARGET_RGBA,
+    BASELINE_REGION_LOAD_PCT,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
     CONTROL_SHOW_ARCS,
@@ -55,45 +57,7 @@ from grid_domain import (
     round_distance_columns,
 )
 
-
-def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Safely read Streamlit secrets or environment variables."""
-    try:
-        if key in st.secrets:
-            return st.secrets[key]
-    except Exception:
-        pass
-    return os.environ.get(key, default)
-import json
-import logging
-import os
-import requests
-import numpy as np
-
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------
-# Grid Terminal CSS Styling (aligned with .streamlit/config.toml)
-# ---------------------------------------------------------
-st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
-
-st.markdown("""
-<style>
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
-    hr { border-color: #30363d; margin: 0.5rem 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
-    .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
-    .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
-</style>
-""", unsafe_allow_html=True)
-
-st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
-
-# ---------------------------------------------------------
-# Secret Resolution & Database Connection
-# ---------------------------------------------------------
-DEFAULT_FALLBACK_GRID_LOAD = 85.0
 
 
 def _get_secret(key: str, default: str | None = None) -> str | None:
@@ -123,6 +87,8 @@ def get_db_connection():
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     """Fetch and cache live EIA-930 regional load for a single balancing authority."""
     eia_key = _get_secret("EIA_API_KEY")
+    if eia_key == "YOUR_EIA_API_KEY_HERE":
+        eia_key = None
     return fetch_eia_region_load(respondent=respondent, api_key=eia_key)
 
 
@@ -276,7 +242,6 @@ STYLE_MAP = {
 
 @st.cache_resource(show_spinner=False)
 def create_folium_map(style_key: str, center: list[float], zoom: int) -> folium.Map:
-def create_folium_map(style_key, center, zoom):
     carto_key = _get_secret("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
         f"https://basemaps.cartocdn.com/rastertiles/{STYLE_MAP[style_key]}/{{z}}/{{x}}/{{y}}.png"
@@ -311,10 +276,12 @@ def render_app():
         """
         <style>
             .stApp { background-color: #0d1117; color: #c9d1d9; }
-            div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-            div[data-testid="stMetricLabel"] { font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.05em; color: #8b949e; }
-            hr { border-color: #30363d; margin: 8px 0; }
-            .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
+            div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
+            div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
+            hr { border-color: #30363d; margin: 0.5rem 0; }
+            .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
+            .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+            .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -435,6 +402,36 @@ def render_app():
         st.stop()
 
     # ---------------------------------------------------------
+    # Primary Balancing Authority EIA-930 Status Badge
+    # ---------------------------------------------------------
+    if selected_iso_info is not None:
+        primary_iso_code = selected_iso_info["code"]
+    else:
+        centroid = active_polygon.centroid
+        primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
+
+    primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
+    if not primary_is_live:
+        st.sidebar.markdown(
+            f"<span class='fallback-badge'>FALLBACK LOAD ESTIMATE: {primary_load:.1f}%</span>",
+            unsafe_allow_html=True,
+        )
+        st.sidebar.caption(
+            f"Using baseline {BASELINE_REGION_LOAD_PCT:.1f}% regional load ({primary_load_source}). "
+            "Add `EIA_API_KEY` to `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example`) for live EIA-930 telemetry."
+        )
+        st.warning(
+            f"**EIA-930 Live Telemetry Fallback Active ({primary_load:.1f}% baseline load estimate):** "
+            f"{primary_load_source}. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` "
+            "and configure `EIA_API_KEY` to enable live regional demand/forecast load."
+        )
+    else:
+        st.sidebar.markdown(
+            f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
+            unsafe_allow_html=True,
+        )
+
+    # ---------------------------------------------------------
     # Regional Spatial Queries (distances rounded to 2 decimals)
     # ---------------------------------------------------------
     polygon_str = json.dumps(active_polygon.__geo_interface__)
@@ -497,6 +494,7 @@ def render_app():
     """
 
     with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+        conn = None
         try:
             conn = get_db_connection()
             df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
@@ -536,12 +534,36 @@ def render_app():
                     trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
                     trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
         except Exception as exc:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            st.error(f"Regional data query unavailable: {exc}")
-            df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
+                st.error(
+                    "**Database Configuration Required**\n\n"
+                    "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
+                    "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
+                    "**Next steps:**\n"
+                    "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
+                    "- Set `DATABASE_URL` to your PostgreSQL / Supabase spatial database connection string.\n"
+                    "- Click **Retry Connection** below once configured."
+                )
+            else:
+                logger.exception("Regional spatial database query failed")
+                st.error(
+                    "**Unable to Query the Regional Spatial Database**\n\n"
+                    "The simulator could not connect to or retrieve spatial records from the configured database.\n\n"
+                    "**Next steps:**\n"
+                    "- Verify that `DATABASE_URL` in `.streamlit/secrets.toml` points to a reachable spatial database.\n"
+                    "- Confirm the `fuel_stations`, `ev_chargers`, and `transmission_lines` tables exist and accept connections.\n"
+                    "- Click **Retry Connection** below to reconnect."
+                )
+            if st.button("Retry Connection", key="retry_db_connection"):
+                st.cache_resource.clear()
+                st.cache_data.clear()
+                st.rerun()
+            st.stop()
 
     if df.empty and chargers_df.empty:
         st.warning("No sites found within the active boundary. Try selecting a different region or expanding your custom boundary.")
@@ -562,203 +584,6 @@ def render_app():
         iso_loads=iso_loads,
         load_fetcher=fetch_real_time_grid_load,
     )
-# ---------------------------------------------------------
-# Live EIA-930 API Integration
-# ---------------------------------------------------------
-@st.cache_data(ttl=3600)
-def fetch_real_time_grid_load(respondent):
-    """Fetch hourly demand/forecast load percentage from EIA-930, returning (load_pct, is_fallback, reason)."""
-    eia_key = _get_secret("EIA_API_KEY")
-    if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
-        return DEFAULT_FALLBACK_GRID_LOAD, True, "EIA_API_KEY is not configured"
-
-    try:
-        eia_url = (
-            f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
-            f"?api_key={eia_key}&facets[respondent][][]={respondent}&frequency=hourly"
-            f"&data[0]=value&sort[0][column]=period&sort[0][direction]=desc&length=2"
-        )
-        response = requests.get(eia_url, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-        records = data.get("response", {}).get("data", [])
-        if not records:
-            return DEFAULT_FALLBACK_GRID_LOAD, True, f"No recent EIA-930 telemetry returned for {respondent}"
-
-        actual_demand = next((r['value'] for r in records if r['type'] == 'D'), None)
-        forecast_demand = next((r['value'] for r in records if r['type'] == 'DF'), None)
-
-        if actual_demand and forecast_demand:
-            return round((actual_demand / forecast_demand) * 100, 1), False, ""
-        return DEFAULT_FALLBACK_GRID_LOAD, True, f"Incomplete EIA-930 demand/forecast fields for {respondent}"
-    except Exception:
-        logger.warning("EIA-930 API request failed for respondent %s; falling back to %.1f%%", respondent, DEFAULT_FALLBACK_GRID_LOAD)
-        return DEFAULT_FALLBACK_GRID_LOAD, True, "EIA-930 API request failed or timed out"
-
-
-live_region_load, is_eia_fallback, eia_fallback_reason = fetch_real_time_grid_load(primary_iso_code)
-
-if is_eia_fallback:
-    st.sidebar.markdown(
-        f"<span class='fallback-badge'>FALLBACK LOAD ESTIMATE: {live_region_load:.1f}%</span>",
-        unsafe_allow_html=True,
-    )
-    st.sidebar.caption(
-        f"Using default {DEFAULT_FALLBACK_GRID_LOAD:.1f}% regional load ({eia_fallback_reason}). "
-        "Add `EIA_API_KEY` to `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example`) for live EIA-930 telemetry."
-    )
-    st.warning(
-        f"**EIA-930 Live Telemetry Fallback Active ({live_region_load:.1f}% default load estimate):** "
-        f"{eia_fallback_reason}. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` "
-        "and configure `EIA_API_KEY` to enable live regional demand/forecast load."
-    )
-else:
-    st.sidebar.markdown(
-        f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {live_region_load:.1f}%</span>",
-        unsafe_allow_html=True,
-    )
-
-# ---------------------------------------------------------
-# Direct PostGIS Spatial Queries (Unlimited & Dynamic)
-# ---------------------------------------------------------
-polygon_str = json.dumps(active_polygon.__geo_interface__)
-
-candidates_query = """
-WITH input_poly AS (
-    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
-),
-regional_candidates AS (
-    SELECT fuel_stations.site_name, fuel_stations.geom AS geom 
-    FROM fuel_stations, input_poly
-    WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
-)
-SELECT 
-    c.site_name,
-    ST_X(c.geom) AS source_lon,
-    ST_Y(c.geom) AS source_lat,
-    e.station_name AS nearest_charger,
-    ST_X(e.geom) AS target_lon,
-    ST_Y(e.geom) AS target_lat,
-    ST_Distance(c.geom::geography, e.geom::geography) / 1609.34 AS dist_miles,
-    ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles
-FROM regional_candidates c
-CROSS JOIN LATERAL (
-    SELECT e_sub.station_name, e_sub.geom AS geom 
-    FROM ev_chargers e_sub 
-    ORDER BY c.geom <-> e_sub.geom 
-    LIMIT 1
-) e
-CROSS JOIN LATERAL (
-    SELECT t_sub.geometry AS geom 
-    FROM transmission_lines t_sub 
-    ORDER BY c.geom <-> t_sub.geometry 
-    LIMIT 1
-) t;
-"""
-
-chargers_query = """
-WITH input_poly AS (
-    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
-)
-SELECT 
-    ev_chargers.station_name,
-    ev_chargers.ports,
-    ST_X(ev_chargers.geom) AS lon,
-    ST_Y(ev_chargers.geom) AS lat
-FROM ev_chargers, input_poly
-WHERE ST_Intersects(ev_chargers.geom, input_poly.geom);
-"""
-
-transmission_query = """
-WITH input_poly AS (
-    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
-)
-SELECT 
-    COALESCE("VOLTAGE", 0) AS voltage,
-    ST_AsGeoJSON(transmission_lines.geometry) AS geojson
-FROM transmission_lines, input_poly
-WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
-"""
-
-with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
-    try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
-
-        if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
-            target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
-            target_chargers['lon'] = target_chargers['target_lon']
-            target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
-
-        trans_df = pd.DataFrame()
-        if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
-    except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        if isinstance(e, RuntimeError) and str(e) == "MISSING_DATABASE_URL":
-            st.error(
-                "**PostGIS Database Configuration Required**\n\n"
-                "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
-                "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
-                "**Next steps:**\n"
-                "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
-                "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
-                "- Click **Retry Connection** below once configured."
-            )
-        else:
-            logger.exception("PostGIS spatial query failed")
-            st.error(
-                "**Unable to Query the PostGIS Spatial Database**\n\n"
-                "The simulator could not connect to or retrieve spatial records from the configured database.\n\n"
-                "**Next steps:**\n"
-                "- Verify that `DATABASE_URL` in `.streamlit/secrets.toml` points to a reachable PostGIS instance.\n"
-                "- Confirm the `fuel_stations`, `ev_chargers`, and `transmission_lines` tables exist and accept connections.\n"
-                "- Click **Retry Connection** below to reconnect."
-            )
-        if st.button("Retry Connection", key="retry_postgis_connection"):
-            st.cache_resource.clear()
-            st.cache_data.clear()
-            st.rerun()
-        st.stop()
-
-if df.empty and chargers_df.empty:
-    st.warning("No sites found within the active boundary. Try selecting a different ISO or expanding your custom drawing.")
-    st.stop()
-
-# Enrich candidate data if present
-if not df.empty:
-    df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
-    df["stress_score_str"] = df["real_grid_stress"].astype(str)
-    df["is_j40_dac"] = ((df["source_lat"].abs() * 7654321).astype(int) % 100) < 40
-    df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     # Display active balancing authorities present in the result set
     active_isos: dict[str, str] = {}
@@ -940,96 +765,6 @@ if not df.empty:
         zoom=10 if input_mode == CONTROL_SELECT_REGION else 11,
         pitch=camera_pitch,
         bearing=camera_bearing,
-# ---------------------------------------------------------
-# Dynamic Telemetry & Kinetic Reach Briefing Panel
-# ---------------------------------------------------------
-st.markdown("---")
-st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
-
-iso_names_str = ", ".join([label for _, label in region_governing_isos])
-filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
-
-if layer_focus == "Comparative (Both Layers)":
-    filter_actions.append("• **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
-elif layer_focus == "Candidate Gas Station Retrofits Only":
-    filter_actions.append("• **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
-else:
-    filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
-
-if show_transmission:
-    filter_actions.append("• **GIS Overlay:** *High-Voltage Transmission Lines* active, rendering regional transmission pathways queried from PostGIS.")
-
-if "Spatial" in visual_mode:
-    filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
-else:
-    load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
-    filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
-
-if j40_filter:
-    filter_actions.append("• **Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
-else:
-    filter_actions.append("• **Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
-
-if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-    filter_actions.append("• **Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
-else:
-    filter_actions.append("• **Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
-
-filter_actions.append(f"• **Basemap:** {basemap_style} (powered by CARTO)")
-
-st.info("**Active Filter Telemetry Actions:**\n" + "\n".join(filter_actions))
-st.markdown("---")
-
-# ---------------------------------------------------------
-# PyDeck 3D Visualization Layer
-# ---------------------------------------------------------
-layers = []
-
-if show_transmission and not trans_df.empty:
-    layer_transmission = pdk.Layer(
-        "PathLayer",
-        id="transmission_lines_layer",
-        data=trans_df,
-        get_path="path",
-        get_color="color",
-        width_scale=2,
-        width_min_pixels=1.5,
-        get_width=3,
-        pickable=False,
-    )
-    layers.append(layer_transmission)
-
-show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
-show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
-
-if show_arcs and show_candidates and not df.empty:
-    layer_arcs = pdk.Layer(
-        "ArcLayer",
-        id="kinetic_arcs",
-        data=df,
-        get_source_position=["source_lon", "source_lat"],
-        get_target_position=["target_lon", "target_lat"],
-        get_source_color="arc_color",
-        get_target_color="arc_target_color",
-        get_width=2.5,
-        get_tilt=12,
-        pickable=False,
-    )
-    layers.append(layer_arcs)
-
-if show_candidates and not df.empty:
-    layer_candidates_3d = pdk.Layer(
-        "ColumnLayer",
-        id="candidate_sites",
-        data=df,
-        get_position=["source_lon", "source_lat"],
-        get_elevation="elevation",
-        elevation_scale=1,
-        radius=130,
-        get_fill_color="pillar_color",
-        extruded=True,
-        pickable=True,
-        auto_highlight=True,
     )
 
     tooltip = {
