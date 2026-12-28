@@ -106,11 +106,11 @@ from typing import Callable
 
 import folium
 import pandas as pd
-import psycopg2
 import pydeck as pdk
 import streamlit as st
 from folium.plugins import Draw
 from shapely.geometry import shape
+from sqlalchemy import create_engine
 from streamlit_folium import st_folium
 
 from grid_domain import (
@@ -178,6 +178,20 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
     return default
 
 
+def _normalize_db_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg2://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
+@st.cache_resource
+def get_db_engine():
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    return create_engine(_normalize_db_url(db_url), pool_pre_ping=True)
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
 # ---------------------------------------------------------
@@ -1073,6 +1087,8 @@ if not is_eia_live:
         map_zoom = 6
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
     else:
+        st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
+        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
         st.sidebar.markdown(
             "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
         )
@@ -2149,6 +2165,45 @@ if show_transmission and not trans_df.empty:
     WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
     """
 
+    with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+        try:
+            engine = get_db_engine()
+            with engine.connect() as conn:
+                df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+                chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+
+                if not df.empty:
+                    target_chargers = (
+                        df[["nearest_charger", "target_lon", "target_lat"]]
+                        .drop_duplicates(subset=["target_lon", "target_lat"])
+                        .copy()
+                    )
+                    target_chargers["station_name"] = target_chargers["nearest_charger"]
+                    target_chargers["ports"] = 4
+                    target_chargers["lon"] = target_chargers["target_lon"]
+                    target_chargers["lat"] = target_chargers["target_lat"]
+                    chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+
+                trans_df = pd.DataFrame()
+                if show_transmission:
+                    rows = conn.exec_driver_sql(transmission_query, (polygon_str,)).fetchall()
+                    paths = []
+                    for row in rows:
+                        voltage = row[0]
+                        geojson_str = row[1]
+                        if geojson_str:
+                            geom_dict = json.loads(geojson_str)
+                            coords = geom_dict.get("coordinates", [])
+                            if geom_dict.get("type") == "LineString":
+                                paths.append({"path": coords, "voltage": voltage})
+                            elif geom_dict.get("type") == "MultiLineString":
+                                for line_coords in coords:
+                                    paths.append({"path": line_coords, "voltage": voltage})
+                    trans_df = pd.DataFrame(paths)
+                    if not trans_df.empty:
+                        trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+                        trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
+        except Exception as exc:
     with st.spinner(
         "Loading regional charging stations, candidate sites, and transmission corridors..."
     ):
