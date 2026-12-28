@@ -81,24 +81,25 @@ def format_ports_display(ports_val) -> str:
         return str(ports_val)
 
 # ---------------------------------------------------------
-# Grid Terminal CSS Styling
+# Grid Terminal CSS Styling (aligned with .streamlit/config.toml)
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
 st.markdown("""
 <style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
-    hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
+    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
+    div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
+    hr { border-color: #30363d; margin: 0.5rem 0; }
+    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
+    .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
+    .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
 </style>
 """, unsafe_allow_html=True)
 
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
 # ---------------------------------------------------------
-# Database Connection (Resilient Helper with Reconnect)
+# Secret Resolution & Database Connection (Resilient Helper with Reconnect)
 # ---------------------------------------------------------
 @st.cache_resource
 def _get_connection_holder():
@@ -129,7 +130,7 @@ def get_db_connection(force_reconnect: bool = False):
                 pass
         db_url = _get_secret("DATABASE_URL")
         if not db_url:
-            raise RuntimeError("DATABASE_URL secret is not configured.")
+            raise RuntimeError("MISSING_DATABASE_URL")
         conn = psycopg2.connect(db_url)
         holder["conn"] = conn
     return conn
@@ -346,12 +347,15 @@ for code, label in region_governing_isos:
 def fetch_real_time_grid_load(respondent: str) -> DataEnvelope[float | None]:
     try:
         eia_key = _get_secret("EIA_API_KEY")
-        if not eia_key:
+        if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
             logger.warning("EIA-930 API key is not configured for respondent %s", respondent)
             return DataEnvelope(
                 status=DataStatus.UNAVAILABLE,
                 data=None,
-                message=f"EIA-930 real-time grid load telemetry for {respondent} is unavailable (API key not configured).",
+                message=(
+                    f"EIA-930 real-time grid load telemetry for {respondent} is unavailable "
+                    "(EIA_API_KEY is not configured; see `.streamlit/secrets.toml.example`)."
+                ),
                 source="EIA-930",
             )
         eia_url = (
@@ -413,9 +417,22 @@ is_eia_live = eia_load_envelope.status == DataStatus.LIVE and live_region_load i
 eia_load_display = f"{live_region_load}%" if is_eia_live else "Offline (Unavailable)"
 
 if not is_eia_live:
+    st.sidebar.markdown(
+        "<span class='fallback-badge'>EIA-930 TELEMETRY OFFLINE</span>",
+        unsafe_allow_html=True,
+    )
+    st.sidebar.caption(
+        "Live EIA-930 load is unavailable. Add `EIA_API_KEY` to `.streamlit/secrets.toml` "
+        "(see `.streamlit/secrets.toml.example`) to enable live regional demand/forecast telemetry."
+    )
     st.warning(
         f"⚠️ **EIA-930 Telemetry Offline:** {eia_load_envelope.message} "
         "Composite transmission stress metrics and Make-Ready stress multipliers are incomplete until live telemetry resumes."
+    )
+else:
+    st.sidebar.markdown(
+        f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {live_region_load:.1f}%</span>",
+        unsafe_allow_html=True,
     )
 
 # ---------------------------------------------------------
@@ -566,17 +583,35 @@ def execute_postgis_queries(
                     message="Unable to connect to the PostGIS spatial database. Click Retry to reconnect and run the query again.",
                     source="PostGIS",
                 )
-        except Exception:
+        except Exception as exc:
             if conn is not None:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
+            if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
+                return DataEnvelope(
+                    status=DataStatus.UNAVAILABLE,
+                    data=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame()),
+                    message=(
+                        "**PostGIS Database Configuration Required**\n\n"
+                        "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables, "
+                        "so regional fuel station, charger, and transmission queries cannot run yet.\n\n"
+                        "**Next steps:**\n"
+                        "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
+                        "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
+                        "- Click **Retry Database Query** below once configured."
+                    ),
+                    source="PostGIS",
+                )
             logger.error("PostGIS spatial query failed", exc_info=True)
             return DataEnvelope(
                 status=DataStatus.UNAVAILABLE,
                 data=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame()),
-                message="The spatial database query could not be completed right now. Click Retry to try again.",
+                message=(
+                    "The spatial database query could not be completed right now. "
+                    "Verify `DATABASE_URL` in `.streamlit/secrets.toml` and click Retry to try again."
+                ),
                 source="PostGIS",
             )
 
@@ -596,6 +631,8 @@ if postgis_envelope.status == DataStatus.UNAVAILABLE:
     st.error(f"**Spatial Database Unavailable:** {postgis_envelope.message}")
     if st.button("🔄 Retry Database Query", key="retry_postgis_query"):
         reset_db_connection()
+        st.cache_resource.clear()
+        st.cache_data.clear()
         st.rerun()
     st.stop()
 
