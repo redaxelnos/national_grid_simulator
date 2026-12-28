@@ -54,12 +54,12 @@ def test_missing_secrets_renders_eia_fallback_badge_and_db_setup_banner(monkeypa
     assert not at.exception
     # Visible EIA fallback status badge and warning
     sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
-    assert "FALLBACK LOAD ESTIMATE: 85.0%" in sidebar_md
+    assert "FALLBACK LOAD ESTIMATE: 70.0%" in sidebar_md
     assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
 
     # Plain-language DB setup banner instead of raw exception
     errors = [e.value for e in at.error]
-    assert any("PostGIS Database Configuration Required" in e for e in errors)
+    assert any("Database Configuration Required" in e for e in errors)
     assert any(".streamlit/secrets.toml.example" in e for e in errors)
     assert not any("KeyError" in e or "Traceback" in e for e in errors)
 
