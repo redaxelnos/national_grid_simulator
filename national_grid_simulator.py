@@ -148,6 +148,14 @@ def format_ports_display(ports_val) -> str:
     except (TypeError, ValueError):
         return str(ports_val)
 
+from db_pool import (
+    DB_POOL_MAXCONN,
+    DB_POOL_MINCONN,
+    MAX_QUERY_WORKERS,
+    create_connection_pool,
+    execute_regional_queries,
+)
+
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling (aligned with .streamlit/config.toml)
 # ---------------------------------------------------------
@@ -247,11 +255,28 @@ from shortlist_utils import (
 )
 
 # ---------------------------------------------------------
+# Database Connection Pool (Securely via Streamlit Secrets)
+# ---------------------------------------------------------
+@st.cache_resource
+def get_db_pool():
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    return create_connection_pool(
+        db_url,
+        minconn=DB_POOL_MINCONN,
+        maxconn=DB_POOL_MAXCONN,
+    )
+
+
+# ---------------------------------------------------------
 # Secret Resolution & Database Connection (Resilient Helper with Reconnect)
 # ---------------------------------------------------------
 @st.cache_resource
 def _get_connection_holder():
     return {"conn": None}
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -1978,10 +2003,19 @@ def execute_postgis_queries(
     polygon_geojson: str,
     include_transmission: bool,
 ) -> DataEnvelope[tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
-    """Run regional PostGIS queries with automatic single-retry reconnect on closed/stale connections."""
+    """Run regional PostGIS queries concurrently via ThreadedConnectionPool with automatic retry."""
     for attempt in range(2):
-        conn = None
         try:
+            pool = get_db_pool()
+            df_out, chargers_out, trans_out = execute_regional_queries(
+                pool=pool,
+                candidates_query=candidates_query,
+                chargers_query=chargers_query,
+                transmission_query=transmission_query,
+                polygon_str=polygon_geojson,
+                show_transmission=include_transmission,
+                max_workers=MAX_QUERY_WORKERS,
+            )
             conn.rollback()
         except Exception:
             pass
@@ -2199,11 +2233,6 @@ def execute_postgis_queries(
                     source="PostGIS",
                 )
         except Exception as exc:
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 return DataEnvelope(
                     status=DataStatus.UNAVAILABLE,
