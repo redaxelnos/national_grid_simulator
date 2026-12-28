@@ -2273,6 +2273,46 @@ if not is_eia_live:
             st.session_state["draw_map_reset_id"] = st.session_state.get("draw_map_reset_id", 0) + 1
             st.rerun()
 
+# ---------------------------------------------------------
+# Live EIA-930 API Integration
+# ---------------------------------------------------------
+@st.cache_data(ttl=3600)
+def fetch_real_time_grid_load(respondent):
+    try:
+        eia_key = st.secrets["EIA_API_KEY"]
+        eia_url = (
+            f"https://api.eia.gov/v2/electricity/rto/region-data/data/"
+            f"?api_key={eia_key}&facets[respondent][]={respondent}&frequency=hourly"
+            f"&data[0]=value&sort[0][column]=period&sort[0][direction]=desc&length=24"
+        )
+        response = requests.get(eia_url, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        records = data.get("response", {}).get("data", [])
+        if not records:
+            return 85.0, False
+
+        actual_demand = next(
+            (float(r["value"]) for r in records if r.get("type") == "D" and r.get("value") is not None),
+            None,
+        )
+        forecast_demand = next(
+            (float(r["value"]) for r in records if r.get("type") == "DF" and r.get("value") is not None),
+            None,
+        )
+
+        if actual_demand is not None and forecast_demand is not None and forecast_demand > 0:
+            return round((actual_demand / forecast_demand) * 100, 1), True
+        return 85.0, False
+    except Exception:
+        return 85.0, False
+
+live_region_load, is_live_grid_load = fetch_real_time_grid_load(primary_iso_code)
+if not is_live_grid_load:
+    st.warning(
+        f"⚠️ Live EIA-930 telemetry unavailable for **{primary_iso_code}**; "
+        f"using fallback regional load estimate ({live_region_load}%)."
+    )
     st.sidebar.markdown("---")
     st.sidebar.header("📊 Infrastructure Layer Focus")
     layer_focus = st.sidebar.radio(
@@ -2373,6 +2413,8 @@ SELECT
     ST_X(c.geom) AS source_lon,
     ST_Y(c.geom) AS source_lat,
     e.station_name AS nearest_charger,
+    e.ports AS target_ports,
+    e.ev_network AS target_ev_network,
     e.nearest_charger_ports,
     e.nearest_charger_network,
     e.ports AS nearest_charger_ports,
@@ -2382,6 +2424,7 @@ SELECT
     ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles
 FROM regional_candidates c
 CROSS JOIN LATERAL (
+    SELECT e_sub.station_name, e_sub.ports, e_sub.ev_network, e_sub.geom AS geom 
     SELECT e_sub.station_name, {sub_ports_expr}, {sub_network_expr}, e_sub.geom AS geom 
     SELECT e_sub.station_name, e_sub.ports, e_sub.geom AS geom 
     FROM ev_chargers e_sub 
@@ -2403,6 +2446,8 @@ WITH input_poly AS (
 )
 SELECT 
     ev_chargers.station_name,
+    ev_chargers.ports,
+    ev_chargers.ev_network,
     {chargers_ports_expr},
     {chargers_network_expr},
     ST_X(ev_chargers.geom) AS lon,
@@ -2517,6 +2562,16 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
         chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
 
         if not df.empty:
+            target_chargers = df[['nearest_charger', 'target_ports', 'target_ev_network', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+            target_chargers['station_name'] = target_chargers['nearest_charger']
+            target_chargers['ports'] = target_chargers['target_ports']
+            target_chargers['ev_network'] = target_chargers['target_ev_network']
+            target_chargers['lon'] = target_chargers['target_lon']
+            target_chargers['lat'] = target_chargers['target_lat']
+            chargers_df = pd.concat(
+                [chargers_df, target_chargers[['station_name', 'ports', 'ev_network', 'lon', 'lat']]],
+                ignore_index=True,
+            ).drop_duplicates(subset=['lon', 'lat'])
             target_chargers = df[
                 [
                     'nearest_charger',
@@ -3011,6 +3066,10 @@ metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts 
 metric_val = 0
 j40_empty_warning = False
 
+is_stress_mode = "Transmission" in visual_mode
+metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts (>=2.0 mi)"
+metric_val = 0
+
 # Enrich candidate data if present
 tract_warnings = []
 is_stress_mode = "Transmission" in visual_mode
@@ -3045,6 +3104,40 @@ if not df.empty:
 
     if j40_filter:
         df = df[df["is_j40_dac"] == True].copy()
+
+    if df.empty:
+        st.info("No candidate sites match the active Justice40 DAC filter within this boundary.")
+    else:
+        if is_stress_mode:
+            df["elevation"] = df["real_grid_stress"] * 25
+            def evaluate_transmission_stress(row):
+                score = row["real_grid_stress"]
+                dist = row["trans_dist_miles"]
+                if score >= 95.0 or dist > 3.0:
+                    return pd.Series(["Critical Transmission Constraint", f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.", [255, 0, 128, 255], [255, 0, 128, 150]])
+                elif score >= 80.0:
+                    return pd.Series(["Moderate Upgrade Needed", f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.", [255, 140, 0, 240], [255, 140, 0, 150]])
+                else:
+                    return pd.Series(["Prime Interconnection", f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).", [0, 229, 255, 200], [0, 229, 255, 100]])
+            df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_transmission_stress, axis=1)
+            metric_label = "Critical Transmission Nodes"
+            metric_val = len(df[(df["real_grid_stress"] >= 95.0) | (df["trans_dist_miles"] > 3.0)])
+        else:
+            df["elevation"] = df["dist_miles"] * 200
+            def evaluate_distance(row):
+                dist = row["dist_miles"]
+                if dist >= 2.0:
+                    return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist:.2f}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
+                elif dist >= 1.0:
+                    return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist:.2f}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
+                else:
+                    return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist:.2f}mi away.", [0, 229, 255, 160], [0, 229, 255, 80]])
+            df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_distance, axis=1)
+            metric_label = "EV Deserts (>=2.0 mi)"
+            metric_val = len(df[df["dist_miles"] >= 2.0])
+
+        df["arc_target_color"] = [[0, 255, 136, 250]] * len(df)
+        df["site_title"] = df["site_name"]
         if df.empty:
             j40_empty_warning = True
         df = df[df["is_j40_dac"] == True]
@@ -3493,6 +3586,12 @@ if not chargers_df.empty:
     else:
         chargers_df["ports"] = chargers_df["ports"].map(normalize_ports_field)
     chargers_df["site_title"] = chargers_df["station_name"]
+    if "ev_network" not in chargers_df.columns:
+        chargers_df["ev_network"] = "Unknown"
+    else:
+        chargers_df["ev_network"] = chargers_df["ev_network"].fillna("Unknown").replace("", "Unknown")
+    if "ports" not in chargers_df.columns:
+        chargers_df["ports"] = None
     chargers_df["status"] = "Active DCFC Anchor Hub"
     chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
     chargers_df["dist_miles"] = 0.0
@@ -3516,6 +3615,7 @@ col2.metric(metric_label, f"{metric_val:,}", delta_color="inverse")
 col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
 col4.metric(
     "Avg Region Stress" if is_stress_mode else "Avg Nearest Charger Distance", 
+    f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.1f} mi")
     f"{df['real_grid_stress'].mean():.1f}%" if (is_stress_mode and not df.empty) else ("N/A" if df.empty else f"{df['dist_miles'].mean():.2f} mi")
 )
 
@@ -3582,6 +3682,11 @@ filter_actions = [
                 st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
                 st.markdown("**Grid Deficit:** `0.00 miles` (System Baseline Node)")
 
+if "Spatial" in visual_mode:
+    filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
+else:
+    load_source_note = "" if is_live_grid_load else " — Fallback Estimate"
+    filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}%{load_source_note} + PostGIS Transmission Proximity).")
         with col_c:
             st.markdown("#### ⚙️ Dynamic CAPEX & Payback Calculator")
             if site_type == "candidate":
@@ -4327,6 +4432,14 @@ tooltip_html = (
     "</div>"
 )
 
+pydeck_style_map = {
+    "Voyager": pdk.map_styles.CARTO_ROAD,
+    "Positron": pdk.map_styles.CARTO_LIGHT,
+    "Dark Matter": pdk.map_styles.CARTO_DARK,
+}
+
+r = pdk.Deck(
+    map_style=pydeck_style_map.get(basemap_style, pdk.map_styles.CARTO_DARK),
 pydeck_map_style = PYDECK_STYLE_MAP.get(basemap_style, pdk.map_styles.CARTO_DARK)
 
 r = pdk.Deck(
@@ -4668,6 +4781,12 @@ if selected_site:
     site_isos = get_iso_for_point(site_lon, site_lat)
     site_iso_str = ", ".join([label for _, label in site_isos])
     site_primary_code = site_isos[0][0]
+    site_region_load, site_is_live_load = fetch_real_time_grid_load(site_primary_code)
+
+    raw_dist = selected_site.get('dist_miles')
+    dist_display = f"{float(raw_dist):.2f}" if isinstance(raw_dist, (int, float)) and not np.isnan(raw_dist) else "N/A"
+    raw_trans_dist = selected_site.get('trans_dist_miles')
+    trans_dist_display = f"{float(raw_trans_dist):.2f}" if isinstance(raw_trans_dist, (int, float)) and not np.isnan(raw_trans_dist) else "N/A"
     site_telemetry = fetch_real_time_grid_load(site_primary_code)
     site_iso_load = site_telemetry["load_pct"]
     site_telemetry_badge_html = render_telemetry_badge_html(site_telemetry)
@@ -4703,6 +4822,25 @@ if selected_site:
             st.markdown(f"**Section 30C Basis:** `{selected_site.get('section_30c_basis', 'Unverified')}`")
             st.markdown(f"**Dataset Vintage:** `{selected_site.get('dataset_vintage', DATASET_VINTAGE)}`")
             st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
+            st.markdown(f"**Distance to Nearest DCFC:** `{dist_display} miles`")
+            st.markdown(f"**Transmission Corridor Gap:** `{trans_dist_display} miles [PostGIS]`")
+        else:
+            raw_network = selected_site.get('ev_network')
+            ev_network_display = (
+                raw_network
+                if (raw_network is not None and not (isinstance(raw_network, float) and np.isnan(raw_network)) and str(raw_network).strip())
+                else "Unknown"
+            )
+            raw_ports = selected_site.get('ports')
+            if raw_ports is None or (isinstance(raw_ports, float) and np.isnan(raw_ports)) or str(raw_ports).strip() == "":
+                ports_display = "Unknown"
+            elif isinstance(raw_ports, (int, float)) and float(raw_ports).is_integer():
+                ports_display = int(raw_ports)
+            else:
+                ports_display = raw_ports
+
+            st.markdown(f"**Classification:** Active Live DCFC Anchor Hub")
+            st.markdown(f"**Operating Network:** `{ev_network_display}`")
             st.markdown(f"**Distance to Nearest DCFC:** `{format_miles(selected_site.get('dist_miles'))} miles`")
             st.markdown(f"**Transmission Corridor Gap:** `{format_miles(selected_site.get('trans_dist_miles'))} miles [PostGIS]`")
             st.markdown(f"**Distance to Nearest DCFC:** `{selected_site.get('dist_miles', 'N/A')} miles`")
@@ -4722,6 +4860,14 @@ if selected_site:
         if site_type == "candidate":
             st.markdown("#### ⚡ Local Grid Oversight")
             st.markdown(f"**Governing Jurisdiction:** `{site_iso_str}`")
+            site_load_suffix = "" if site_is_live_load else " *(Fallback Estimate)*"
+            st.markdown(f"**Primary EIA-930 Load ({site_primary_code}):** `{site_region_load}%`{site_load_suffix}")
+            st.markdown(f"**Composite Stress Score:** `{selected_site.get('real_grid_stress', 0.0)} / 150`")
+            st.markdown(f"• **Transmission Proximity:** `~{trans_dist_display} miles away`")
+
+            score = selected_site.get('real_grid_stress', 0.0)
+            trans_dist_val = float(raw_trans_dist) if isinstance(raw_trans_dist, (int, float)) and not np.isnan(raw_trans_dist) else 0.0
+            if score >= 95.0 or trans_dist_val > 3.0:
             st.markdown(
                 f"**Primary EIA-930 Load ({site_primary_code}):** `{site_iso_load:.1f}%` {site_telemetry_badge_html}",
                 unsafe_allow_html=True,
