@@ -2,33 +2,24 @@
 
 from __future__ import annotations
 
-import ast
-import math
 import re
+import sys
 import tomllib
 from pathlib import Path
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from grid_domain import ISO_FOOTPRINTS
+import national_grid_simulator as ngs
+
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
 SCRIPT_PATH = str(APP_PATH)
 CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
-
-
-def _load_pure_symbols():
-    """Extract ISO_FOOTPRINTS and compute_zoom_for_bounds without running Streamlit top-level UI calls."""
-    source = APP_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    ns = {"math": math}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "ISO_FOOTPRINTS":
-                    exec(compile(ast.Module(body=[node], type_ignores=[]), str(APP_PATH), "exec"), ns)
-        elif isinstance(node, ast.FunctionDef) and node.name == "compute_zoom_for_bounds":
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(APP_PATH), "exec"), ns)
-    return ns["ISO_FOOTPRINTS"], ns["compute_zoom_for_bounds"]
 
 
 def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
@@ -70,39 +61,71 @@ def test_iso_badge_has_no_literal_backticks_and_readable_typography() -> None:
     assert "(`{code}`)" not in src, "ISO badge must not place Markdown backticks inside HTML span"
     assert "<code>{code}</code>" in src
     assert "font-size: 11px" not in src, "Badge and tooltip typography must be at least 13px"
-    assert "font-size: 13px" in src
+    assert "font-size: 0.75rem" not in src, "Badge typography must be at least 13px (0.8125rem)"
+    assert "font-size: 0.875rem" in src
 
 
 def test_filter_actions_formatted_as_markdown_list() -> None:
     src = APP_PATH.read_text(encoding="utf-8")
-    assert 'filter_actions = [f"- **Governing Jurisdiction:**' in src
+    assert 'filter_actions = [f"- **Balancing Authorities in Selection:**' in src
     assert "• **Infrastructure Layer:**" not in src
-    assert 'st.info("**Active Filter Telemetry Actions:**\\n\\n" + "\\n".join(filter_actions))' in src
+    assert 'st.info("**Active Evaluation Settings:**\\n\\n" + "\\n".join(filter_actions))' in src
 
 
 def test_pillar_elevations_are_clipped() -> None:
     src = APP_PATH.read_text(encoding="utf-8")
-    assert 'df["elevation"] = ((df["real_grid_stress"] - 60.0) * 8.0).clip(40, 400)' in src
-    assert 'df["elevation"] = (df["dist_miles"] * 80.0).clip(40, 400)' in src
+    assert 'enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)' in src
+    assert 'enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)' in src
+
+    sample_df = pd.DataFrame([
+        {
+            "site_name": "Low Site",
+            "source_lon": -79.99,
+            "source_lat": 40.44,
+            "nearest_charger": "Hub A",
+            "target_lon": -79.99,
+            "target_lat": 40.44,
+            "dist_miles": 0.05,
+            "trans_dist_miles": 0.01,
+        },
+        {
+            "site_name": "Extreme Site",
+            "source_lon": -79.98,
+            "source_lat": 40.45,
+            "nearest_charger": "Hub B",
+            "target_lon": -79.98,
+            "target_lat": 40.45,
+            "dist_miles": 25.0,
+            "trans_dist_miles": 15.0,
+        },
+    ])
+    fake_fetcher = lambda _code: (70.0, False, "Baseline Fallback")  # noqa: E731
+    for stress_mode in (True, False):
+        enriched, _, _, _ = ngs.enrich_candidate_sites(
+            sample_df,
+            is_stress_mode=stress_mode,
+            load_fetcher=fake_fetcher,
+        )
+        assert enriched["elevation"].min() >= 40.0
+        assert enriched["elevation"].max() <= 400.0
 
 
 def test_dynamic_zoom_frames_all_14_iso_presets_and_custom_bounds() -> None:
-    iso_footprints, compute_zoom_for_bounds = _load_pure_symbols()
-    assert len(iso_footprints) == 14
+    assert len(ISO_FOOTPRINTS) == 14
 
-    miso_zoom = compute_zoom_for_bounds(iso_footprints["MISO"]["bounds"])
+    miso_zoom = ngs.compute_zoom_for_bounds(ISO_FOOTPRINTS["MISO"]["bounds"])
     assert 3.0 <= miso_zoom <= 5.5, f"MISO zoom {miso_zoom} should frame the full Midwest footprint"
 
-    for key, info in iso_footprints.items():
-        z = compute_zoom_for_bounds(info["bounds"])
+    for key, info in ISO_FOOTPRINTS.items():
+        z = ngs.compute_zoom_for_bounds(info["bounds"])
         assert 3.0 <= z <= 8.5, f"ISO {key} computed unexpected zoom {z}"
 
     # Small custom city polygon (~0.2 deg) should zoom in closely
-    city_zoom = compute_zoom_for_bounds((-80.1, 40.35, -79.9, 40.55))
+    city_zoom = ngs.compute_zoom_for_bounds((-80.1, 40.35, -79.9, 40.55))
     assert 9.5 <= city_zoom <= 12.5, f"City custom box zoom {city_zoom} out of expected range"
 
     # Degenerate zero-area bounds should safely clamp to max_zoom without raising
-    point_zoom = compute_zoom_for_bounds((-80.0, 40.44, -80.0, 40.44))
+    point_zoom = ngs.compute_zoom_for_bounds((-80.0, 40.44, -80.0, 40.44))
     assert point_zoom == 14.0
 
     # Ensure hardcoded zoom=10 / zoom=11 is gone from ViewState
@@ -130,12 +153,12 @@ def test_missing_secrets_renders_eia_fallback_badge_and_db_setup_banner(monkeypa
     assert not at.exception
     # Visible EIA fallback status badge and warning
     sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
-    assert "FALLBACK LOAD ESTIMATE: 85.0%" in sidebar_md
+    assert "FALLBACK LOAD ESTIMATE: 70.0%" in sidebar_md
     assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
 
     # Plain-language DB setup banner instead of raw exception
     errors = [e.value for e in at.error]
-    assert any("PostGIS Database Configuration Required" in e for e in errors)
+    assert any("Database Configuration Required" in e for e in errors)
     assert any(".streamlit/secrets.toml.example" in e for e in errors)
     assert not any("KeyError" in e or "Traceback" in e for e in errors)
 
