@@ -166,20 +166,44 @@ style_map = {
     "Dark Matter": "darkmatter",
 }
 
-@st.cache_resource(show_spinner=False)
-def create_folium_map(style_key, center, zoom):
-    carto_key = st.secrets.get("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
-    carto_url = (
-        f"https://basemaps.cartocdn.com/rastertiles/{style_map[style_key]}/{{z}}/{{x}}/{{y}}.png"
-        f"?key={carto_key}"
-    )
+def get_tile_proxy_url():
+    try:
+        proxy_url = st.secrets.get("TILE_PROXY_URL", "")
+    except Exception:
+        return None
+    proxy_url = str(proxy_url).strip() if proxy_url else ""
+    return proxy_url or None
 
-    m = folium.Map(
-        location=center,
-        zoom_start=zoom,
-        tiles=carto_url,
-        attr="&copy; CARTO"
-    )
+@st.cache_resource(show_spinner=False)
+def create_folium_map(style_key, center, zoom, tile_proxy_url=None):
+    style_slug = style_map.get(style_key, "voyager")
+    if tile_proxy_url:
+        tile_url = tile_proxy_url.replace("{style}", style_slug)
+    else:
+        tile_url = (
+            f"https://basemaps.cartocdn.com/rastertiles/{style_slug}/{{z}}/{{x}}/{{y}}.png"
+        )
+
+    try:
+        if "://" in tile_url:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom,
+                tiles=tile_url,
+                attr="&copy; CARTO"
+            )
+        else:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom,
+                tiles=tile_url
+            )
+    except Exception:
+        m = folium.Map(
+            location=center,
+            zoom_start=zoom,
+            tiles="OpenStreetMap"
+        )
     Draw(
         export=False,
         draw_options={
@@ -193,7 +217,7 @@ def create_folium_map(style_key, center, zoom):
     ).add_to(m)
     return m
 
-m = create_folium_map(basemap_style, map_center, map_zoom)
+m = create_folium_map(basemap_style, map_center, map_zoom, tile_proxy_url=get_tile_proxy_url())
 
 map_container = st.container()
 with map_container:
