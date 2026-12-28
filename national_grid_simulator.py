@@ -534,6 +534,158 @@ def get_db_connection(force_reconnect: bool = False):
         holder["conn"] = conn
     return conn
 
+def _clear_db_connection_cache():
+    if hasattr(get_db_connection, "clear"):
+        get_db_connection.clear()
+
+
+def _get_active_connection():
+    conn = get_db_connection()
+    if getattr(conn, "closed", 0):
+        _clear_db_connection_cache()
+        conn = get_db_connection()
+    return conn
+
+
+def _handle_db_error(conn, exc):
+    is_connection_error = isinstance(
+        exc, (psycopg2.OperationalError, psycopg2.InterfaceError)
+    ) or bool(getattr(conn, "closed", 0))
+    if is_connection_error:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _clear_db_connection_cache()
+        return
+
+    try:
+        conn.rollback()
+    except Exception:
+        _clear_db_connection_cache()
+
+
+def canonicalize_polygon_geojson(polygon) -> str:
+    """Return a deterministic canonical GeoJSON string for a Shapely geometry."""
+    normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
+    return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
+
+
+SPATIAL_CACHE_TTL = 3600
+SPATIAL_CACHE_MAX_ENTRIES = 32
+
+CANDIDATES_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+),
+regional_candidates AS (
+    SELECT fuel_stations.site_name, fuel_stations.geom AS geom
+    FROM fuel_stations, input_poly
+    WHERE ST_Intersects(fuel_stations.geom, input_poly.geom)
+)
+SELECT
+    c.site_name,
+    ST_X(c.geom) AS source_lon,
+    ST_Y(c.geom) AS source_lat,
+    e.station_name AS nearest_charger,
+    ST_X(e.geom) AS target_lon,
+    ST_Y(e.geom) AS target_lat,
+    ROUND((ST_Distance(c.geom::geography, e.geom::geography) / 1609.34)::numeric, 2)::double precision AS dist_miles,
+    ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles
+FROM regional_candidates c
+CROSS JOIN LATERAL (
+    SELECT e_sub.station_name, e_sub.geom AS geom
+    FROM ev_chargers e_sub
+    ORDER BY c.geom <-> e_sub.geom
+    LIMIT 1
+) e
+CROSS JOIN LATERAL (
+    SELECT t_sub.geometry AS geom
+    FROM transmission_lines t_sub
+    ORDER BY c.geom <-> t_sub.geometry
+    LIMIT 1
+) t;
+"""
+
+CHARGERS_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+)
+SELECT
+    ev_chargers.station_name,
+    ev_chargers.ports,
+    ST_X(ev_chargers.geom) AS lon,
+    ST_Y(ev_chargers.geom) AS lat
+FROM ev_chargers, input_poly
+WHERE ST_Intersects(ev_chargers.geom, input_poly.geom);
+"""
+
+TRANSMISSION_QUERY = """
+WITH input_poly AS (
+    SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326) AS geom
+)
+SELECT
+    COALESCE("VOLTAGE", 0) AS voltage,
+    ST_AsGeoJSON(transmission_lines.geometry) AS geojson
+FROM transmission_lines, input_poly
+WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
+"""
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_regional_sites(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        df = pd.read_sql(CANDIDATES_QUERY, conn, params=(polygon_geojson,))
+        chargers_df = pd.read_sql(CHARGERS_QUERY, conn, params=(polygon_geojson,))
+    except Exception as exc:
+        _handle_db_error(conn, exc)
+        raise
+
+    if not df.empty:
+        target_chargers = (
+            df[["nearest_charger", "target_lon", "target_lat"]]
+            .drop_duplicates(subset=["target_lon", "target_lat"])
+            .copy()
+        )
+        target_chargers["station_name"] = target_chargers["nearest_charger"]
+        target_chargers["ports"] = 4
+        target_chargers["lon"] = target_chargers["target_lon"]
+        target_chargers["lat"] = target_chargers["target_lat"]
+        chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+
+    return df, chargers_df
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_transmission_lines(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(TRANSMISSION_QUERY, (polygon_geojson,))
+            rows = cur.fetchall()
+    except Exception as exc:
+        _handle_db_error(conn, exc)
+        raise
+
+    paths = []
+    for row in rows:
+        voltage = row[0]
+        geojson_str = row[1]
+        if geojson_str:
+            geom_dict = json.loads(geojson_str)
+            coords = geom_dict.get("coordinates", [])
+            if geom_dict.get("type") == "LineString":
+                paths.append({"path": coords, "voltage": voltage})
+            elif geom_dict.get("type") == "MultiLineString":
+                for line_coords in coords:
+                    paths.append({"path": line_coords, "voltage": voltage})
+
+    trans_df = pd.DataFrame(paths)
+    if not trans_df.empty:
+        trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+        trans_df["width"] = trans_df["voltage"].apply(get_voltage_width)
+    return trans_df
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
@@ -2840,6 +2992,7 @@ if show_transmission and not trans_df.empty:
     # ---------------------------------------------------------
     # Regional Spatial Queries (distances rounded to 2 decimals)
     # ---------------------------------------------------------
+    polygon_str = canonicalize_polygon_geojson(active_polygon)
     polygon_str = json.dumps(active_polygon.__geo_interface__)
 
     candidates_query = """
@@ -2916,6 +3069,10 @@ if show_chargers and not chargers_df.empty:
         get_radius=700,
         pickable=False,
     with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+        try:
+            cached_df, cached_chargers_df = fetch_regional_sites(polygon_str)
+            df = cached_df.copy(deep=True)
+            chargers_df = cached_chargers_df.copy(deep=True)
         try:
             engine = get_db_engine()
             with engine.connect() as conn:
@@ -2994,8 +3151,11 @@ if show_chargers and not chargers_df.empty:
                     subset=["lon", "lat"]
                 )
 
-            trans_df = pd.DataFrame()
             if show_transmission:
+                trans_df = fetch_transmission_lines(polygon_str).copy(deep=True)
+            else:
+                trans_df = pd.DataFrame()
+        except Exception as exc:
                 cur = conn.cursor()
                 cur.execute(transmission_query, (polygon_str,))
                 rows = cur.fetchall()
