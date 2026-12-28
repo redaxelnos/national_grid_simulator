@@ -74,8 +74,9 @@ def test_multi_iso_border_selection_binds_per_site_iso_and_load():
     )
 
     # Fetcher called once per unique mapped ISO (never for UNMAPPED)
-    assert fetched_codes == ["PJM", "MISO"]
-    assert set(iso_loads.keys()) == {"PJM", "MISO", UNMAPPED_ISO_CODE}
+    assert len(fetched_codes) == 2
+    assert set(fetched_codes) == {"PJM", "MISO"}
+    assert list(iso_loads.keys()) == ["PJM", "MISO", UNMAPPED_ISO_CODE]
 
     pgh = enriched.iloc[0]
     indy = enriched.iloc[1]
