@@ -194,24 +194,29 @@ def normalize_tract_eligibility(
     ).fillna("Ineligible (Urban, Non-LIC)")
     result["dataset_vintage"] = raw_vintage.where(matched, vintage_fallback).fillna(vintage_fallback)
 
-    def _j40_status(row: pd.Series) -> str:
-        if not row["tract_verified"]:
-            return "Unverified (Outside Tract Coverage)"
-        return "Yes (Verified CEJST v1.0 DAC)" if row["is_j40_dac"] else "No (Not CEJST DAC)"
+    verified_j40_status = pd.Series("Yes (Verified CEJST v1.0 DAC)", index=result.index).where(
+        result["is_j40_dac"], "No (Not CEJST DAC)"
+    )
+    result["j40_status"] = verified_j40_status.where(
+        result["tract_verified"], "Unverified (Outside Tract Coverage)"
+    )
 
-    def _30c_status(row: pd.Series) -> str:
-        if not row["tract_verified"]:
-            return "Unverified (Credits Disabled)"
-        return "Eligible (Verified IRS 30C Tract)" if row["is_30c_eligible"] else "Ineligible (Non-30C Tract)"
+    verified_30c_status = pd.Series("Eligible (Verified IRS 30C Tract)", index=result.index).where(
+        result["is_30c_eligible"], "Ineligible (Non-30C Tract)"
+    )
+    result["section_30c_status"] = verified_30c_status.where(
+        result["tract_verified"], "Unverified (Credits Disabled)"
+    )
 
-    def _combined_basis(row: pd.Series) -> str:
-        if not row["tract_verified"]:
-            return "Unverified — outside PostGIS census-tract coverage"
-        return f"J40: {row['j40_basis']} | 30C: {row['section_30c_basis']}"
-
-    result["j40_status"] = result.apply(_j40_status, axis=1)
-    result["section_30c_status"] = result.apply(_30c_status, axis=1)
-    result["qualification_basis"] = result.apply(_combined_basis, axis=1)
+    combined_basis = (
+        "J40: "
+        + result["j40_basis"].astype(str)
+        + " | 30C: "
+        + result["section_30c_basis"].astype(str)
+    )
+    result["qualification_basis"] = combined_basis.where(
+        result["tract_verified"], "Unverified — outside PostGIS census-tract coverage"
+    )
 
     if unmatched_count == len(result):
         warnings_list.append(

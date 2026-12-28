@@ -145,6 +145,29 @@ def test_multi_iso_verified_tract_results_and_j40_filter() -> None:
     c30_filtered = normalized[normalized["is_30c_eligible"] == True]  # noqa: E712
     assert list(c30_filtered["tract_geoid"]) == ["42003010302", "06037500500", "17031590600"]
 
+    # Derived status and qualification basis labels match all 4 J40/30C combinations
+    assert list(normalized["j40_status"]) == [
+        "Yes (Verified CEJST v1.0 DAC)",
+        "Yes (Verified CEJST v1.0 DAC)",
+        "No (Not CEJST DAC)",
+        "Yes (Verified CEJST v1.0 DAC)",
+        "No (Not CEJST DAC)",
+    ]
+    assert list(normalized["section_30c_status"]) == [
+        "Eligible (Verified IRS 30C Tract)",
+        "Eligible (Verified IRS 30C Tract)",
+        "Ineligible (Non-30C Tract)",
+        "Ineligible (Non-30C Tract)",
+        "Eligible (Verified IRS 30C Tract)",
+    ]
+    assert list(normalized["qualification_basis"]) == [
+        "J40: CEJST v1.0 DAC (Workforce Development) | 30C: Low-Income Community (NMTC)",
+        "J40: CEJST v1.0 DAC (Legacy Pollution, Housing) | 30C: Low-Income Community (NMTC)",
+        "J40: Not Designated (CEJST v1.0) | 30C: Ineligible (Urban, Non-LIC)",
+        "J40: CEJST v1.0 DAC (Climate Change) | 30C: Ineligible (Urban, Non-LIC)",
+        "J40: Not Designated (CEJST v1.0) | 30C: Low-Income Community (NMTC)",
+    ]
+
 
 def test_empty_postgis_tract_table_surfaces_unverified_warning() -> None:
     """Querying an empty PostGIS tract table (all NULL joins) emits a warning and forces flags False."""
@@ -182,6 +205,11 @@ def test_empty_postgis_tract_table_surfaces_unverified_warning() -> None:
     assert (~normalized["is_j40_dac"]).all()
     assert (~normalized["is_30c_eligible"]).all()
     assert (normalized["tract_geoid"] == "Unverified").all()
+    assert (normalized["j40_status"] == "Unverified (Outside Tract Coverage)").all()
+    assert (normalized["section_30c_status"] == "Unverified (Credits Disabled)").all()
+    assert (
+        normalized["qualification_basis"] == "Unverified — outside PostGIS census-tract coverage"
+    ).all()
 
 
 def test_missing_postgis_tract_table_surfaces_unverified_warning() -> None:
@@ -203,3 +231,138 @@ def test_missing_postgis_tract_table_surfaces_unverified_warning() -> None:
     assert bool(normalized.iloc[0]["is_j40_dac"]) is False
     assert bool(normalized.iloc[0]["is_30c_eligible"]) is False
     assert normalized.iloc[0]["tract_geoid"] == "Unverified"
+    assert normalized.iloc[0]["j40_status"] == "Unverified (Tract Table Unavailable)"
+    assert normalized.iloc[0]["section_30c_status"] == "Unverified (Credits Disabled)"
+    assert (
+        normalized.iloc[0]["qualification_basis"]
+        == "Unverified — PostGIS census_tracts_eligibility table unavailable"
+    )
+
+
+def test_partial_coverage_label_columns_and_warning() -> None:
+    """Partial PostGIS tract coverage preserves verified labels and marks unmatched rows Unverified."""
+    mixed_rows = pd.DataFrame(
+        [
+            {
+                "site_name": "Verified DAC+30C",
+                "tract_geoid": "42003010302",
+                "is_j40_dac": True,
+                "j40_basis": "CEJST v1.0 DAC (Workforce Development)",
+                "is_30c_eligible": True,
+                "section_30c_basis": "Low-Income Community (NMTC)",
+                "dataset_vintage": DEFAULT_VINTAGE,
+            },
+            {
+                "site_name": "Unmatched Null Tract",
+                "tract_geoid": None,
+                "is_j40_dac": True,
+                "j40_basis": "Should Be Masked",
+                "is_30c_eligible": True,
+                "section_30c_basis": "Should Be Masked",
+                "dataset_vintage": None,
+            },
+            {
+                "site_name": "Verified Neither",
+                "tract_geoid": "06037482702",
+                "is_j40_dac": False,
+                "j40_basis": "Not Designated (CEJST v1.0)",
+                "is_30c_eligible": False,
+                "section_30c_basis": "Ineligible (Urban, Non-LIC)",
+                "dataset_vintage": DEFAULT_VINTAGE,
+            },
+            {
+                "site_name": "Unmatched Whitespace Tract",
+                "tract_geoid": "   ",
+                "is_j40_dac": False,
+                "j40_basis": None,
+                "is_30c_eligible": False,
+                "section_30c_basis": None,
+                "dataset_vintage": None,
+            },
+        ]
+    )
+
+    normalized, warnings = normalize_tract_eligibility(mixed_rows, table_available=True)
+    assert len(warnings) == 1
+    assert "2 candidate site(s)" in warnings[0]
+    assert list(normalized["tract_verified"]) == [True, False, True, False]
+    assert list(normalized["j40_status"]) == [
+        "Yes (Verified CEJST v1.0 DAC)",
+        "Unverified (Outside Tract Coverage)",
+        "No (Not CEJST DAC)",
+        "Unverified (Outside Tract Coverage)",
+    ]
+    assert list(normalized["section_30c_status"]) == [
+        "Eligible (Verified IRS 30C Tract)",
+        "Unverified (Credits Disabled)",
+        "Ineligible (Non-30C Tract)",
+        "Unverified (Credits Disabled)",
+    ]
+    assert list(normalized["qualification_basis"]) == [
+        "J40: CEJST v1.0 DAC (Workforce Development) | 30C: Low-Income Community (NMTC)",
+        "Unverified — outside PostGIS census-tract coverage",
+        "J40: Not Designated (CEJST v1.0) | 30C: Ineligible (Urban, Non-LIC)",
+        "Unverified — outside PostGIS census-tract coverage",
+    ]
+
+
+def test_non_contiguous_index_and_non_string_basis_alignment() -> None:
+    """Filtered DataFrames with non-contiguous indexes and non-string basis values align cleanly."""
+    base_df = pd.DataFrame(
+        [
+            {
+                "site_name": "Dropped Row 0",
+                "tract_geoid": "00000000000",
+                "is_j40_dac": False,
+                "j40_basis": "Unused",
+                "is_30c_eligible": False,
+                "section_30c_basis": "Unused",
+            },
+            {
+                "site_name": "Row 10 Verified Numeric Basis",
+                "tract_geoid": "42003010302",
+                "is_j40_dac": True,
+                "j40_basis": 101,
+                "is_30c_eligible": False,
+                "section_30c_basis": 202,
+            },
+            {
+                "site_name": "Row 42 Unverified",
+                "tract_geoid": None,
+                "is_j40_dac": None,
+                "j40_basis": None,
+                "is_30c_eligible": None,
+                "section_30c_basis": None,
+            },
+            {
+                "site_name": "Row 99 Verified 30C Only",
+                "tract_geoid": "17031590600",
+                "is_j40_dac": False,
+                "j40_basis": "Not Designated (CEJST v1.0)",
+                "is_30c_eligible": True,
+                "section_30c_basis": "Low-Income Community (NMTC)",
+            },
+        ],
+        index=[0, 10, 42, 99],
+    )
+    filtered = base_df.loc[[10, 42, 99]]
+
+    normalized, warnings = normalize_tract_eligibility(filtered, table_available=True)
+    assert list(normalized.index) == [10, 42, 99]
+    assert len(warnings) == 1
+    assert "1 candidate site(s)" in warnings[0]
+    assert normalized.loc[10, "j40_status"] == "Yes (Verified CEJST v1.0 DAC)"
+    assert normalized.loc[10, "section_30c_status"] == "Ineligible (Non-30C Tract)"
+    assert normalized.loc[10, "qualification_basis"] == "J40: 101 | 30C: 202"
+    assert normalized.loc[42, "j40_status"] == "Unverified (Outside Tract Coverage)"
+    assert normalized.loc[42, "section_30c_status"] == "Unverified (Credits Disabled)"
+    assert (
+        normalized.loc[42, "qualification_basis"]
+        == "Unverified — outside PostGIS census-tract coverage"
+    )
+    assert normalized.loc[99, "j40_status"] == "No (Not CEJST DAC)"
+    assert normalized.loc[99, "section_30c_status"] == "Eligible (Verified IRS 30C Tract)"
+    assert (
+        normalized.loc[99, "qualification_basis"]
+        == "J40: Not Designated (CEJST v1.0) | 30C: Low-Income Community (NMTC)"
+    )
