@@ -1,4 +1,4 @@
-"""Unit tests for national_grid_simulator theme, typography, badges, lists, elevation clipping, and dynamic zoom."""
+"""Unit tests for national_grid_simulator theme, typography, badges, lists, elevation clipping, dynamic zoom, onboarding manifests, and UI fallback states."""
 
 from __future__ import annotations
 
@@ -8,8 +8,11 @@ import re
 import tomllib
 from pathlib import Path
 
+from streamlit.testing.v1 import AppTest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
+SCRIPT_PATH = str(APP_PATH)
 CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
 
 
@@ -28,6 +31,19 @@ def _load_pure_symbols():
     return ns["ISO_FOOTPRINTS"], ns["compute_zoom_for_bounds"]
 
 
+def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
+    lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lines, "requirements.txt must not be empty"
+    for line in lines:
+        assert "==" in line, f"Unpinned dependency found: {line}"
+    pkg_names = {line.split("==", 1)[0].lower() for line in lines}
+    assert "numpy" in pkg_names, "numpy must be declared in requirements.txt"
+
+
 def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
     assert CONFIG_PATH.is_file(), ".streamlit/config.toml must exist"
     config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -38,6 +54,7 @@ def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
     assert theme.get("secondaryBackgroundColor") == "#161b22"
     assert theme.get("textColor") == "#c9d1d9"
     assert theme.get("primaryColor") == "#58a6ff"
+    assert theme.get("font") == "sans serif"
 
 
 def test_no_stapp_override_or_neon_green_metric_css() -> None:
@@ -92,3 +109,35 @@ def test_dynamic_zoom_frames_all_14_iso_presets_and_custom_bounds() -> None:
     src = APP_PATH.read_text(encoding="utf-8")
     assert not re.search(r"zoom\s*=\s*10\b", src)
     assert "compute_zoom_for_bounds(active_polygon.bounds)" in src
+
+
+def test_secrets_example_documents_required_keys() -> None:
+    secrets_example = tomllib.loads(
+        (REPO_ROOT / ".streamlit" / "secrets.toml.example").read_text(encoding="utf-8")
+    )
+    assert "DATABASE_URL" in secrets_example
+    assert "EIA_API_KEY" in secrets_example
+    assert "NREL_API_KEY" in secrets_example
+
+
+def test_missing_secrets_renders_eia_fallback_badge_and_db_setup_banner(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("EIA_API_KEY", raising=False)
+
+    at = AppTest.from_file(SCRIPT_PATH, default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    # Visible EIA fallback status badge and warning
+    sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
+    assert "FALLBACK LOAD ESTIMATE: 85.0%" in sidebar_md
+    assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
+
+    # Plain-language DB setup banner instead of raw exception
+    errors = [e.value for e in at.error]
+    assert any("PostGIS Database Configuration Required" in e for e in errors)
+    assert any(".streamlit/secrets.toml.example" in e for e in errors)
+    assert not any("KeyError" in e or "Traceback" in e for e in errors)
+
+    # Retry button present
+    assert any(b.label == "Retry Connection" for b in at.button)
