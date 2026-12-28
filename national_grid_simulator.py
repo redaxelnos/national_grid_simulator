@@ -4,8 +4,10 @@ import folium
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 from shapely.geometry import shape, box, Point
+from contextlib import contextmanager
 import pandas as pd
 import psycopg2
+import psycopg2.pool
 import json
 import requests
 import numpy as np
@@ -28,11 +30,61 @@ st.markdown("""
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
 # ---------------------------------------------------------
-# Database Connection (Securely via Streamlit Secrets)
+# Database Connection Pool (Securely via Streamlit Secrets)
 # ---------------------------------------------------------
+DB_POOL_MINCONN = 1
+DB_POOL_MAXCONN = 10
+
+
 @st.cache_resource
+def get_db_pool():
+    return psycopg2.pool.ThreadedConnectionPool(
+        DB_POOL_MINCONN,
+        DB_POOL_MAXCONN,
+        st.secrets["DATABASE_URL"],
+    )
+
+
+def _is_connection_error(exc):
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+@contextmanager
 def get_db_connection():
-    return psycopg2.connect(st.secrets["DATABASE_URL"])
+    db_pool = get_db_pool()
+    conn = None
+    is_broken = False
+    try:
+        for _ in range(DB_POOL_MAXCONN):
+            candidate = db_pool.getconn()
+            if getattr(candidate, "closed", 0) == 0:
+                conn = candidate
+                break
+            db_pool.putconn(candidate, close=True)
+        if conn is None:
+            raise psycopg2.InterfaceError("Unable to acquire an open database connection from pool.")
+        yield conn
+    except Exception as exc:
+        if _is_connection_error(exc) or (conn is not None and getattr(conn, "closed", 0) != 0):
+            is_broken = True
+        elif conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                is_broken = True
+        raise
+    finally:
+        if conn is not None:
+            if getattr(conn, "closed", 0) != 0:
+                is_broken = True
+            db_pool.putconn(conn, close=is_broken)
 
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
@@ -318,9 +370,15 @@ WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+        rows = []
+        with get_db_connection() as conn:
+            df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+            chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+
+            if show_transmission:
+                with conn.cursor() as cur:
+                    cur.execute(transmission_query, (polygon_str,))
+                    rows = cur.fetchall()
 
         if not df.empty:
             target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
@@ -332,9 +390,6 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
 
         trans_df = pd.DataFrame()
         if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
             paths = []
             for row in rows:
                 voltage = row[0]
@@ -354,11 +409,10 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
                     elif v >= 230: return [255, 140, 0, 200]
                     else: return [0, 229, 255, 160]
                 trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+    except psycopg2.pool.PoolError:
+        st.error("Database connection pool is currently exhausted. Please retry in a moment.")
+        df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.error(f"Database Query Error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
