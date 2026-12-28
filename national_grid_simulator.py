@@ -34,6 +34,43 @@ st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coor
 def get_db_connection():
     return psycopg2.connect(st.secrets["DATABASE_URL"])
 
+
+def _clear_db_connection_cache():
+    if hasattr(get_db_connection, "clear"):
+        get_db_connection.clear()
+
+
+def _get_active_connection():
+    conn = get_db_connection()
+    if getattr(conn, "closed", 0):
+        _clear_db_connection_cache()
+        conn = get_db_connection()
+    return conn
+
+
+def _handle_db_error(conn, exc):
+    is_connection_error = isinstance(
+        exc, (psycopg2.OperationalError, psycopg2.InterfaceError)
+    ) or bool(getattr(conn, "closed", 0))
+    if is_connection_error:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _clear_db_connection_cache()
+        return
+
+    try:
+        conn.rollback()
+    except Exception:
+        _clear_db_connection_cache()
+
+
+def canonicalize_polygon_geojson(polygon) -> str:
+    """Return a deterministic canonical GeoJSON string for a Shapely geometry."""
+    normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
+    return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
+
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
 # ---------------------------------------------------------
@@ -257,7 +294,10 @@ live_region_load = fetch_real_time_grid_load(primary_iso_code)
 # ---------------------------------------------------------
 # Direct PostGIS Spatial Queries (Unlimited & Dynamic)
 # ---------------------------------------------------------
-polygon_str = json.dumps(active_polygon.__geo_interface__)
+SPATIAL_CACHE_TTL = 3600
+SPATIAL_CACHE_MAX_ENTRIES = 32
+
+polygon_str = canonicalize_polygon_geojson(active_polygon)
 
 candidates_query = """
 WITH input_poly AS (
@@ -316,49 +356,78 @@ FROM transmission_lines, input_poly
 WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 """
 
+
+def _get_voltage_color(v):
+    if v >= 500:
+        return [255, 0, 128, 200]
+    elif v >= 230:
+        return [255, 140, 0, 200]
+    else:
+        return [0, 229, 255, 160]
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_regional_sites(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        df = pd.read_sql(candidates_query, conn, params=(polygon_geojson,))
+        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_geojson,))
+    except Exception as e:
+        _handle_db_error(conn, e)
+        raise
+
+    if not df.empty:
+        target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+        target_chargers['station_name'] = target_chargers['nearest_charger']
+        target_chargers['ports'] = 4
+        target_chargers['lon'] = target_chargers['target_lon']
+        target_chargers['lat'] = target_chargers['target_lat']
+        chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+
+    return df, chargers_df
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_transmission_lines(polygon_geojson: str):
+    conn = _get_active_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(transmission_query, (polygon_geojson,))
+            rows = cur.fetchall()
+    except Exception as e:
+        _handle_db_error(conn, e)
+        raise
+
+    paths = []
+    for row in rows:
+        voltage = row[0]
+        geojson_str = row[1]
+        if geojson_str:
+            geom_dict = json.loads(geojson_str)
+            coords = geom_dict.get("coordinates", [])
+            if geom_dict.get("type") == "LineString":
+                paths.append({"path": coords, "voltage": voltage})
+            elif geom_dict.get("type") == "MultiLineString":
+                for line_coords in coords:
+                    paths.append({"path": line_coords, "voltage": voltage})
+
+    trans_df = pd.DataFrame(paths)
+    if not trans_df.empty:
+        trans_df["color"] = trans_df["voltage"].apply(_get_voltage_color)
+    return trans_df
+
+
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+        cached_df, cached_chargers_df = fetch_regional_sites(polygon_str)
+        df = cached_df.copy(deep=True)
+        chargers_df = cached_chargers_df.copy(deep=True)
 
-        if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
-            target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
-            target_chargers['lon'] = target_chargers['target_lon']
-            target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
-
-        trans_df = pd.DataFrame()
         if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+            trans_df = fetch_transmission_lines(polygon_str).copy(deep=True)
+        else:
+            trans_df = pd.DataFrame()
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.error(f"Database Query Error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
@@ -374,7 +443,7 @@ if not df.empty:
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
     if j40_filter:
-        df = df[df["is_j40_dac"] == True]
+        df = df[df["is_j40_dac"] == True].copy()
 
     is_stress_mode = "Transmission" in visual_mode
 
