@@ -7,8 +7,11 @@ from shapely.geometry import shape, box, Point
 import pandas as pd
 import psycopg2
 import json
+import logging
 import requests
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -317,6 +320,7 @@ WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 """
 
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
+    conn = None
     try:
         conn = get_db_connection()
         df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
@@ -354,12 +358,14 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
                     elif v >= 230: return [255, 140, 0, 200]
                     else: return [0, 229, 255, 160]
                 trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
-    except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        st.error(f"Database Query Error: {e}")
+    except Exception:
+        logger.exception("Database query failed")
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        st.error("Unable to load spatial grid data right now. Please try again later.")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 if df.empty and chargers_df.empty:
