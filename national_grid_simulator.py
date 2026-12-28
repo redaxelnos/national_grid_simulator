@@ -69,8 +69,111 @@ def get_iso_for_point(lon, lat):
     return governing
 
 # ---------------------------------------------------------
+# Location Geocoding & Scoped Boundary Reset Helpers
+# ---------------------------------------------------------
+DEFAULT_MAP_CENTER = [39.8283, -98.5795]
+DEFAULT_MAP_ZOOM = 4
+NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_HEADERS = {"User-Agent": "NationalEVGridSimulator/1.0"}
+STREET_ADDRESS_TYPES = {
+    "house",
+    "building",
+    "road",
+    "street",
+    "residential",
+    "apartments",
+    "commercial",
+    "industrial",
+    "retail",
+    "amenity",
+    "shop",
+    "office",
+    "address",
+    "yes",
+}
+STREET_ADDRESS_CLASSES = {
+    "building",
+    "highway",
+    "amenity",
+    "shop",
+    "office",
+    "tourism",
+    "leisure",
+}
+
+
+def _determine_location_zoom(result):
+    """Return zoom 14 for street addresses/buildings and 12 for cities or ZIP codes."""
+    addresstype = str(result.get("addresstype", "")).lower()
+    place_type = str(result.get("type", "")).lower()
+    place_class = str(result.get("class", "")).lower()
+
+    if (
+        addresstype in STREET_ADDRESS_TYPES
+        or place_type in STREET_ADDRESS_TYPES
+        or place_class in STREET_ADDRESS_CLASSES
+    ):
+        return 14
+    return 12
+
+
+@st.cache_data(ttl=86400)
+def geocode_location(query):
+    """Geocode a U.S. address, city, or ZIP code via OpenStreetMap Nominatim."""
+    if not query or not isinstance(query, str):
+        return None
+    normalized_query = query.strip()
+    if not normalized_query:
+        return None
+
+    try:
+        response = requests.get(
+            NOMINATIM_SEARCH_URL,
+            params={
+                "q": normalized_query,
+                "countrycodes": "us",
+                "format": "json",
+                "limit": 1,
+            },
+            headers=NOMINATIM_HEADERS,
+            timeout=5,
+        )
+        response.raise_for_status()
+        results = response.json()
+        if not isinstance(results, list) or not results:
+            return None
+
+        top = results[0]
+        lat = float(top["lat"])
+        lon = float(top["lon"])
+        label = top.get("display_name") or normalized_query
+        zoom = _determine_location_zoom(top)
+        return {
+            "lat": lat,
+            "lon": lon,
+            "label": label,
+            "zoom": zoom,
+        }
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def reset_drawn_boundary(session_state):
+    """Clear only drawn interactive map state while preserving filters and map view."""
+    for key in list(session_state.keys()):
+        if str(key).startswith("interactive_map_"):
+            del session_state[key]
+    session_state["draw_map_reset_counter"] = session_state.get("draw_map_reset_counter", 0) + 1
+
+
+# ---------------------------------------------------------
 # Sidebar Spatial & Visual Controls
 # ---------------------------------------------------------
+st.session_state.setdefault("draw_map_center", list(DEFAULT_MAP_CENTER))
+st.session_state.setdefault("draw_map_zoom", DEFAULT_MAP_ZOOM)
+st.session_state.setdefault("draw_search_label", None)
+st.session_state.setdefault("draw_map_reset_counter", 0)
+
 st.sidebar.header("🎯 Spatial Boundary Tool")
 input_mode = st.sidebar.radio(
     "Selection Mode",
@@ -79,8 +182,8 @@ input_mode = st.sidebar.radio(
 
 active_polygon = None
 selected_iso_info = None
-map_center = [39.8283, -98.5795]
-map_zoom = 4
+map_center = list(DEFAULT_MAP_CENTER)
+map_zoom = DEFAULT_MAP_ZOOM
 
 if input_mode == "Select Region / ISO (Instant Scope)":
     selected_iso_key = st.sidebar.selectbox(
@@ -95,9 +198,38 @@ if input_mode == "Select Region / ISO (Instant Scope)":
     st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
 else:
     st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
+    with st.sidebar.form("location_search_form"):
+        location_query = st.text_input(
+            "Search Address, City, or ZIP",
+            placeholder="e.g., Austin, TX or 78701",
+        )
+        search_submitted = st.form_submit_button("🔍 Go to Location", use_container_width=True)
+
+    if search_submitted:
+        if not location_query.strip():
+            st.sidebar.warning("Enter an address, city, or ZIP code to search.")
+        else:
+            location_result = geocode_location(location_query)
+            if location_result:
+                st.session_state["draw_map_center"] = [
+                    location_result["lat"],
+                    location_result["lon"],
+                ]
+                st.session_state["draw_map_zoom"] = location_result["zoom"]
+                st.session_state["draw_search_label"] = location_result["label"]
+            else:
+                st.sidebar.warning(
+                    "No matching U.S. location found. Try another address, city, or ZIP code."
+                )
+
+    if st.session_state.get("draw_search_label"):
+        st.sidebar.caption(f"📍 Centered on: {st.session_state['draw_search_label']}")
+
+    map_center = list(st.session_state["draw_map_center"])
+    map_zoom = st.session_state["draw_map_zoom"]
+
     if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+        reset_drawn_boundary(st.session_state)
         st.rerun()
 
 st.sidebar.markdown("---")
@@ -166,7 +298,6 @@ style_map = {
     "Dark Matter": "darkmatter",
 }
 
-@st.cache_resource(show_spinner=False)
 def create_folium_map(style_key, center, zoom):
     carto_key = st.secrets.get("CARTO_API_KEY", "cb1_4ew2_1_646e85d599c5a7794c05b4ea")
     carto_url = (
@@ -198,7 +329,14 @@ m = create_folium_map(basemap_style, map_center, map_zoom)
 map_container = st.container()
 with map_container:
     if input_mode == "Draw Custom Boundary (Manual Seam)":
-        draw_output = st_folium(m, width="100%", height=400, key=f"interactive_map_{basemap_style}")
+        draw_output = st_folium(
+            m,
+            width="100%",
+            height=400,
+            center=tuple(map_center),
+            zoom=map_zoom,
+            key=f"interactive_map_{basemap_style}_{st.session_state['draw_map_reset_counter']}",
+        )
         if draw_output and draw_output.get("last_active_drawing"):
             geom_dict = draw_output["last_active_drawing"]["geometry"]
             active_polygon = shape(geom_dict)
