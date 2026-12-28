@@ -175,9 +175,9 @@ def test_eia_outage_displays_offline_indicator_and_omits_85_percent():
         at.run()
         assert not at.exception
 
-        # Switch to Transmission Corridor Stress mode
-        visual_radio = next(r for r in at.sidebar.radio if r.label == "3D Telemetry Mapping Mode")
-        visual_radio.set_value("Live Transmission Corridor Stress (EIA-930 + PostGIS)").run()
+        # Switch to Grid Stress Index mode
+        visual_radio = next(r for r in at.sidebar.radio if r.label == "3D Map Visualization Mode")
+        visual_radio.set_value("Grid Stress Index (0-100)").run()
         assert not at.exception
 
         all_text = " ".join(
@@ -262,7 +262,7 @@ def test_boundary_reset_preserves_basemap_style_selector():
 
         # Switch to Draw Custom Boundary mode and change basemap style to Dark Matter
         mode_radio = next(r for r in at.sidebar.radio if r.label == "Selection Mode")
-        mode_radio.set_value("Draw Custom Boundary (Manual Seam)").run()
+        mode_radio.set_value("Draw Custom Boundary").run()
         assert not at.exception
 
         basemap_sb = next(sb for sb in at.sidebar.selectbox if sb.key == "basemap_style_selector")
@@ -336,7 +336,7 @@ def test_missing_secrets_renders_eia_offline_badge_and_db_setup_banner(monkeypat
 
     # Plain-language DB setup banner instead of raw exception
     errors = [e.value for e in at.error]
-    assert any("PostGIS Database Configuration Required" in e for e in errors)
+    assert any("Database Configuration Required" in e for e in errors)
     assert any(".streamlit/secrets.toml.example" in e for e in errors)
     assert not any("KeyError" in e or "Traceback" in e for e in errors)
 
