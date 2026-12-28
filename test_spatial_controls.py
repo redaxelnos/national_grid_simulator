@@ -9,7 +9,6 @@ import streamlit as st
 
 import national_grid_simulator as ngs
 
-
 APP_PATH = Path(__file__).parent / "national_grid_simulator.py"
 APP_AST = ast.parse(APP_PATH.read_text(encoding="utf-8"), filename=str(APP_PATH))
 
@@ -68,7 +67,7 @@ def test_geocode_location_city_returns_zoom_12_and_sends_nominatim_params():
         headers=NOMINATIM_HEADERS,
         timeout=5,
     )
-    assert "User-Agent" in NOMINATIM_HEADERS and NOMINATIM_HEADERS["User-Agent"]
+    assert NOMINATIM_HEADERS.get("User-Agent")
 
 
 def test_geocode_location_zip_code_returns_zoom_12():
@@ -135,7 +134,9 @@ def test_geocode_location_handles_http_rate_limit():
 
 
 def test_geocode_location_handles_malformed_payload():
-    with patch("requests.get", return_value=_mock_response([{"lat": "not-a-float", "lon": "-97.7"}])):
+    with patch(
+        "requests.get", return_value=_mock_response([{"lat": "not-a-float", "lon": "-97.7"}])
+    ):
         assert geocode_location("Austin, TX") is None
 
 
@@ -180,11 +181,7 @@ def test_reset_drawn_boundary_initializes_counter_if_missing():
 
 
 def test_create_folium_map_is_not_cached_resource_and_uses_center_zoom():
-    fn_nodes = {
-        node.name: node
-        for node in APP_AST.body
-        if isinstance(node, ast.FunctionDef)
-    }
+    fn_nodes = {node.name: node for node in APP_AST.body if isinstance(node, ast.FunctionDef)}
     assert fn_nodes["create_folium_map"].decorator_list == []
 
     # Verify geocode_location has @st.cache_data(ttl=86400)
