@@ -5,7 +5,7 @@ from folium.plugins import Draw
 from streamlit_folium import st_folium
 from shapely.geometry import shape, box, Point
 import pandas as pd
-import psycopg2
+from sqlalchemy import create_engine
 import json
 import requests
 import numpy as np
@@ -30,9 +30,16 @@ st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coor
 # ---------------------------------------------------------
 # Database Connection (Securely via Streamlit Secrets)
 # ---------------------------------------------------------
+def _normalize_db_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg2://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
 @st.cache_resource
-def get_db_connection():
-    return psycopg2.connect(st.secrets["DATABASE_URL"])
+def get_db_engine():
+    return create_engine(_normalize_db_url(st.secrets["DATABASE_URL"]), pool_pre_ping=True)
 
 # ---------------------------------------------------------
 # Comprehensive National Balancing Authority Footprints (14 Regions)
@@ -95,7 +102,7 @@ if input_mode == "Select Region / ISO (Instant Scope)":
     st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
 else:
     st.sidebar.markdown("Draw a polygon or rectangle anywhere in the U.S. on the interactive map below.")
-    if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
+    if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()
@@ -318,47 +325,42 @@ WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom);
 
 with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine..."):
     try:
-        conn = get_db_connection()
-        df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
-        chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
+        engine = get_db_engine()
+        with engine.connect() as conn:
+            df = pd.read_sql(candidates_query, conn, params=(polygon_str,))
+            chargers_df = pd.read_sql(chargers_query, conn, params=(polygon_str,))
 
-        if not df.empty:
-            target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
-            target_chargers['station_name'] = target_chargers['nearest_charger']
-            target_chargers['ports'] = 4
-            target_chargers['lon'] = target_chargers['target_lon']
-            target_chargers['lat'] = target_chargers['target_lat']
-            chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
+            if not df.empty:
+                target_chargers = df[['nearest_charger', 'target_lon', 'target_lat']].drop_duplicates(subset=['target_lon', 'target_lat']).copy()
+                target_chargers['station_name'] = target_chargers['nearest_charger']
+                target_chargers['ports'] = 4
+                target_chargers['lon'] = target_chargers['target_lon']
+                target_chargers['lat'] = target_chargers['target_lat']
+                chargers_df = pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=['lon', 'lat'])
 
-        trans_df = pd.DataFrame()
-        if show_transmission:
-            cur = conn.cursor()
-            cur.execute(transmission_query, (polygon_str,))
-            rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+            trans_df = pd.DataFrame()
+            if show_transmission:
+                rows = conn.exec_driver_sql(transmission_query, (polygon_str,)).fetchall()
+                paths = []
+                for row in rows:
+                    voltage = row[0]
+                    geojson_str = row[1]
+                    if geojson_str:
+                        geom_dict = json.loads(geojson_str)
+                        coords = geom_dict.get("coordinates", [])
+                        if geom_dict.get("type") == "LineString":
+                            paths.append({"path": coords, "voltage": voltage})
+                        elif geom_dict.get("type") == "MultiLineString":
+                            for line_coords in coords:
+                                paths.append({"path": line_coords, "voltage": voltage})
+                trans_df = pd.DataFrame(paths)
+                if not trans_df.empty:
+                    def get_voltage_color(v):
+                        if v >= 500: return [255, 0, 128, 200]
+                        elif v >= 230: return [255, 140, 0, 200]
+                        else: return [0, 229, 255, 160]
+                    trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.error(f"Database Query Error: {e}")
         df, chargers_df, trans_df = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
