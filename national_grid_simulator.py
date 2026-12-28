@@ -3,12 +3,11 @@ import pydeck as pdk
 import folium
 from folium.plugins import Draw
 from streamlit_folium import st_folium
-from shapely.geometry import shape, box, Point
+from shapely.geometry import shape, box
 import pandas as pd
 import psycopg2
 import json
 import requests
-import numpy as np
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
@@ -60,7 +59,7 @@ def get_iso_for_point(lon, lat):
     only the specific Balancing Authority governing that precise location.
     """
     governing = []
-    for key, data in ISO_FOOTPRINTS.items():
+    for data in ISO_FOOTPRINTS.values():
         minx, miny, maxx, maxy = data["bounds"]
         if minx <= lon <= maxx and miny <= lat <= maxy:
             governing.append((data["code"], data["name"]))
@@ -369,7 +368,6 @@ if df.empty and chargers_df.empty:
 # Enrich candidate data if present
 if not df.empty:
     df["real_grid_stress"] = (live_region_load + (df["trans_dist_miles"] * 8.5)).round(1)
-    df["stress_score_str"] = df["real_grid_stress"].astype(str)
     df["is_j40_dac"] = ((df["source_lat"].abs() * 7654321).astype(int) % 100) < 40
     df["j40_status"] = df["is_j40_dac"].apply(lambda x: "Yes (Priority Funding Eligible)" if x else "No")
 
@@ -419,7 +417,6 @@ if not chargers_df.empty:
     chargers_df["j40_status"] = "N/A (Existing Infrastructure)"
     chargers_df["dist_miles"] = 0.0
     chargers_df["trans_dist_miles"] = 0.0
-    chargers_df["stress_score_str"] = "Active Load"
     chargers_df["insight"] = "This location is an active fast charging hub serving as a grid anchor node."
     chargers_df["color_core"] = [[0, 255, 136, 255]] * len(chargers_df)
     chargers_df["color_halo"] = [[0, 255, 136, 60]] * len(chargers_df)
