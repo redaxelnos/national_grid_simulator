@@ -203,6 +203,7 @@ def build_national_tooltip_html(
 ) -> str:
     """Build PyDeck tooltip HTML with rem font sizes and paired foreground/background colors."""
     t = THEME_TOKENS
+    load_display = live_region_load if isinstance(live_region_load, str) else f"{live_region_load}%"
     return (
         f"<div style='font-family: Consolas, monospace; padding: 0.625rem; font-size: 0.75rem; "
         f"line-height: 1.4; color: {t['text_primary']}; background: rgba(13, 17, 23, 0.95); "
@@ -221,7 +222,7 @@ def build_national_tooltip_html(
         f"<span style='color: {t['text_muted']};'>Governing Jurisdiction:</span> "
         f"<b style='color: {t['text_bright']};'>{iso_names_str}</b><br/>"
         f"<span style='color: {t['text_muted']};'>Live Load ({primary_iso_code}):</span> "
-        f"<b style='color: {t['text_bright']};'>{live_region_load}%</b><br/>"
+        f"<b style='color: {t['text_bright']};'>{load_display}</b><br/>"
         f"<hr style='margin: 0.375rem 0; border: 0; border-top: 1px solid {t['border_subtle']};'/>"
         f"<b style='color: {t['text_primary']};'>Executive Insight:</b><br/>"
         f"<span style='color: {t['accent_soft']}; line-height: 1.4;'>{{insight}}</span>"
