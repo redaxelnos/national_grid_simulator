@@ -9,21 +9,20 @@ import psycopg2
 import json
 import requests
 import numpy as np
+from ev_grid_shared import (
+    build_pydeck_layers,
+    calculate_capex,
+    extract_transmission_paths,
+    inject_accessible_theme,
+    parse_map_selection,
+)
 
 # ---------------------------------------------------------
 # Grid Terminal CSS Styling
 # ---------------------------------------------------------
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
-st.markdown("""
-<style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
-    hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
-</style>
-""", unsafe_allow_html=True)
+inject_accessible_theme(include_iso_badge=True, include_stapp=True)
 
 st.title("⚡ Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)")
 
@@ -335,25 +334,7 @@ with st.spinner("Querying dynamic unlimited regional PostGIS spatial engine...")
             cur = conn.cursor()
             cur.execute(transmission_query, (polygon_str,))
             rows = cur.fetchall()
-            paths = []
-            for row in rows:
-                voltage = row[0]
-                geojson_str = row[1]
-                if geojson_str:
-                    geom_dict = json.loads(geojson_str)
-                    coords = geom_dict.get("coordinates", [])
-                    if geom_dict.get("type") == "LineString":
-                        paths.append({"path": coords, "voltage": voltage})
-                    elif geom_dict.get("type") == "MultiLineString":
-                        for line_coords in coords:
-                            paths.append({"path": line_coords, "voltage": voltage})
-            trans_df = pd.DataFrame(paths)
-            if not trans_df.empty:
-                def get_voltage_color(v):
-                    if v >= 500: return [255, 0, 128, 200]
-                    elif v >= 230: return [255, 140, 0, 200]
-                    else: return [0, 229, 255, 160]
-                trans_df["color"] = trans_df["voltage"].apply(get_voltage_color)
+            trans_df = extract_transmission_paths(rows)
     except Exception as e:
         try:
             conn.rollback()
@@ -478,78 +459,19 @@ st.markdown("---")
 # ---------------------------------------------------------
 # PyDeck 3D Visualization Layer
 # ---------------------------------------------------------
-layers = []
-
-if show_transmission and not trans_df.empty:
-    layer_transmission = pdk.Layer(
-        "PathLayer",
-        id="transmission_lines_layer",
-        data=trans_df,
-        get_path="path",
-        get_color="color",
-        width_scale=2,
-        width_min_pixels=1.5,
-        get_width=3,
-        pickable=False,
-    )
-    layers.append(layer_transmission)
-
 show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
 show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
-
-if show_arcs and show_candidates and not df.empty:
-    layer_arcs = pdk.Layer(
-        "ArcLayer",
-        id="kinetic_arcs",
-        data=df,
-        get_source_position=["source_lon", "source_lat"],
-        get_target_position=["target_lon", "target_lat"],
-        get_source_color="arc_color",
-        get_target_color="arc_target_color",
-        get_width=2.5,
-        get_tilt=12,
-        pickable=False,
-    )
-    layers.append(layer_arcs)
-
-if show_candidates and not df.empty:
-    layer_candidates_3d = pdk.Layer(
-        "ColumnLayer",
-        id="candidate_sites",
-        data=df,
-        get_position=["source_lon", "source_lat"],
-        get_elevation="elevation",
-        elevation_scale=1,
-        radius=130,
-        get_fill_color="pillar_color",
-        extruded=True,
-        pickable=True,
-        auto_highlight=True,
-    )
-    layers.append(layer_candidates_3d)
-
-if show_chargers and not chargers_df.empty:
-    layer_hub_halo = pdk.Layer(
-        "ScatterplotLayer",
-        data=chargers_df,
-        get_position=["lon", "lat"],
-        get_fill_color="color_halo",
-        get_radius=700,
-        pickable=False,
-    )
-    layer_hub_core = pdk.Layer(
-        "ColumnLayer",
-        data=chargers_df,
-        get_position=["lon", "lat"],
-        get_elevation=40,
-        elevation_scale=1,
-        radius=250,
-        get_fill_color="color_core",
-        extruded=True,
-        pickable=True,
-        auto_highlight=True,
-    )
-    layers.extend([layer_hub_halo, layer_hub_core])
+layers = build_pydeck_layers(
+    trans_df=trans_df,
+    candidates_df=df,
+    chargers_df=chargers_df,
+    show_transmission=show_transmission,
+    show_arcs=show_arcs,
+    show_candidates=show_candidates,
+    show_chargers=show_chargers,
+    charger_core_elevation=40,
+    charger_halo_stroked=False,
+)
 
 centroid = active_polygon.centroid
 view_state = pdk.ViewState(latitude=centroid.y, longitude=centroid.x, zoom=10 if input_mode == "Select Region / ISO (Instant Scope)" else 11, pitch=camera_pitch, bearing=camera_bearing)
@@ -587,17 +509,7 @@ map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun
 st.markdown("---")
 st.subheader("📋 Site Due Diligence Dossier")
 
-selected_site = None
-site_type = None
-
-if map_selection and getattr(map_selection, "selection", None):
-    sel_objects = map_selection.selection.get("objects", {})
-    if sel_objects.get("candidate_sites"):
-        selected_site = sel_objects["candidate_sites"][0]
-        site_type = "candidate"
-    elif sel_objects.get("charger_core"):
-        selected_site = sel_objects["charger_core"][0]
-        site_type = "charger"
+selected_site, site_type = parse_map_selection(map_selection)
 
 if selected_site:
     site_lon = selected_site.get('source_lon', selected_site.get('lon', 0))
@@ -650,29 +562,20 @@ if selected_site:
             power = st.selectbox("Power per Port", ["150kW", "350kW"])
             arch = st.selectbox("Infrastructure Architecture", ["Modular (ChargePoint / ABB / EVgo)", "Prefabricated Skid (Tesla PSU / NEVI)"])
 
-            kw_val = int(power.replace("kW", ""))
-            total_mw = (ports * kw_val) / 1000.0
-
-            hw_unit = 55000 if kw_val == 150 else 115000
-            if "Prefabricated" in arch:
-                hw_unit *= 0.65
-            tot_hw = ports * hw_unit
-
-            civil_base = 25000 + (ports * 10500)
-            if "Prefabricated" in arch:
-                civil_base *= 0.40
-
-            stress_score = selected_site.get('real_grid_stress', 50.0)
-            mr_base = 35000 + (total_mw * 1000 * 110)
-            if stress_score >= 95.0:
-                mr_mult = 1.85
-            elif stress_score >= 80.0:
-                mr_mult = 1.35
-            else:
-                mr_mult = 1.0
-            tot_mr = mr_base * mr_mult
-
-            total_capex = tot_hw + tot_mr + civil_base
+            capex = calculate_capex(
+                ports=int(ports),
+                power=power,
+                stress_score=float(selected_site.get("real_grid_stress", 50.0)),
+                prefabricated="Prefabricated" in arch,
+                high_stress_threshold=95.0,
+                moderate_stress_threshold=80.0,
+            )
+            total_mw = capex.total_mw
+            tot_hw = capex.hardware_cost
+            civil_base = capex.civil_cost
+            mr_mult = capex.make_ready_multiplier
+            tot_mr = capex.make_ready_cost
+            total_capex = capex.total_capex
 
             st.markdown("---")
             st.markdown(f"**Site Peak Load:** `{total_mw:.2f} MW`")
