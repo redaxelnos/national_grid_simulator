@@ -1,9 +1,11 @@
-"""Map rendering, custom boundary selection, and 3D PyDeck visualization."""
+"""2D Folium boundary map and 3D PyDeck telemetry layer construction & rendering."""
 
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
+from urllib.parse import urlparse
 
 import folium
 import numpy as np
@@ -13,36 +15,107 @@ import streamlit as st
 import streamlit_folium
 from folium.plugins import Draw
 
-from a11y_controls import (
-    render_coordinate_boundary_form,
-    render_map_navigation_controls,
-    render_synced_selectbox,
-    sync_selection_from_map,
-)
-from a11y_helpers import render_accessible_table, render_heading, render_viz_summary
-from grid_domain import build_map_legend_html, build_tooltip_html
+from grid_domain import build_tooltip_html
 from simulator.data_access import (
-    DEFAULT_TOP_N_ARCS,
-    LOD_CANDIDATE_RENDER_CAP,
-    LOD_CHARGER_RENDER_CAP,
-    LOD_TRANSMISSION_RENDER_CAP,
-    MAX_ARC_SPAN_MILES,
-    MAX_FORCED_ARCS,
-    MAX_HALO_CHARGERS,
-    MAX_SAFE_ARCS,
     _get_secret,
     validate_custom_polygon,
 )
-from ui_theme import get_pydeck_tooltip_style
 
-RENDER_MODES: list[str] = [
+try:
+    import a11y_controls as _a11y_controls
+except ImportError:
+    _a11y_controls = None
+
+
+MAX_HALO_CHARGERS = 1500
+MAX_SAFE_ARCS = 12000
+MAX_FORCED_ARCS = 5000
+DEFAULT_TOP_N_ARCS = 1000
+MAX_ARC_SPAN_MILES = 150.0
+LOD_CANDIDATE_RENDER_CAP = 4500
+LOD_CHARGER_RENDER_CAP = 4500
+LOD_TRANSMISSION_RENDER_CAP = 2500
+
+CANDIDATE_LAYER_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+    "elevation",
+    "site_title",
+    "status",
+    "dist_miles_str",
+    "trans_dist_miles_str",
+    "stress_display",
+    "site_iso_name",
+    "site_iso_code",
+    "site_load_display",
+    "target_lat",
+    "target_lon",
+    "nearest_charger",
+    "dist_miles",
+)
+CANDIDATE_SCATTER_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+)
+CANDIDATE_COLUMN_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+    "elevation",
+)
+CHARGER_CORE_LAYER_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_core",
+    "site_title",
+    "status",
+    "dist_miles_str",
+    "trans_dist_miles_str",
+    "stress_display",
+    "site_iso_name",
+    "site_iso_code",
+    "site_load_display",
+    "dist_miles",
+)
+CHARGER_CORE_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_core",
+)
+CHARGER_HALO_LAYER_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_halo",
+)
+ARC_LAYER_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "target_lon",
+    "target_lat",
+    "arc_color",
+    "arc_target_color",
+    "arc_width",
+    "arc_height",
+)
+TRANSMISSION_LAYER_COLUMNS: tuple[str, ...] = (
+    "path",
+    "color",
+    "width",
+)
+
+RENDER_MODES = [
     "Bucketed LOD Columns (Fastest)",
     "Uncapped Scatter / Columns (All Points)",
     "HexagonLayer (All Points)",
     "HeatmapLayer (All Points)",
 ]
 
-STYLE_MAP: dict[str, str] = {
+DEFAULT_MAP_CENTER = [39.8283, -98.5795]
+DEFAULT_MAP_ZOOM = 4
+
+STYLE_MAP = {
     "Positron": "positron",
     "Voyager": "voyager",
     "Dark Matter": "darkmatter",
@@ -55,47 +128,137 @@ PDK_STYLE_MAP: dict[str, str] = {
 }
 
 
-def get_tile_proxy_url() -> str | None:
-    """Return optional TILE_PROXY_URL from secrets/env without ever reading CARTO_API_KEY."""
-    proxy_url = _get_secret("TILE_PROXY_URL")
-    return proxy_url or None
+def clear_focus_state(session_state) -> None:
+    """Clear local zoom focus coordinates and any temporary Zoom-to-Bin mode override."""
+    session_state.pop("lod_focus_point", None)
+    session_state.pop("lod_focus_render_mode", None)
+
+
+def sync_focus_state_for_scope(session_state, scope_signature: str) -> bool:
+    """Reset local focus state whenever the active region or custom boundary changes."""
+    previous_scope = session_state.get("active_scope_signature")
+    changed = previous_scope is not None and previous_scope != scope_signature
+    if changed:
+        clear_focus_state(session_state)
+    session_state["active_scope_signature"] = scope_signature
+    return changed
+
+
+def resolve_effective_render_mode(
+    render_mode: str,
+    focus_point: tuple[float, float] | None,
+    focus_render_mode: str | None = None,
+) -> str:
+    """Switch from HexagonLayer to individual clickable columns after clicking Zoom to Bin."""
+    if focus_point and focus_render_mode and render_mode == "HexagonLayer (All Points)":
+        return focus_render_mode
+    return render_mode
+
+
+def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any]:
+    """Build the PyDeck hover tooltip for the active render mode."""
+    style = {
+        "backgroundColor": "rgba(13, 17, 23, 0.96)",
+        "color": "#f0f6fc",
+        "border": "1px solid #30363d",
+        "borderRadius": "6px",
+        "fontSize": "0.8125rem",
+    }
+    if effective_render_mode == "HexagonLayer (All Points)":
+        return {
+            "html": (
+                "<b>Aggregated Density Bin</b><br/>"
+                "Elevation Value: {elevationValue}<br/>"
+                "Color Value: {colorValue}"
+            ),
+            "style": style,
+        }
+    return {
+        "html": build_tooltip_html(include_iso_telemetry=True),
+        "style": style,
+    }
+
+
+def compute_zoom_for_bounds(
+    bounds: tuple[float, float, float, float],
+    map_width_px: int = 900,
+    map_height_px: int = 600,
+    min_zoom: float = 3.0,
+    max_zoom: float = 14.0,
+) -> float:
+    minx, miny, maxx, maxy = bounds
+    lon_span = max(float(maxx) - float(minx), 1e-4)
+
+    def _mercator_y(lat_deg: float) -> float:
+        clamped = max(min(float(lat_deg), 85.0), -85.0)
+        lat_rad = math.radians(clamped)
+        return math.log(math.tan(math.pi / 4.0 + lat_rad / 2.0))
+
+    lat_merc_span = max(abs(_mercator_y(maxy) - _mercator_y(miny)), 1e-4)
+    zoom_lon = math.log2((360.0 / lon_span) * (map_width_px / 512.0))
+    zoom_lat = math.log2((2.0 * math.pi / lat_merc_span) * (map_height_px / 512.0))
+    computed = min(zoom_lon, zoom_lat) - 0.35
+    return round(max(min_zoom, min(max_zoom, computed)), 2)
+
+
+ALLOWED_TILE_PROXY_SCHEMES = {"http", "https"}
+
+
+def _sanitize_tile_proxy_url(raw_url: str | None) -> str | None:
+    """Validate an optional TILE_PROXY_URL against allowed schemes or built-in tile names."""
+    if not raw_url:
+        return None
+    candidate = str(raw_url).strip()
+    if not candidate:
+        return None
+    if "://" in candidate:
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() not in ALLOWED_TILE_PROXY_SCHEMES or not parsed.netloc:
+            return None
+        return candidate
+    if ":" in candidate:
+        return None
+    return candidate
 
 
 def create_folium_map(
     style_key: str,
     center: list[float],
-    zoom: int,
+    zoom: float,
     tile_proxy_url: str | None = None,
-    boundary_geojson: dict | None = None,
+    boundary_geojson: dict[str, Any] | None = None,
+    saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
-    """Build a fresh Folium map using keyless CARTO tiles or an explicit tile proxy URL."""
-    style_slug = STYLE_MAP.get(style_key, "positron")
-    if tile_proxy_url:
-        tile_url = tile_proxy_url.replace("{style}", style_slug)
+    raw_proxy_url = tile_proxy_url if tile_proxy_url is not None else _get_secret("TILE_PROXY_URL")
+    validated_proxy_url = _sanitize_tile_proxy_url(raw_proxy_url)
+    style_slug = STYLE_MAP.get(style_key, "voyager")
+
+    if validated_proxy_url:
+        tile_url = validated_proxy_url.replace("{style}", style_slug)
     else:
         tile_url = f"https://basemaps.cartocdn.com/rastertiles/{style_slug}/{{z}}/{{x}}/{{y}}.png"
 
+    zoom_start = round(zoom)
     try:
         if "://" in tile_url:
-            fmap = folium.Map(
+            m = folium.Map(
                 location=center,
-                zoom_start=zoom,
+                zoom_start=zoom_start,
                 tiles=tile_url,
                 attr="&copy; CARTO",
             )
         else:
-            fmap = folium.Map(
+            m = folium.Map(
                 location=center,
-                zoom_start=zoom,
+                zoom_start=zoom_start,
                 tiles=tile_url,
             )
-    except (ValueError, TypeError, KeyError):
-        fmap = folium.Map(
+    except (ValueError, KeyError, TypeError):
+        m = folium.Map(
             location=center,
-            zoom_start=zoom,
+            zoom_start=zoom_start,
             tiles="OpenStreetMap",
         )
-
     Draw(
         export=True,
         draw_options={
@@ -106,11 +269,11 @@ def create_folium_map(
             "polygon": True,
             "rectangle": True,
         },
-    ).add_to(fmap)
-
-    if boundary_geojson:
+    ).add_to(m)
+    active_geojson = saved_geojson if saved_geojson is not None else boundary_geojson
+    if active_geojson:
         folium.GeoJson(
-            boundary_geojson,
+            active_geojson,
             name="Active Custom Boundary",
             style_function=lambda _: {
                 "color": "#58a6ff",
@@ -118,212 +281,8 @@ def create_folium_map(
                 "fillColor": "#58a6ff",
                 "fillOpacity": 0.15,
             },
-        ).add_to(fmap)
-
-    return fmap
-
-
-def compute_zoom_for_bounds(
-    bounds: tuple[float, float, float, float],
-    map_width_px: int = 900,
-    map_height_px: int = 600,
-    min_zoom: float = 3.0,
-    max_zoom: float = 14.0,
-) -> float:
-    """Compute a PyDeck Web Mercator zoom level that frames (minx, miny, maxx, maxy)."""
-    minx, miny, maxx, maxy = bounds
-    lon_span = max(float(maxx) - float(minx), 1e-4)
-
-    def _mercator_y(lat_deg: float) -> float:
-        clamped = max(min(float(lat_deg), 85.0), -85.0)
-        lat_rad = math.radians(clamped)
-        return math.log(math.tan(math.pi / 4.0 + lat_rad / 2.0))
-
-    lat_merc_span = max(abs(_mercator_y(maxy) - _mercator_y(miny)), 1e-4)
-
-    zoom_lon = math.log2((360.0 / lon_span) * (map_width_px / 512.0))
-    zoom_lat = math.log2((2.0 * math.pi / lat_merc_span) * (map_height_px / 512.0))
-    computed = min(zoom_lon, zoom_lat) - 0.35
-    return round(max(min_zoom, min(max_zoom, computed)), 2)
-
-
-def render_custom_boundary_selector(
-    basemap_style: str,
-    map_center: list[float],
-    map_zoom: int,
-) -> tuple[Any, str | None]:
-    """Render the single custom-boundary Folium drawing map and keyboard coordinate form."""
-    render_heading("Draw Custom Regional Boundary", level=2, emoji="✏️")
-
-    form_polygon = render_coordinate_boundary_form(
-        state_key="custom_boundary_geojson",
-        source_key="custom_boundary_source",
-        map_key_prefix="draw_map",
-    )
-
-    saved_geojson = st.session_state.get("drawn_polygon_geojson")
-    if saved_geojson is None and form_polygon is not None:
-        saved_geojson = form_polygon.__geo_interface__
-
-    reset_nonce = int(st.session_state.get("draw_reset_nonce", 0))
-    fmap = create_folium_map(
-        style_key=basemap_style,
-        center=map_center,
-        zoom=map_zoom,
-        tile_proxy_url=get_tile_proxy_url(),
-        boundary_geojson=saved_geojson,
-    )
-
-    map_output = streamlit_folium.st_folium(
-        fmap,
-        height=420,
-        use_container_width=True,
-        key=f"interactive_map_{reset_nonce}",
-        returned_objects=["last_active_drawing"],
-    )
-
-    raw_geojson = None
-    if isinstance(map_output, dict):
-        drawing = map_output.get("last_active_drawing")
-        if isinstance(drawing, dict) and isinstance(drawing.get("geometry"), dict):
-            raw_geojson = drawing["geometry"]
-            st.session_state["drawn_polygon_geojson"] = raw_geojson
-
-    if raw_geojson is None:
-        raw_geojson = st.session_state.get("drawn_polygon_geojson")
-
-    if raw_geojson is not None:
-        validated_geom, err = validate_custom_polygon(raw_geojson)
-        if err:
-            return None, err
-        return validated_geom, None
-
-    if form_polygon is not None:
-        validated_geom, err = validate_custom_polygon(form_polygon.__geo_interface__)
-        if err:
-            return None, err
-        return validated_geom, None
-
-    return None, None
-
-
-def build_pydeck_layers(
-    trans_df: pd.DataFrame,
-    candidates_df: pd.DataFrame,
-    chargers_df: pd.DataFrame,
-    layer_focus: str,
-    show_transmission: bool,
-    show_arcs: bool,
-) -> list[pdk.Layer]:
-    """Build PyDeck layers with canonical IDs (including charger_core and candidate_sites)."""
-    layers: list[pdk.Layer] = []
-
-    if show_transmission and trans_df is not None and not trans_df.empty:
-        layers.append(
-            pdk.Layer(
-                "PathLayer",
-                id="transmission_lines",
-                data=trans_df,
-                get_path="path",
-                get_color="color",
-                width_units="pixels",
-                width_scale=1,
-                width_min_pixels=1.5,
-                width_max_pixels=5,
-                get_width="width" if "width" in trans_df.columns else 4,
-                pickable=False,
-            )
-        )
-
-    show_candidates = layer_focus != "Existing EV Charging Hubs Only"
-    show_chargers = layer_focus != "Candidate Gas Station Retrofits Only"
-
-    if show_candidates and candidates_df is not None and not candidates_df.empty:
-        if show_arcs:
-            arc_df = candidates_df.copy()
-            if "arc_color" in arc_df.columns:
-                arc_df["arc_color"] = arc_df["arc_color"].apply(
-                    lambda c: (
-                        [c[0], c[1], c[2], 140]
-                        if isinstance(c, (list, tuple)) and len(c) >= 3
-                        else c
-                    )
-                )
-            layers.append(
-                pdk.Layer(
-                    "ArcLayer",
-                    id="deficit_arcs",
-                    data=arc_df,
-                    get_source_position="[source_lon, source_lat]",
-                    get_target_position="[target_lon, target_lat]",
-                    get_source_color="arc_color",
-                    get_target_color="arc_target_color",
-                    get_width=1.5,
-                    get_tilt=10,
-                    pickable=False,
-                )
-            )
-        layers.append(
-            pdk.Layer(
-                "ColumnLayer",
-                id="candidate_sites",
-                data=candidates_df,
-                get_position="[source_lon, source_lat]",
-                get_elevation="elevation",
-                elevation_scale=1,
-                radius=450,
-                radius_units="meters",
-                disk_resolution=12,
-                get_fill_color="pillar_color",
-                extruded=True,
-                pickable=True,
-                auto_highlight=True,
-            )
-        )
-
-    if show_chargers and chargers_df is not None and not chargers_df.empty:
-        halo_df = chargers_df.copy()
-        if "color_halo" in halo_df.columns:
-            halo_df["color_halo"] = halo_df["color_halo"].apply(
-                lambda c: (
-                    [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                )
-            )
-        layers.append(
-            pdk.Layer(
-                "ScatterplotLayer",
-                id="charger_halo",
-                data=halo_df,
-                get_position="[lon, lat]",
-                filled=False,
-                stroked=True,
-                get_line_color="color_halo",
-                get_line_width=1.5,
-                line_width_units="pixels",
-                get_radius=1200,
-                radius_units="meters",
-                pickable=False,
-            )
-        )
-        layers.append(
-            pdk.Layer(
-                "ColumnLayer",
-                id="charger_core",
-                data=chargers_df,
-                get_position="[lon, lat]",
-                get_elevation=20,
-                elevation_scale=1,
-                radius=600,
-                radius_units="meters",
-                disk_resolution=12,
-                get_fill_color="color_core",
-                extruded=True,
-                pickable=True,
-                auto_highlight=True,
-            )
-        )
-
-    return layers
+        ).add_to(m)
+    return m
 
 
 def _bucket_points_for_lod(
@@ -334,7 +293,6 @@ def _bucket_points_for_lod(
     priority_col: str | None = None,
     focus_point: tuple[float, float] | None = None,
 ) -> tuple[pd.DataFrame, bool]:
-    """Spatially bucket large point tables for responsive LOD WebGL rendering."""
     if df is None or df.empty or len(df) <= max_rows:
         return df, False
 
@@ -369,7 +327,6 @@ def _build_all_points_density_df(
     show_chargers: bool,
     is_stress_mode: bool,
 ) -> pd.DataFrame:
-    """Build combined coordinate + weight DataFrame for HexagonLayer / HeatmapLayer views."""
     frames: list[pd.DataFrame] = []
     if show_candidates and candidates_df is not None and not candidates_df.empty:
         weight_col = (
@@ -404,7 +361,6 @@ def _build_all_points_density_df(
 def _filter_valid_arc_endpoints(
     df: pd.DataFrame, max_span_miles: float = MAX_ARC_SPAN_MILES
 ) -> pd.DataFrame:
-    """Filter candidate rows to finite, non-zero arc endpoints within max_span_miles."""
     required = {"source_lon", "source_lat", "target_lon", "target_lat"}
     if df is None or df.empty or not required.issubset(df.columns):
         return pd.DataFrame()
@@ -430,6 +386,22 @@ def _filter_valid_arc_endpoints(
     return df.loc[valid_mask].copy()
 
 
+def _project_layer_df(
+    df: pd.DataFrame,
+    allowlist: tuple[str, ...],
+    required_visual_columns: tuple[str, ...] = (),
+    layer_id: str = "",
+) -> pd.DataFrame:
+    missing_required = [col for col in required_visual_columns if col not in df.columns]
+    if missing_required:
+        layer_label = f" for layer '{layer_id}'" if layer_id else ""
+        raise ValueError(
+            f"Missing required visual columns{layer_label}: {', '.join(missing_required)}"
+        )
+    selected = [col for col in allowlist if col in df.columns]
+    return df[selected].copy()
+
+
 def _append_guarded_arc_layer(
     layers: list[pdk.Layer],
     candidates_df: pd.DataFrame,
@@ -440,7 +412,6 @@ def _append_guarded_arc_layer(
     top_n_arcs: int = DEFAULT_TOP_N_ARCS,
     is_stress_mode: bool = True,
 ) -> None:
-    """Append a guarded, top-N prioritized ArcLayer for valid candidate-to-charger corridors."""
     if not (
         show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty
     ):
@@ -491,11 +462,18 @@ def _append_guarded_arc_layer(
         for c, n in zip(arc_df["arc_color"], norm, strict=True)
     ]
 
+    arc_layer_df = _project_layer_df(
+        arc_df,
+        ARC_LAYER_COLUMNS,
+        required_visual_columns=ARC_LAYER_COLUMNS,
+        layer_id="charger_distance_arcs",
+    )
+
     layers.append(
         pdk.Layer(
             "ArcLayer",
             id="charger_distance_arcs",
-            data=arc_df,
+            data=arc_layer_df,
             get_source_position=["source_lon", "source_lat"],
             get_target_position=["target_lon", "target_lat"],
             get_source_color="arc_color",
@@ -509,7 +487,7 @@ def _append_guarded_arc_layer(
             auto_highlight=False,
         )
     )
-    lod_notes["arcs_rendered"] = len(arc_df)
+    lod_notes["arcs_rendered"] = len(arc_layer_df)
 
 
 def build_viewport_deck_layers(
@@ -530,7 +508,6 @@ def build_viewport_deck_layers(
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
-    """Build viewport-aware PyDeck layers with full-dataset density modes and safe WebGL guards."""
     layers: list[pdk.Layer] = []
     lod_notes: dict[str, Any] = {
         "candidates_rendered": 0,
@@ -544,31 +521,38 @@ def build_viewport_deck_layers(
         "mode": render_mode,
     }
 
-    if show_transmission and trans_df is not None and not trans_df.empty:
-        trans_render = trans_df.copy()
+    if show_transmission and not trans_df.empty:
+        trans_render = trans_df
         if zoom < 6.5 and not uncapped_all_points and "voltage" in trans_render.columns:
             backbone = trans_render[trans_render["voltage"] >= 230]
             if not backbone.empty:
                 trans_render = backbone
         if not uncapped_all_points and len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
-            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP].copy()
-        lod_notes["transmission_rendered"] = len(trans_render)
+            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP]
+        trans_layer_df = _project_layer_df(
+            trans_render,
+            TRANSMISSION_LAYER_COLUMNS,
+            required_visual_columns=TRANSMISSION_LAYER_COLUMNS,
+            layer_id="transmission_lines_layer",
+        )
+        lod_notes["transmission_rendered"] = len(trans_layer_df)
         layers.append(
             pdk.Layer(
                 "PathLayer",
                 id="transmission_lines_layer",
-                data=trans_render,
+                data=trans_layer_df,
                 get_path="path",
                 get_color="color",
                 width_units="pixels",
                 width_scale=1,
                 width_min_pixels=1.5,
                 width_max_pixels=5,
-                get_width="width" if "width" in trans_render.columns else 4,
+                get_width="width",
                 pickable=False,
             )
         )
 
+    # Full-dataset aggregated density views (ZERO rows dropped)
     if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
         density_df = _build_all_points_density_df(
             candidates_df=candidates_df,
@@ -577,12 +561,8 @@ def build_viewport_deck_layers(
             show_chargers=show_chargers,
             is_stress_mode=is_stress_mode,
         )
-        lod_notes["candidates_rendered"] = (
-            len(candidates_df) if show_candidates and candidates_df is not None else 0
-        )
-        lod_notes["chargers_rendered"] = (
-            len(chargers_df) if show_chargers and chargers_df is not None else 0
-        )
+        lod_notes["candidates_rendered"] = len(candidates_df) if show_candidates else 0
+        lod_notes["chargers_rendered"] = len(chargers_df) if show_chargers else 0
 
         if not density_df.empty:
             if render_mode == "HexagonLayer (All Points)":
@@ -631,6 +611,7 @@ def build_viewport_deck_layers(
         )
         return layers, lod_notes
 
+    # Point/Column views (bucketed LOD default or uncapped all points)
     if uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)":
         cand_render = candidates_df
         charger_render = chargers_df
@@ -642,9 +623,9 @@ def build_viewport_deck_layers(
             lon_col="source_lon",
             max_rows=LOD_CANDIDATE_RENDER_CAP,
             priority_col=(
-                "real_grid_stress"
-                if candidates_df is not None and "real_grid_stress" in candidates_df.columns
-                else None
+                "suitability_score"
+                if "suitability_score" in candidates_df.columns
+                else ("real_grid_stress" if "real_grid_stress" in candidates_df.columns else None)
             ),
             focus_point=focus_point,
         )
@@ -670,12 +651,24 @@ def build_viewport_deck_layers(
 
     if show_candidates and cand_render is not None and not cand_render.empty:
         lod_notes["candidates_rendered"] = len(cand_render)
-        if len(cand_render) > MAX_SAFE_ARCS:
+        ngs_mod = sys.modules.get("national_grid_simulator")
+        effective_max_safe_arcs = (
+            getattr(ngs_mod, "MAX_SAFE_ARCS", MAX_SAFE_ARCS)
+            if ngs_mod is not None
+            else MAX_SAFE_ARCS
+        )
+        if len(cand_render) > effective_max_safe_arcs:
+            cand_layer_df = _project_layer_df(
+                cand_render,
+                CANDIDATE_LAYER_COLUMNS,
+                required_visual_columns=CANDIDATE_SCATTER_REQUIRED_COLUMNS,
+                layer_id="candidate_sites",
+            )
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="candidate_sites",
-                    data=cand_render,
+                    data=cand_layer_df,
                     get_position=["source_lon", "source_lat"],
                     filled=True,
                     get_fill_color="pillar_color",
@@ -688,11 +681,17 @@ def build_viewport_deck_layers(
                 )
             )
         else:
+            cand_layer_df = _project_layer_df(
+                cand_render,
+                CANDIDATE_LAYER_COLUMNS,
+                required_visual_columns=CANDIDATE_COLUMN_REQUIRED_COLUMNS,
+                layer_id="candidate_sites",
+            )
             layers.append(
                 pdk.Layer(
                     "ColumnLayer",
                     id="candidate_sites",
-                    data=cand_render,
+                    data=cand_layer_df,
                     get_position=["source_lon", "source_lat"],
                     get_elevation="elevation",
                     elevation_scale=1,
@@ -710,20 +709,28 @@ def build_viewport_deck_layers(
 
     if show_chargers and charger_render is not None and not charger_render.empty:
         lod_notes["chargers_rendered"] = len(charger_render)
-        core_df = charger_render.copy()
-        if "color_core" in core_df.columns:
-            core_df["color_core"] = [
-                [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                for c in core_df["color_core"]
-            ]
+        core_df = _project_layer_df(
+            charger_render,
+            CHARGER_CORE_LAYER_COLUMNS,
+            required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
+            layer_id="charger_core",
+        )
+        core_df["color_core"] = [
+            [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            for c in core_df["color_core"]
+        ]
 
         if len(core_df) <= MAX_HALO_CHARGERS:
-            halo_df = charger_render.copy()
-            if "color_halo" in halo_df.columns:
-                halo_df["color_halo"] = [
-                    [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                    for c in halo_df["color_halo"]
-                ]
+            halo_df = _project_layer_df(
+                charger_render,
+                CHARGER_HALO_LAYER_COLUMNS,
+                required_visual_columns=CHARGER_HALO_LAYER_COLUMNS,
+                layer_id="charger_halo",
+            )
+            halo_df["color_halo"] = [
+                [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                for c in halo_df["color_halo"]
+            ]
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
@@ -765,247 +772,92 @@ def build_viewport_deck_layers(
     return layers, lod_notes
 
 
-def _build_selectable_site_options(
-    candidates_df: pd.DataFrame,
-    chargers_df: pd.DataFrame,
-) -> tuple[
-    list[str], dict[str, str], dict[str, tuple[str, dict[str, Any]]], dict[str, tuple[float, float]]
-]:
-    """Build synchronized keyboard-selection lookups for candidate sites and active hubs."""
-    option_ids: list[str] = []
-    labels: dict[str, str] = {}
-    records: dict[str, tuple[str, dict[str, Any]]] = {}
-    centers: dict[str, tuple[float, float]] = {}
-
-    if candidates_df is not None and not candidates_df.empty:
-        for idx, row in candidates_df.iterrows():
-            rec = row.to_dict()
-            opt_id = f"candidate:{idx}"
-            option_ids.append(opt_id)
-            labels[opt_id] = (
-                f"[Candidate] {rec.get('site_title', 'Site')} — {rec.get('status', '')}"
-            )
-            records[opt_id] = ("candidate", rec)
-            centers[opt_id] = (float(rec["source_lat"]), float(rec["source_lon"]))
-
-    if chargers_df is not None and not chargers_df.empty:
-        for idx, row in chargers_df.iterrows():
-            rec = row.to_dict()
-            opt_id = f"charger:{idx}"
-            option_ids.append(opt_id)
-            labels[opt_id] = (
-                f"[Active Hub] {rec.get('site_title', 'Hub')} "
-                f"({rec.get('ev_network', 'Unknown')}, {rec.get('ports_display', 'Unknown')} ports)"
-            )
-            records[opt_id] = ("charger", rec)
-            centers[opt_id] = (float(rec["lat"]), float(rec["lon"]))
-
-    return option_ids, labels, records, centers
+def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not map_selection or not getattr(map_selection, "selection", None):
+        return None, None
+    sel_objects = map_selection.selection.get("objects", {})
+    if sel_objects.get("candidate_sites"):
+        return sel_objects["candidate_sites"][0], "candidate"
+    if sel_objects.get("charger_core"):
+        return sel_objects["charger_core"][0], "charger"
+    if sel_objects.get("all_points_hexagon"):
+        return sel_objects["all_points_hexagon"][0], "hexagon"
+    return None, None
 
 
-def render_3d_telemetry_map(
-    active_polygon,
+def render_custom_boundary_selector(
     basemap_style: str,
-    is_stress_mode: bool,
-    layer_focus: str,
-    show_transmission: bool,
-    show_arcs: bool,
-    trans_df: pd.DataFrame,
-    candidates_df: pd.DataFrame,
-    chargers_df: pd.DataFrame,
-    iso_names_str: str,
-    context_key: str,
-    render_mode: str = "Bucketed LOD Columns (Fastest)",
-    hex_radius_m: int = 1800,
-    hex_elevation_scale: float = 8.0,
-    top_n_arcs: int = DEFAULT_TOP_N_ARCS,
-    uncapped_all_points: bool = False,
-    force_arcs: bool = False,
-    camera_pitch: int = 45,
-    camera_bearing: int = 0,
-    focus_point: tuple[float, float] | None = None,
-) -> tuple[Any, tuple[str, dict[str, Any]] | None]:
-    """Render 3D PyDeck telemetry map, keyboard navigation, legend, summary, and accessible table."""
-    render_heading("3D National Grid Telemetry Map", level=2, emoji="🌐")
-
-    bounds = active_polygon.bounds
-    default_zoom = compute_zoom_for_bounds(bounds)
-    centroid = active_polygon.centroid
-    default_lat = float(centroid.y)
-    default_lon = float(centroid.x)
-
-    view_lat, view_lon, view_zoom = render_map_navigation_controls(
-        key_prefix="nat_map_view",
-        default_lat=focus_point[0] if focus_point else default_lat,
-        default_lon=focus_point[1] if focus_point else default_lon,
-        default_zoom=10.5 if focus_point else default_zoom,
-        context_key=context_key,
-    )
-
-    show_candidates = layer_focus != "Existing EV Charging Hubs Only"
-    show_chargers = layer_focus != "Candidate Gas Station Retrofits Only"
-    effective_zoom = 10.5 if focus_point else view_zoom
-
-    active_layers, lod_notes = build_viewport_deck_layers(
-        trans_df=trans_df,
-        candidates_df=candidates_df,
-        chargers_df=chargers_df,
-        show_transmission=show_transmission,
-        show_arcs=show_arcs,
-        show_candidates=show_candidates,
-        show_chargers=show_chargers,
-        zoom=effective_zoom,
-        render_mode=render_mode,
-        is_stress_mode=is_stress_mode,
-        hex_radius_m=hex_radius_m,
-        hex_elevation_scale=hex_elevation_scale,
-        top_n_arcs=top_n_arcs,
-        uncapped_all_points=uncapped_all_points,
-        force_arcs=force_arcs,
-        focus_point=focus_point,
-    )
-
-    guard_bits: list[str] = []
-    if lod_notes["arcs_guarded"]:
-        guard_bits.append(f"ArcLayer auto-guarded above {MAX_SAFE_ARCS:,} candidates")
-    elif lod_notes["arcs_sampled"]:
-        guard_bits.append(f"ArcLayer showing top {lod_notes['arcs_sampled']:,} impact arcs")
-    if lod_notes["halos_guarded"]:
-        guard_bits.append(f"halos auto-guarded above {MAX_HALO_CHARGERS:,} hubs")
-    guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
-
-    cand_count = 0 if candidates_df is None else len(candidates_df)
-    charger_count = 0 if chargers_df is None else len(chargers_df)
-
-    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
-        st.caption(
-            f"{render_mode}: aggregating all "
-            f"{lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
-            f"({lod_notes['candidates_rendered']:,} candidates + "
-            f"{lod_notes['chargers_rendered']:,} hubs) with zero rows dropped{guard_suffix}."
+    map_center: list[float],
+    map_zoom: float,
+    active_polygon: Any = None,
+) -> Any:
+    """Render the single custom-boundary coordinate form + Folium draw map path."""
+    coord_form_fn = getattr(_a11y_controls, "render_coordinate_boundary_form", None)
+    if callable(coord_form_fn):
+        form_polygon = coord_form_fn(
+            state_key="drawn_polygon_geojson",
+            source_key="custom_boundary_source",
+            map_key_prefix="boundary_map_view",
         )
-    elif lod_notes["bucketed"]:
-        st.caption(
-            f"LOD view active: rendering {lod_notes['candidates_rendered']:,} of {cand_count:,} "
-            f"candidates and {lod_notes['chargers_rendered']:,} of {charger_count:,} "
-            f"hubs{guard_suffix}."
-        )
-    else:
-        st.caption(
-            f"Uncapped view active: rendering {lod_notes['candidates_rendered']:,} candidates and "
-            f"{lod_notes['chargers_rendered']:,} hubs{guard_suffix}."
-        )
-
-    view_state = pdk.ViewState(
-        latitude=focus_point[0] if focus_point else view_lat,
-        longitude=focus_point[1] if focus_point else view_lon,
-        zoom=effective_zoom,
-        pitch=camera_pitch,
-        bearing=camera_bearing,
-    )
-    if render_mode == "HexagonLayer (All Points)" and not lod_notes["arcs_rendered"]:
-        tooltip = {
-            "html": (
-                "<b>Aggregated Density Bin</b><br/>"
-                "Elevation Value: {elevationValue}<br/>"
-                "Color Value: {colorValue}"
-            ),
-            "style": get_pydeck_tooltip_style(),
-        }
-    else:
-        tooltip = {
-            "html": build_tooltip_html(include_iso_telemetry=True),
-            "style": get_pydeck_tooltip_style(),
-        }
-
-    deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, "light"),
-        "initial_view_state": view_state,
-        "layers": active_layers,
-        "tooltip": tooltip,
-    }
-    try:
-        deck = pdk.Deck(map_provider="carto", **deck_kwargs)
-    except TypeError:
-        deck = pdk.Deck(**deck_kwargs)
-
-    selection_event = st.pydeck_chart(
-        deck,
-        use_container_width=True,
-        on_select="rerun",
-        selection_mode="single-object",
-        key="national_map",
-    )
-
-    st.markdown(
-        build_map_legend_html(
-            is_stress_mode=is_stress_mode,
-            show_arcs=show_arcs and not lod_notes["arcs_guarded"],
-        ),
-        unsafe_allow_html=True,
-    )
-
-    summary_text = (
-        f"Governing jurisdiction: {iso_names_str}. "
-        f"Render mode: {render_mode}. "
-        f"Displaying {cand_count:,} candidate retrofit sites and {charger_count:,} active EV hubs "
-        f"in {'Grid Stress Index' if is_stress_mode else 'Distance to Nearest Fast Charger'} mode."
-    )
-    render_viz_summary(
-        "3D National Grid Telemetry Map Summary",
-        summary_text,
-        region_label="3D National Grid Telemetry Map Summary",
-    )
-
-    option_ids, labels, records, centers = _build_selectable_site_options(
-        candidates_df, chargers_df
-    )
-    keyboard_selected_record: tuple[str, dict[str, Any]] | None = None
-    if option_ids:
-        sync_selection_from_map(
-            state_prefix="nat_site",
-            selector_key="nat_keyboard_site_selector",
-            map_selected_id=None,
-            valid_ids=option_ids,
-        )
-        chosen_id = render_synced_selectbox(
-            label="Keyboard Site Inspector (Select a Candidate Site or Active Hub)",
-            options=option_ids,
-            format_func=lambda oid: labels.get(oid, str(oid)),
-            state_prefix="nat_site",
-            selector_key="nat_keyboard_site_selector",
-            placeholder="Search or choose a site to inspect...",
-            center_lookup=centers,
-            map_key_prefix="nat_map_view",
-            focus_min_zoom=10.0,
-        )
-        if chosen_id and chosen_id in records:
-            keyboard_selected_record = records[chosen_id]
-
-    if candidates_df is not None and not candidates_df.empty:
-        with st.expander("Accessible Candidate Sites Data Table", expanded=False):
-            render_accessible_table(
-                candidates_df,
-                caption="National Candidate Sites",
-                columns=[
-                    "site_title",
-                    "status",
-                    "site_iso_code",
-                    "dist_miles_str",
-                    "trans_dist_miles_str",
-                    "stress_display",
-                    "insight",
-                ],
-                column_labels={
-                    "site_title": "Site Name",
-                    "status": "Classification",
-                    "site_iso_code": "ISO",
-                    "dist_miles_str": "Nearest Charger (mi)",
-                    "trans_dist_miles_str": "Transmission (mi)",
-                    "stress_display": "Grid Stress Index",
-                    "insight": "Executive Insight",
-                },
-                key_prefix="nat_a11y_candidates",
+        if form_polygon is not None:
+            form_geojson = (
+                form_polygon
+                if isinstance(form_polygon, dict)
+                else getattr(form_polygon, "__geo_interface__", None)
             )
+            validated_form_polygon, form_validation_error = validate_custom_polygon(form_geojson)
+            if form_validation_error or validated_form_polygon is None:
+                st.warning(
+                    f"⚠️ Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
+                )
+                st.session_state.pop("drawn_polygon_geojson", None)
+                st.stop()
+            active_polygon = validated_form_polygon
 
-    return selection_event, keyboard_selected_record
+    saved_geojson = st.session_state.get("drawn_polygon_geojson")
+    validated_saved_polygon = None
+    saved_validation_error = None
+    if saved_geojson:
+        validated_saved_polygon, saved_validation_error = validate_custom_polygon(saved_geojson)
+
+    map_saved_geojson = (
+        validated_saved_polygon.__geo_interface__
+        if validated_saved_polygon is not None and not saved_validation_error
+        else None
+    )
+    m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=map_saved_geojson)
+    draw_map_key = f"interactive_map_{st.session_state['draw_reset_nonce']}"
+
+    draw_output = streamlit_folium.st_folium(
+        m,
+        width="100%",
+        height=400,
+        center=tuple(map_center),
+        zoom=map_zoom,
+        key=draw_map_key,
+    )
+    if draw_output and draw_output.get("last_active_drawing"):
+        geom_dict = draw_output["last_active_drawing"].get("geometry")
+        if geom_dict:
+            validated_polygon, validation_error = validate_custom_polygon(geom_dict)
+            if validation_error or validated_polygon is None:
+                st.warning(
+                    f"⚠️ Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
+                )
+                st.stop()
+            import json as _json
+
+            st.session_state["drawn_polygon_geojson"] = _json.loads(
+                _json.dumps(validated_polygon.__geo_interface__)
+            )
+            active_polygon = validated_polygon
+    elif saved_geojson and active_polygon is None:
+        if saved_validation_error or validated_saved_polygon is None:
+            st.warning(
+                f"⚠️ Invalid custom boundary: {saved_validation_error or 'Boundary validation failed.'}"
+            )
+            st.session_state.pop("drawn_polygon_geojson", None)
+            st.stop()
+        active_polygon = validated_saved_polygon
+
+    return active_polygon

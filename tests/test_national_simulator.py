@@ -67,7 +67,7 @@ def test_multi_iso_border_selection_binds_per_site_iso_and_load():
             return (72.0, True, "Live EIA-930 (MISO)")
         return (BASELINE_REGION_LOAD_PCT, False, f"Baseline Fallback ({iso_code})")
 
-    enriched, iso_loads, _label, _val = ngs.enrich_candidate_sites(
+    enriched, iso_loads, _label, _val, _warnings = ngs.enrich_candidate_sites(
         raw_df,
         is_stress_mode=True,
         load_fetcher=fake_fetcher,
@@ -122,7 +122,6 @@ def test_national_simulator_plain_language_and_label_consistency():
     assert "Kinetic Deficit Arcs" not in source
     assert "build_map_legend_html" in source
     assert "build_tooltip_html" in source
-    assert "calculate_capex" in source
     assert 'id="charger_core"' in source
 
 

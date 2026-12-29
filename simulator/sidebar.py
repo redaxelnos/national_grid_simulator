@@ -1,304 +1,472 @@
-"""Unconditional sidebar controls and telemetry status display for National Grid Simulator."""
+"""Unconditional sidebar spatial, rendering, overlay, equity, and ranking controls."""
 
 from __future__ import annotations
 
-import html
-from collections.abc import Callable
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
 import streamlit as st
 from shapely.geometry import box
 
-from a11y_helpers import render_heading
+from custom_sites import (
+    AUTO_GENERATE_SITE_NAME,
+    MAX_CUSTOM_UPLOAD_SITES,
+    SAMPLE_CUSTOM_SITES_CSV,
+    ValidationResult,
+    build_buffered_bounding_polygon,
+    compute_upload_fingerprint,
+    detect_column_mapping,
+    export_validation_issues_csv,
+    parse_uploaded_file,
+    serialize_custom_points_payload,
+    validate_custom_sites,
+)
 from grid_domain import (
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
     CONTROL_SHOW_ARCS,
     CONTROL_SHOW_TRANSMISSION,
+    CONTROL_UPLOAD_CUSTOM_SITES,
     ISO_FOOTPRINTS,
-    MODE_STRESS_INDEX,
+    SHARED_METHODOLOGY_SECTIONS,
     VISUAL_MODES,
-    get_or_fetch_iso_load,
 )
+from shortlist_utils import DEFAULT_WEIGHTS
 from simulator.data_access import (
-    DEFAULT_TOP_N_ARCS,
-    MAX_FORCED_ARCS,
-    MAX_SAFE_ARCS,
+    CONUS_BOUNDS,
+    HAS_TRACT_LOOKUP,
     _fetch_eia_cached,
     _get_secret,
     geocode_location,
+    is_lookup_disabled_by_env,
     probe_eia_endpoint,
 )
-from simulator.map_rendering import RENDER_MODES
-from tract_lookup import is_lookup_disabled_by_env
-
-LAYER_FOCUS_OPTIONS = [
-    "Comparative (Both Layers)",
-    "Candidate Gas Station Retrofits Only",
-    "Existing EV Charging Hubs Only",
-]
-BASEMAP_STYLES = ["Positron", "Voyager", "Dark Matter"]
+from simulator.map_rendering import (
+    DEFAULT_MAP_CENTER,
+    DEFAULT_MAP_ZOOM,
+    DEFAULT_TOP_N_ARCS,
+    MAX_ARC_SPAN_MILES,
+    MAX_FORCED_ARCS,
+    MAX_SAFE_ARCS,
+    RENDER_MODES,
+    clear_focus_state,
+    compute_zoom_for_bounds,
+)
 
 
 @dataclass
 class SidebarState:
+    """Resolved sidebar control values for a single render cycle."""
+
     input_mode: str
+    active_polygon: Any
     selected_iso_key: str | None
     selected_iso_info: dict[str, Any] | None
-    active_polygon: Any
+    custom_points_json: str | None
+    custom_validation_result: ValidationResult | None
+    custom_upload_filename: str | None
     map_center: list[float]
-    map_zoom: int
+    map_zoom: float
+    full_iso_mode: bool
+    render_mode: str
+    hex_radius_m: int
+    hex_elevation_scale: float
+    top_n_arcs: int
+    uncapped_all_points: bool
+    force_arcs: bool
     layer_focus: str
     show_transmission: bool
-    show_arcs: bool
     basemap_style: str
     visual_mode: str
-    is_stress_mode: bool
-    j40_filter: bool
     live_lookup_enabled: bool
-    camera_pitch: int = 45
-    camera_bearing: int = 0
-    full_iso_mode: bool = False
-    render_mode: str = "Bucketed LOD Columns (Fastest)"
-    hex_radius_m: int = 1800
-    hex_elevation_scale: float = 8.0
-    top_n_arcs: int = DEFAULT_TOP_N_ARCS
-    uncapped_all_points: bool = False
-    force_arcs: bool = False
+    j40_filter: bool
+    shortlist_weights: dict[str, float]
+    show_arcs: bool
+    camera_pitch: int
+    camera_bearing: int
 
 
-def reset_drawn_boundary(session_state) -> None:
-    """Clear only drawn interactive map state while preserving filters and map view."""
-    for key in list(session_state.keys()):
-        if str(key).startswith("interactive_map_"):
-            del session_state[key]
-    session_state["draw_map_reset_counter"] = (
-        int(session_state.get("draw_map_reset_counter", 0)) + 1
-    )
-
-
-def reset_drawn_boundary_state(session_state) -> None:
-    """Clear drawing-related session keys while preserving basemap and filter selections."""
+def reset_drawn_boundary_state(state: MutableMapping[str, Any]) -> None:
+    """Reset drawn polygon & search viewport state while preserving unrelated UI preferences."""
     drawing_exact_keys = {
         "drawn_boundary",
+        "drawn_polygon_geojson",
         "last_active_drawing",
         "active_drawn_polygon",
-        "drawn_polygon_geojson",
         "custom_boundary_geojson",
         "custom_boundary_source",
+        "custom_boundary_last_draw_json",
+        "active_scope_signature",
     }
-    for key in list(session_state.keys()):
+    for key in list(state.keys()):
         if str(key).startswith("interactive_map_") or key in drawing_exact_keys:
-            del session_state[key]
-    session_state["draw_reset_nonce"] = int(session_state.get("draw_reset_nonce", 0)) + 1
-    session_state["draw_map_reset_counter"] = (
-        int(session_state.get("draw_map_reset_counter", 0)) + 1
-    )
+            del state[key]
+    clear_focus_state(state)
+    state["draw_reset_nonce"] = int(state.get("draw_reset_nonce", 0)) + 1
+    state["draw_map_reset_counter"] = int(state.get("draw_map_reset_counter", 0)) + 1
 
 
-def render_sidebar() -> SidebarState:
-    """Render all sidebar controls unconditionally regardless of telemetry availability."""
-    render_heading("Spatial Boundary Tool", level=2, emoji="🎯", sidebar=True)
-    input_mode = st.sidebar.radio(
+reset_drawn_boundary = reset_drawn_boundary_state
+
+
+def render_sidebar(st_mod: Any = None) -> SidebarState:
+    """Render all sidebar controls unconditionally across live and fallback telemetry modes."""
+    s = st if st_mod is None else st_mod
+    s.session_state.setdefault("draw_map_center", list(DEFAULT_MAP_CENTER))
+    s.session_state.setdefault("draw_map_zoom", DEFAULT_MAP_ZOOM)
+    s.session_state.setdefault("draw_search_label", None)
+    s.session_state.setdefault("draw_reset_nonce", 0)
+
+    s.sidebar.header("🎯 Spatial Boundary Tool")
+    input_mode = s.sidebar.radio(
         "Selection Mode",
-        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY],
+        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY, CONTROL_UPLOAD_CUSTOM_SITES],
         key="selection_mode_radio",
     )
 
-    active_polygon = None
+    active_polygon: Any = None
     selected_iso_key: str | None = None
     selected_iso_info: dict[str, Any] | None = None
-    map_center = list(st.session_state.get("draw_map_center", [39.8283, -98.5795]))
-    map_zoom = int(st.session_state.get("draw_map_zoom", 4))
+    custom_points_json: str | None = None
+    custom_validation_result: ValidationResult | None = None
+    custom_upload_filename: str | None = None
+    map_center = list(DEFAULT_MAP_CENTER)
+    map_zoom: float = DEFAULT_MAP_ZOOM
 
     if input_mode == CONTROL_SELECT_REGION:
-        selected_iso_key = st.sidebar.selectbox(
-            "Select Regional Grid / ISO",
+        selected_iso_key = s.sidebar.selectbox(
+            "Select Regional Balancing Authority",
             list(ISO_FOOTPRINTS.keys()),
-            format_func=lambda key: ISO_FOOTPRINTS[key]["name"],
-            key="iso_region_selector",
+            format_func=lambda x: ISO_FOOTPRINTS[x]["name"],
         )
         selected_iso_info = ISO_FOOTPRINTS[selected_iso_key]
-        active_polygon = box(*selected_iso_info["bounds"])
+        if "polygon" in selected_iso_info and selected_iso_info["polygon"] is not None:
+            active_polygon = selected_iso_info["polygon"]
+        else:
+            active_polygon = box(*selected_iso_info["bounds"])
         map_center = list(selected_iso_info["center"])
         map_zoom = 6
-        st.sidebar.success(f"Scope locked to **{selected_iso_info['name']}**.")
-    else:
-        st.sidebar.markdown(
-            "Draw a polygon or rectangle on the map below, or use the "
-            "**Keyboard & Coordinate Boundary Input** form."
+        s.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
+    elif input_mode == CONTROL_CUSTOM_BOUNDARY:
+        s.sidebar.markdown(
+            "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
         )
-        search_query = st.sidebar.text_input(
-            "Jump to U.S. City, ZIP, or Address",
-            key="draw_location_search",
-            placeholder="e.g. Austin, TX or 78701",
-        )
-        if st.sidebar.button("Locate on Map", key="draw_locate_btn", use_container_width=True):
-            geocoded = geocode_location(search_query)
-            if geocoded:
-                st.session_state["draw_map_center"] = [geocoded["lat"], geocoded["lon"]]
-                st.session_state["draw_map_zoom"] = geocoded["zoom"]
-                st.session_state["draw_search_label"] = geocoded["label"]
-                map_center = [geocoded["lat"], geocoded["lon"]]
-                map_zoom = geocoded["zoom"]
+        with s.sidebar.form("location_search_form"):
+            location_query = s.text_input(
+                "Search Address, City, or ZIP",
+                placeholder="e.g., Pittsburgh, PA or 15206",
+            )
+            search_submitted = s.form_submit_button("🔍 Go to Location", width="stretch")
+
+        if search_submitted:
+            if not location_query.strip():
+                s.sidebar.warning("Enter an address, city, or ZIP code to search.")
             else:
-                st.sidebar.warning("Location not found. Try a U.S. city, ZIP code, or address.")
+                location_result = geocode_location(location_query)
+                if location_result:
+                    s.session_state["draw_map_center"] = [
+                        location_result["lat"],
+                        location_result["lon"],
+                    ]
+                    s.session_state["draw_map_zoom"] = location_result["zoom"]
+                    s.session_state["draw_search_label"] = location_result["label"]
+                else:
+                    s.sidebar.warning(
+                        "No matching U.S. location found. Try another address, city, or ZIP code."
+                    )
 
-        if st.sidebar.button(
-            "Reset / Clear Drawn Boundary",
-            key="reset_drawn_boundary_btn",
-            use_container_width=True,
-        ):
-            reset_drawn_boundary_state(st.session_state)
-            st.rerun()
+        if s.session_state.get("draw_search_label"):
+            s.sidebar.caption(f"📍 Centered on: {s.session_state['draw_search_label']}")
 
-    st.sidebar.markdown("---")
-    render_heading("Infrastructure Layer Focus", level=2, emoji="📊", sidebar=True)
-    layer_focus = st.sidebar.radio(
-        "Comparative View Mode",
-        LAYER_FOCUS_OPTIONS,
-        key="comparative_view_mode",
-        help="Compare candidate gas station retrofits against existing active EV fast-charging hubs.",
-    )
+        map_center = list(s.session_state["draw_map_center"])
+        map_zoom = s.session_state["draw_map_zoom"]
 
-    st.sidebar.markdown("---")
-    render_heading("Map Overlays", level=2, emoji="🗺️", sidebar=True)
-    show_transmission = st.sidebar.checkbox(
-        CONTROL_SHOW_TRANSMISSION,
-        value=True,
-        key="show_transmission",
-        help="Display high-voltage transmission corridors within the active boundary.",
-    )
-    basemap_style = st.sidebar.selectbox(
-        "Basemap Style",
-        BASEMAP_STYLES,
-        index=0,
-        key="basemap_style_selector",
-    )
+        if s.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
+            reset_drawn_boundary_state(s.session_state)
+            s.rerun()
+    else:
+        uploaded_file = s.sidebar.file_uploader(
+            "Upload Candidate Sites (CSV or GeoJSON)",
+            type=["csv", "geojson", "json"],
+            key="custom_sites_uploader",
+            help=(
+                f"Upload up to {MAX_CUSTOM_UPLOAD_SITES:,} candidate sites (max 10 MB). "
+                "Points are enriched read-only in PostGIS and never persisted."
+            ),
+        )
+        s.sidebar.download_button(
+            "⬇️ Download Sample CSV",
+            data=SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"),
+            file_name="sample_custom_sites.csv",
+            mime="text/csv",
+            key="download_sample_custom_sites_csv",
+            width="stretch",
+        )
 
-    st.sidebar.markdown("---")
-    render_heading("Visual Engine Modes", level=2, emoji="🕹️", sidebar=True)
-    visual_mode = st.sidebar.radio(
-        "3D Map Visualization Mode",
-        VISUAL_MODES,
-        key="visual_engine_mode",
-        help="Switch between distance to the nearest fast charger and the unified 0 to 100 Grid Stress Index.",
-    )
-    is_stress_mode = visual_mode == MODE_STRESS_INDEX
+        if uploaded_file is not None:
+            custom_upload_filename = uploaded_file.name
+            file_bytes = uploaded_file.getvalue()
+            parsed_upload = parse_uploaded_file(file_bytes, uploaded_file.name)
 
-    st.sidebar.markdown("---")
-    render_heading("Equity & Policy Filters", level=2, emoji="⚖️", sidebar=True)
-    j40_filter = st.sidebar.checkbox(
-        "Isolate Justice40 Disadvantaged Community Sites",
-        value=False,
-        key="j40_filter",
-        help="Filter candidate sites to verified Justice40 Disadvantaged Communities.",
-    )
-    show_arcs = st.sidebar.checkbox(
-        CONTROL_SHOW_ARCS,
-        value=True,
-        key="show_arcs",
-        help="Display connector arcs between candidate sites and their nearest fast-charging hub.",
-    )
-    camera_pitch = st.sidebar.slider(
-        "3D Camera Pitch",
-        min_value=0,
-        max_value=60,
-        value=45,
-        step=5,
-        key="camera_pitch",
-    )
-    camera_bearing = st.sidebar.slider(
-        "3D Camera Bearing",
-        min_value=-180,
-        max_value=180,
-        value=0,
-        step=10,
-        key="camera_bearing",
-    )
-    env_lookup_disabled = is_lookup_disabled_by_env()
-    live_lookup_enabled = st.sidebar.checkbox(
-        "Enable Live Census/ArcGIS Tract Lookup",
-        value=not env_lookup_disabled,
-        disabled=env_lookup_disabled,
-        key="live_tract_lookup_enabled",
-        help=(
-            "Resolve selected site coordinates on-demand via U.S. Census Geocoder / federal "
-            "TIGERweb ArcGIS REST against bundled CEJST v1.0 & IRS 30C tract tables."
-        ),
-    )
+            if parsed_upload.error:
+                s.sidebar.error(parsed_upload.error)
+            else:
+                upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
+                s.sidebar.caption(
+                    f"📄 **{uploaded_file.name}** ({parsed_upload.total_rows:,} rows)"
+                )
 
-    st.sidebar.markdown("---")
-    render_heading("Map Rendering Mode", level=2, emoji="🌐", sidebar=True)
-    full_iso_mode = st.sidebar.checkbox(
+                available_cols = list(parsed_upload.df.columns)
+                detected = detect_column_mapping(
+                    available_cols,
+                    preferred_lat=parsed_upload.preferred_lat_col,
+                    preferred_lon=parsed_upload.preferred_lon_col,
+                )
+
+                name_options = [AUTO_GENERATE_SITE_NAME, *available_cols]
+                default_name_idx = (
+                    name_options.index(detected["site_name"])
+                    if detected["site_name"] in name_options
+                    else 0
+                )
+                selected_name_col = s.sidebar.selectbox(
+                    "Site Name Column",
+                    name_options,
+                    index=default_name_idx,
+                    key=f"custom_site_name_col_{upload_fp}",
+                )
+
+                lat_idx = (
+                    available_cols.index(detected["lat"])
+                    if detected["lat"] in available_cols
+                    else 0
+                )
+                lon_idx = (
+                    available_cols.index(detected["lon"])
+                    if detected["lon"] in available_cols
+                    else (1 if len(available_cols) > 1 else 0)
+                )
+                lat_col_ui, lon_col_ui = s.sidebar.columns(2)
+                with lat_col_ui:
+                    selected_lat_col = s.selectbox(
+                        "Latitude Column",
+                        available_cols,
+                        index=lat_idx,
+                        key=f"custom_lat_col_{upload_fp}",
+                    )
+                with lon_col_ui:
+                    selected_lon_col = s.selectbox(
+                        "Longitude Column",
+                        available_cols,
+                        index=lon_idx,
+                        key=f"custom_lon_col_{upload_fp}",
+                    )
+
+                custom_validation_result = validate_custom_sites(
+                    parsed_upload,
+                    name_col=selected_name_col,
+                    lat_col=selected_lat_col,
+                    lon_col=selected_lon_col,
+                    max_sites=MAX_CUSTOM_UPLOAD_SITES,
+                    conus_bounds=CONUS_BOUNDS,
+                )
+
+                for warn_msg in custom_validation_result.warnings:
+                    s.sidebar.warning(warn_msg)
+
+                if custom_validation_result.valid_count > 0:
+                    if custom_validation_result.skipped_count > 0:
+                        s.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready · "
+                            f"{custom_validation_result.skipped_count:,} row(s) skipped"
+                        )
+                    else:
+                        s.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready"
+                        )
+                    active_polygon = build_buffered_bounding_polygon(
+                        custom_validation_result.valid_df,
+                        conus_bounds=CONUS_BOUNDS,
+                    )
+                    custom_points_json = serialize_custom_points_payload(
+                        custom_validation_result.valid_df
+                    )
+                    if active_polygon is not None:
+                        map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
+                        map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+                else:
+                    s.sidebar.error(
+                        f"0 valid continental U.S. sites found "
+                        f"({custom_validation_result.skipped_count:,} row(s) skipped). "
+                        "Adjust column mapping or inspect skipped rows below."
+                    )
+
+                if custom_validation_result.skipped_count > 0:
+                    with s.sidebar.expander(
+                        f"⚠️ View issues ({custom_validation_result.skipped_count:,} skipped)",
+                        expanded=False,
+                    ):
+                        s.dataframe(
+                            custom_validation_result.issues_df,
+                            hide_index=True,
+                            width="stretch",
+                        )
+                        s.download_button(
+                            "⬇️ Download Validation Report (CSV)",
+                            data=export_validation_issues_csv(custom_validation_result.issues_df),
+                            file_name="custom_sites_validation_issues.csv",
+                            mime="text/csv",
+                            key=f"download_custom_issues_{upload_fp}",
+                            width="stretch",
+                        )
+
+    full_iso_mode = s.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",
-        value=False,
-        key="full_iso_mode",
-        help="Fetch expanded regional ISO records (up to 50,000 rows) for ranking, filtering, and export.",
+        value=True,
+        help="Fetch all regional ISO records for ranking, filtering, and export.",
     )
-    render_mode = st.sidebar.radio(
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("🌐 Map Rendering Mode")
+    render_mode = s.sidebar.radio(
         "Layer Mode",
         RENDER_MODES,
         index=0,
-        key="render_mode",
         help="Bucketed LOD Columns preserves 3D gas station pillars, active hub markers, and impact arcs on load.",
     )
-    hex_radius_m = st.sidebar.slider(
+    hex_radius_m = s.sidebar.slider(
         "Hexagon Bin Radius (m)",
         min_value=350,
         max_value=5000,
         value=1800,
         step=150,
-        key="hex_radius_m",
     )
-    hex_elevation_scale = st.sidebar.slider(
+    hex_elevation_scale = s.sidebar.slider(
         "Hexagon Elevation Scale",
         min_value=1.0,
         max_value=25.0,
         value=8.0,
         step=1.0,
-        key="hex_elevation_scale",
     )
-    top_n_arcs = st.sidebar.slider(
+    top_n_arcs = s.sidebar.slider(
         "Top-N Impact Arcs",
         min_value=50,
         max_value=MAX_FORCED_ARCS,
         value=DEFAULT_TOP_N_ARCS,
         step=100,
-        key="top_n_arcs",
         help="Draws the highest-priority corridors first (up to feasible WebGL cap of 5,000).",
     )
-    uncapped_all_points = st.sidebar.checkbox(
+    uncapped_all_points = s.sidebar.checkbox(
         "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
         value=False,
-        key="uncapped_all_points",
         help="Pass every candidate site and hub directly to WebGL without bucketing.",
     )
-    force_arcs = st.sidebar.checkbox(
+    force_arcs = s.sidebar.checkbox(
         f"Force Arcs Above {MAX_SAFE_ARCS:,} Candidates",
         value=False,
-        key="force_arcs",
         help=f"Overrides the safe ArcLayer guard up to {MAX_FORCED_ARCS:,} top-impact arcs.",
     )
 
+    s.sidebar.markdown("---")
+    s.sidebar.header("📊 Infrastructure Layer Focus")
+    layer_focus = s.sidebar.radio(
+        "Comparative View Mode",
+        [
+            "Comparative (Both Layers)",
+            "Candidate Gas Station Retrofits Only",
+            "Existing EV Charging Hubs Only",
+        ],
+        key="comparative_view_mode",
+    )
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("🗺️ Map Overlays")
+    show_transmission = s.sidebar.checkbox(
+        CONTROL_SHOW_TRANSMISSION,
+        value=True,
+        key="show_transmission",
+    )
+    basemap_style = s.sidebar.selectbox(
+        "Basemap Style",
+        ["Positron", "Voyager", "Dark Matter"],
+        index=0,
+        key="basemap_style_selector",
+    )
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("🕹️ Visual Engine Modes")
+    visual_mode = s.sidebar.radio(
+        "3D Map Visualization Mode",
+        VISUAL_MODES,
+        key="visual_engine_mode",
+    )
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("⚖️ Equity & Policy Filters")
+    env_lookup_disabled = is_lookup_disabled_by_env() if HAS_TRACT_LOOKUP else True
+    live_lookup_enabled = s.sidebar.checkbox(
+        "Enable On-Demand Census/ArcGIS Tract Lookup",
+        value=not env_lookup_disabled,
+        disabled=env_lookup_disabled,
+    )
+    j40_filter = s.sidebar.checkbox(
+        "Isolate Justice40 Disadvantaged Community Sites",
+        value=False,
+        key="j40_filter",
+    )
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("🏆 Suitability Ranking Weights")
+    w_ev_desert = s.sidebar.slider(
+        "EV Desert Distance Weight", 0, 100, int(DEFAULT_WEIGHTS["ev_desert"]), step=5
+    )
+    w_grid_proximity = s.sidebar.slider(
+        "Grid Proximity & Low Stress Weight",
+        0,
+        100,
+        int(DEFAULT_WEIGHTS["grid_proximity"]),
+        step=5,
+    )
+    w_justice40 = s.sidebar.slider(
+        "Justice40 DAC Equity Weight", 0, 100, int(DEFAULT_WEIGHTS["justice40"]), step=5
+    )
+    shortlist_weights = {
+        "ev_desert": float(w_ev_desert),
+        "grid_proximity": float(w_grid_proximity),
+        "justice40": float(w_justice40),
+    }
+
+    s.sidebar.markdown("---")
+    s.sidebar.header("📐 Spatial Parameters")
+    show_arcs = s.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
+    camera_pitch = s.sidebar.slider("Camera Pitch", 30, 60, 52, step=1)
+    camera_bearing = s.sidebar.slider("Camera Rotation", -180, 180, -22, step=2)
+
+    with s.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
+        methodology_blocks: list[str] = []
+        for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
+            methodology_blocks.append(f"**{heading}**")
+            methodology_blocks.extend(f"* {b}" for b in bullets)
+        methodology_blocks.extend(
+            [
+                "**EV Desert Pillars, Hubs & Impact Arcs**",
+                "* Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
+                f"* Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
+            ]
+        )
+        s.markdown("\n\n".join(methodology_blocks))
+
     return SidebarState(
         input_mode=input_mode,
+        active_polygon=active_polygon,
         selected_iso_key=selected_iso_key,
         selected_iso_info=selected_iso_info,
-        active_polygon=active_polygon,
+        custom_points_json=custom_points_json,
+        custom_validation_result=custom_validation_result,
+        custom_upload_filename=custom_upload_filename,
         map_center=map_center,
         map_zoom=map_zoom,
-        layer_focus=layer_focus,
-        show_transmission=show_transmission,
-        show_arcs=show_arcs,
-        basemap_style=basemap_style,
-        visual_mode=visual_mode,
-        is_stress_mode=is_stress_mode,
-        j40_filter=j40_filter,
-        live_lookup_enabled=live_lookup_enabled,
-        camera_pitch=camera_pitch,
-        camera_bearing=camera_bearing,
         full_iso_mode=full_iso_mode,
         render_mode=render_mode,
         hex_radius_m=hex_radius_m,
@@ -306,20 +474,28 @@ def render_sidebar() -> SidebarState:
         top_n_arcs=top_n_arcs,
         uncapped_all_points=uncapped_all_points,
         force_arcs=force_arcs,
+        layer_focus=layer_focus,
+        show_transmission=show_transmission,
+        basemap_style=basemap_style,
+        visual_mode=visual_mode,
+        live_lookup_enabled=live_lookup_enabled,
+        j40_filter=j40_filter,
+        shortlist_weights=shortlist_weights,
+        show_arcs=show_arcs,
+        camera_pitch=camera_pitch,
+        camera_bearing=camera_bearing,
     )
 
 
 def render_sidebar_telemetry_status(
-    region_governing_isos: list[tuple[str, str]],
-    iso_loads: dict[str, tuple[float, bool, str]],
-    load_fetcher: Callable[[str], tuple[float, bool, str]],
-) -> tuple[float, bool, str]:
-    """Render sidebar balancing authority badges and return primary ISO load status."""
-    st.sidebar.markdown("---")
-    render_heading("Grid Telemetry Status", level=2, emoji="📡", sidebar=True)
-
-    primary_code = region_governing_isos[0][0] if region_governing_isos else "MISO"
-
+    primary_iso_code: str,
+    primary_load: float,
+    primary_is_live: bool,
+    primary_load_source: str,
+    st_mod: Any = None,
+) -> None:
+    """Render live or fallback EIA-930 telemetry badge and optional diagnostics in the sidebar."""
+    s = st if st_mod is None else st_mod
     show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {
         "1",
         "true",
@@ -327,56 +503,22 @@ def render_sidebar_telemetry_status(
         "on",
     }
     if show_eia_debug:
-        with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if st.button(
-                "🔄 Refresh EIA-930 Cache",
-                key="refresh_eia_cache_btn",
-                use_container_width=True,
-            ):
-                if hasattr(_fetch_eia_cached, "clear"):
-                    _fetch_eia_cached.clear()
-                st.rerun()
-            probe_res = probe_eia_endpoint(primary_code)
-            st.json(
-                {
-                    "respondent": probe_res["respondent"],
-                    "key_source": probe_res["key_source"],
-                    "key_present": probe_res["key_present"],
-                    "key_len": probe_res["key_len"],
-                    "http_status": probe_res["http_status"],
-                    "attempts": probe_res.get("attempts", 0),
-                    "row_count": probe_res["row_count"],
-                    "paired_periods": probe_res["paired_periods"],
-                    "latest_period": probe_res["latest_period"],
-                    "computed_load_pct": probe_res["computed_load_pct"],
-                    "error": probe_res["error"],
-                }
-            )
+        with s.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+            if s.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
+                _fetch_eia_cached.clear()
+                s.rerun()
+            probe_res = probe_eia_endpoint(primary_iso_code)
+            s.json(probe_res)
 
-    primary_load, primary_is_live, primary_source = get_or_fetch_iso_load(
-        iso_loads, primary_code, load_fetcher
-    )
-
-    badges = []
-    for code, name in region_governing_isos:
-        safe_name = html.escape(name)
-        safe_code = html.escape(code)
-        badges.append(f'<span class="iso-badge">{safe_name} (<code>{safe_code}</code>)</span>')
-    st.sidebar.markdown(" ".join(badges), unsafe_allow_html=True)
-
-    if primary_is_live:
-        st.sidebar.markdown(
-            f'<span class="live-badge">LIVE EIA-930 LOAD ({html.escape(primary_code)}): '
-            f"{primary_load:.1f}%</span>",
+    if not primary_is_live:
+        s.sidebar.markdown(
+            f"<span class='fallback-badge'>FALLBACK LOAD: {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
-        st.sidebar.caption(primary_source)
+        s.sidebar.caption(primary_load_source)
     else:
-        st.sidebar.markdown(
-            f'<span class="fallback-badge">FALLBACK LOAD ({html.escape(primary_code)}): '
-            f"{primary_load:.1f}%</span>",
+        s.sidebar.markdown(
+            f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
-        st.sidebar.caption(primary_source)
-
-    return primary_load, primary_is_live, primary_source
+        s.sidebar.caption(primary_load_source)

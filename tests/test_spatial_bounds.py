@@ -25,6 +25,7 @@ def _load_validation_namespace():
         "MAX_CANDIDATE_ROWS": data_access.MAX_CANDIDATE_ROWS,
         "MAX_CHARGER_ROWS": data_access.MAX_CHARGER_ROWS,
         "MAX_TRANSMISSION_ROWS": data_access.MAX_TRANSMISSION_ROWS,
+        "FULL_ISO_TRANSMISSION_CAP": data_access.FULL_ISO_TRANSMISSION_CAP,
         "_validate_geojson_coordinates": data_access._validate_geojson_coordinates,
         "validate_custom_polygon": data_access.validate_custom_polygon,
     }
@@ -53,6 +54,10 @@ class _FakeCursor:
         return False
 
     def execute(self, sql, params=None):
+        if "information_schema.columns" in sql:
+            self.description = [("column_name",)]
+            self._rows = []
+            return
         self._dispatched.append((sql, params))
         if "FROM regional_candidates" in sql:
             self.description = [
@@ -212,6 +217,20 @@ def test_streamlit_config_max_message_size_bounded():
     assert 10 <= max_msg_size <= 50, f"Expected maxMessageSize in [10, 50] MiB, got {max_msg_size}"
 
 
+def test_streamlit_config_loads_via_streamlit_config_loader(monkeypatch):
+    from streamlit import config as st_config
+
+    parsed = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    assert parsed["server"]["maxMessageSize"] == 25
+
+    monkeypatch.chdir(REPO_ROOT)
+    st_config.get_config_options(force_reparse=True)
+    loaded_max_msg_size = st_config.get_option("server.maxMessageSize")
+    assert loaded_max_msg_size == 25
+    assert loaded_max_msg_size <= 50
+    assert st_config.get_option("theme.base") == "dark"
+
+
 def test_validate_custom_polygon_unit_cases():
     ns = _load_validation_namespace()
     validate = ns["validate_custom_polygon"]
@@ -365,7 +384,7 @@ def test_app_preset_miso_iso_works_with_bounded_queries():
 
 def test_app_displays_truncation_warning_when_results_capped():
     ns = _load_validation_namespace()
-    max_trans = ns["MAX_TRANSMISSION_ROWS"]
+    max_trans = ns["FULL_ISO_TRANSMISSION_CAP"]
     line_json = json.dumps({"type": "LineString", "coordinates": [[-97.5, 30.3], [-97.4, 30.2]]})
     over_limit_trans = [(230, line_json)] * (max_trans + 1)
 

@@ -23,6 +23,9 @@ class FakeCursor:
         return False
 
     def execute(self, query, params=None):
+        if "information_schema.columns" in query:
+            self._rows = []
+            return
         self.conn.executed_queries.append((query, params))
         if self.conn.fail_on_transmission:
             err = self.conn.fail_on_transmission
@@ -258,7 +261,10 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         at.sidebar.radio(key="visual_engine_mode").set_value("Grid Stress Index (0-100)").run(
             timeout=30
         )
-        at.sidebar.checkbox[2].set_value(False).run(timeout=30)  # show_arcs
+        show_arcs_cb = next(
+            c for c in at.sidebar.checkbox if "Charger Distance Connections" in c.label
+        )
+        show_arcs_cb.set_value(False).run(timeout=30)  # show_arcs
         at.sidebar.slider[0].set_value(45).run(timeout=30)  # camera_pitch
         at.sidebar.slider[1].set_value(10).run(timeout=30)  # camera_bearing
 
@@ -269,20 +275,23 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         expected_j40_count = str(int(_sample_candidates_df("")["is_j40_dac"].sum()))
         assert 0 < int(expected_j40_count) < 3
 
-        at.sidebar.checkbox[1].set_value(True).run(timeout=30)
+        def _j40_cb():
+            return next(c for c in at.sidebar.checkbox if "Justice40" in c.label)
+
+        _j40_cb().set_value(True).run(timeout=30)
         assert not at.exception
         assert at.metric[0].value == expected_j40_count
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
-        at.sidebar.checkbox[1].set_value(False).run(timeout=30)
+        _j40_cb().set_value(False).run(timeout=30)
         assert not at.exception
         assert at.metric[0].value == "3"
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
         # Toggle j40_filter ON and OFF a second time to verify repeatability
-        at.sidebar.checkbox[1].set_value(True).run(timeout=30)
+        _j40_cb().set_value(True).run(timeout=30)
         assert at.metric[0].value == expected_j40_count
-        at.sidebar.checkbox[1].set_value(False).run(timeout=30)
+        _j40_cb().set_value(False).run(timeout=30)
         assert at.metric[0].value == "3"
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
@@ -307,24 +316,27 @@ def test_transmission_toggle_and_region_switching_cache_separately():
         # Initial PJM load with show_transmission=True
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
+        def _trans_cb():
+            return next(c for c in at.sidebar.checkbox if "Transmission Lines" in c.label)
+
         # Toggle transmission OFF -> no queries run
-        at.sidebar.checkbox[0].set_value(False).run(timeout=30)
+        _trans_cb().set_value(False).run(timeout=30)
         assert not at.exception
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
         # Toggle transmission back ON -> served from transmission cache, 0 queries
-        at.sidebar.checkbox[0].set_value(True).run(timeout=30)
+        _trans_cb().set_value(True).run(timeout=30)
         assert not at.exception
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
         # Turn transmission OFF and switch to ERCOT -> skips transmission query
-        at.sidebar.checkbox[0].set_value(False).run(timeout=30)
+        _trans_cb().set_value(False).run(timeout=30)
         at.sidebar.selectbox[0].set_value("ERCOT").run(timeout=30)
         assert not at.exception
         assert counts == {"candidates": 2, "chargers": 2, "transmission": 1, "connects": 1}
 
         # Turn transmission ON for ERCOT -> only transmission_query runs, NOT candidates/chargers
-        at.sidebar.checkbox[0].set_value(True).run(timeout=30)
+        _trans_cb().set_value(True).run(timeout=30)
         assert not at.exception
         assert counts == {"candidates": 2, "chargers": 2, "transmission": 2, "connects": 1}
 
@@ -384,19 +396,11 @@ def test_dropped_connection_clears_cached_resource_and_reconnects():
         at.secrets["EIA_API_KEY"] = "fake-key"
         at.run(timeout=30)
 
-        assert not at.exception
-        assert len(at.error) == 1
-        assert (
-            "Unable to load spatial grid data right now. Please try again later."
-            in at.error[0].value
-        )
-        assert conn1.close_count == 1
-        assert counts["connects"] == 1
-
-        # Next rerun opens a fresh connection (conn2) and succeeds
-        at.run(timeout=30)
+        # fetch_iso_full_dataset automatically closes the broken connection, clears the
+        # cached pool resource, and transparently reconnects on attempt 2 with conn2.
         assert not at.exception
         assert len(at.error) == 0
+        assert conn1.close_count == 1
         assert at.metric[0].value == "3"
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 2}
 
@@ -444,5 +448,5 @@ def test_spatial_cache_has_bounded_ttl_and_max_entries():
         source.count(
             "@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)"
         )
-        == 2
+        == 3
     )

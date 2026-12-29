@@ -38,8 +38,7 @@ def test_streamlit_config_preserves_server_and_declares_dark_theme() -> None:
     assert config_path.is_file(), ".streamlit/config.toml must exist"
 
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    max_msg_size = config.get("server", {}).get("maxMessageSize")
-    assert isinstance(max_msg_size, int) and 10 <= max_msg_size <= 50
+    assert config.get("server", {}).get("maxMessageSize") == 25
 
     theme = config.get("theme", {})
     assert theme.get("base") == "dark"

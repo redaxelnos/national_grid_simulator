@@ -279,7 +279,7 @@ def test_charger_click_populates_dossier_with_real_network() -> None:
     all_markdown = "\n".join(m.value for m in at.markdown)
     assert "Pittsburgh Supercharger" in all_markdown
     assert "`Tesla`" in all_markdown
-    assert "`8`" in all_markdown
+    assert "`8 DCFC ports`" in all_markdown
     assert "PJM Interconnection" in all_markdown
 
 
@@ -368,7 +368,7 @@ def test_pillar_elevations_are_clipped() -> None:
         return (70.0, False, "Baseline Fallback")
 
     for stress_mode in (True, False):
-        enriched, _, _, _ = ngs.enrich_candidate_sites(
+        enriched, _, _, _, _ = ngs.enrich_candidate_sites(
             sample_df,
             is_stress_mode=stress_mode,
             load_fetcher=fake_fetcher,

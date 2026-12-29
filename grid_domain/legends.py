@@ -45,73 +45,168 @@ def get_voltage_width(voltage_kv: float) -> float:
     return 2.0
 
 
-def build_map_legend_html(is_stress_mode: bool, show_arcs: bool = True) -> str:
+def build_map_legend_html(
+    is_stress_mode: bool,
+    show_arcs: bool = True,
+    show_candidates: bool = True,
+    show_chargers: bool = True,
+    show_transmission: bool = True,
+    render_mode: str = "Bucketed LOD Columns (Fastest)",
+) -> str:
     """Build an accessible persistent HTML map legend shared by both simulators.
 
     Always pairs color swatches and line thicknesses with explicit text labels.
     Uses rem typography for WCAG zoom compatibility.
     """
-    if is_stress_mode:
-        pillar_heading = "Candidate Sites — Grid Stress Index (0-100)"
-        pillar_items = [
-            (
-                HEX_CRITICAL,
-                "Critical Transmission Constraint (&gt;= 80 — Tall column; utility Make-Ready required)",
-            ),
-            (HEX_MODERATE, "Moderate Upgrade Needed (65\u201379 — Medium column)"),
-            (HEX_PRIME, "Prime Interconnection (&lt; 65 — Short column)"),
-        ]
-    else:
-        pillar_heading = "Candidate Sites — Distance to Nearest Fast Charger"
-        pillar_items = [
-            (HEX_CRITICAL, "EV Charging Desert (&gt;= 2.00 mi — Tall column)"),
-            (HEX_MODERATE, "Moderate Distance Gap (1.00\u20131.99 mi — Medium column)"),
-            (HEX_PRIME, "Well-Served (&lt; 1.00 mi — Short column)"),
-        ]
-
-    pillar_html = "".join(
-        "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
-        f"<span style='display:inline-block;width:0.875rem;height:0.875rem;background:{hex_c};"
-        "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
-        f"<span>{label}</span></div>"
-        for hex_c, label in pillar_items
-    )
+    is_hex_mode = render_mode == "HexagonLayer (All Points)"
+    is_heat_mode = render_mode == "HeatmapLayer (All Points)"
+    is_density_mode = is_hex_mode or is_heat_mode
 
     arc_row = ""
-    if show_arcs:
+    if show_arcs and show_candidates:
         arc_row = (
             "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
-            f"<span style='display:inline-block;width:1.75rem;height:0.2rem;"
+            "<span style='display:inline-block;width:1.75rem;height:0.2rem;"
             f"background:linear-gradient(90deg,{HEX_CRITICAL},{HEX_ACTIVE_HUB});"
             "border-radius:0.15rem;flex-shrink:0;'></span>"
             "<span>Charger Distance Connection (candidate site to nearest active hub)</span></div>"
         )
 
+    sections: list[str] = []
+    title_parts: list[str] = []
+
+    if is_density_mode:
+        if show_candidates or show_chargers:
+            if show_candidates and show_chargers:
+                scope_label = "Candidate Sites + Active Fast-Charging Hubs"
+            elif show_candidates:
+                scope_label = "Candidate Sites Only"
+            else:
+                scope_label = "Active Fast-Charging Hubs Only"
+
+            weight_label = (
+                "Grid Stress Index weight"
+                if is_stress_mode
+                else "Nearest Fast Charger distance weight"
+            )
+            gradient_swatch = (
+                "<span style='display:inline-block;width:2rem;height:0.875rem;"
+                f"background:linear-gradient(90deg,{HEX_PRIME},{HEX_MODERATE},{HEX_CRITICAL});"
+                "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
+            )
+
+            if is_hex_mode:
+                title_parts.append("3D Hexagon Density")
+                sections.append(
+                    "<div>"
+                    "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>"
+                    f"Aggregated Hexagon Bins — {scope_label}</div>"
+                    "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+                    f"{gradient_swatch}"
+                    f"<span>Low to High bin density ({weight_label}; height = elevationValue, color = colorValue)</span>"
+                    "</div>"
+                    "<div style='color:#9fb1c4;margin:0.25rem 0;'>"
+                    "Click a hexagon bin and use <b>Zoom to Bin</b> to inspect individual clickable stations."
+                    "</div>"
+                    f"{arc_row}"
+                    "</div>"
+                )
+            else:
+                title_parts.append("Spatial Heatmap Density")
+                sections.append(
+                    "<div>"
+                    "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>"
+                    f"Continuous Spatial Heatmap — {scope_label}</div>"
+                    "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+                    f"{gradient_swatch}"
+                    f"<span>Cool to Warm intensity ({weight_label}; brighter zones indicate higher spatial concentration)</span>"
+                    "</div>"
+                    f"{arc_row}"
+                    "</div>"
+                )
+    else:
+        if show_candidates:
+            title_parts.append("Status Tiers")
+            if is_stress_mode:
+                pillar_heading = "Candidate Sites — Grid Stress Index (0-100)"
+                pillar_items = [
+                    (
+                        HEX_CRITICAL,
+                        "Critical Transmission Constraint (&gt;= 80 — Tall column; utility Make-Ready required)",
+                    ),
+                    (HEX_MODERATE, "Moderate Upgrade Needed (65\u201379 — Medium column)"),
+                    (HEX_PRIME, "Prime Interconnection (&lt; 65 — Short column)"),
+                ]
+            else:
+                pillar_heading = "Candidate Sites — Distance to Nearest Fast Charger"
+                pillar_items = [
+                    (HEX_CRITICAL, "EV Charging Desert (&gt;= 2.00 mi — Tall column)"),
+                    (HEX_MODERATE, "Moderate Distance Gap (1.00\u20131.99 mi — Medium column)"),
+                    (HEX_PRIME, "Well-Served (&lt; 1.00 mi — Short column)"),
+                ]
+
+            pillar_html = "".join(
+                "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+                f"<span style='display:inline-block;width:0.875rem;height:0.875rem;background:{hex_c};"
+                "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
+                f"<span>{label}</span></div>"
+                for hex_c, label in pillar_items
+            )
+            candidate_arc_row = arc_row if not show_chargers else ""
+            sections.append(
+                "<div>"
+                f"<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>{pillar_heading}</div>"
+                f"{pillar_html}"
+                f"{candidate_arc_row}"
+                "</div>"
+            )
+
+        if show_chargers:
+            title_parts.append("Active Fast-Charging Hubs")
+            sections.append(
+                "<div>"
+                "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Active Fast-Charging Hubs</div>"
+                "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+                f"<span style='display:inline-block;width:1rem;height:1rem;border:2px solid {HEX_ACTIVE_HUB};border-radius:50%;flex-shrink:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;'>"
+                f"<span style='display:block;width:0.375rem;height:0.375rem;background:{HEX_ACTIVE_HUB};border-radius:50%;'></span>"
+                "</span>"
+                "<span>Active DC Fast-Charging Hub (flat green marker + coverage ring)</span>"
+                "</div>"
+                f"{arc_row}"
+                "</div>"
+            )
+
+    if show_transmission:
+        title_parts.append("Transmission Voltages")
+        sections.append(
+            "<div>"
+            "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Transmission Line Voltages (Line Width)</div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.44rem;background:{HEX_CRITICAL};border-radius:0.15rem;flex-shrink:0;'></span><span>&gt;= 500 kV (thick line)</span></div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.28rem;background:{HEX_MODERATE};border-radius:0.15rem;flex-shrink:0;'></span><span>230\u2013499 kV (medium line)</span></div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.16rem;background:{HEX_PRIME};border-radius:0.15rem;flex-shrink:0;'></span><span>&lt; 230 kV (thin line)</span></div>"
+            "</div>"
+        )
+
+    if len(title_parts) > 1:
+        legend_title = f"Map Legend — {', '.join(title_parts[:-1])} &amp; {title_parts[-1]}"
+    elif title_parts:
+        legend_title = f"Map Legend — {title_parts[0]}"
+    else:
+        legend_title = "Map Legend"
+
+    if sections:
+        body_html = (
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:0.875rem;">'
+            + "".join(sections)
+            + "</div>"
+        )
+    else:
+        body_html = "<div style='color:#9fb1c4;'>No map layers are currently active.</div>"
+
     return f"""
 <div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #30363d;border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
-  <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.02em;">Map Legend — Status Tiers, Active Fast-Charging Hubs &amp; Transmission Voltages</div>
-  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:0.875rem;">
-    <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">{pillar_heading}</div>
-      {pillar_html}
-    </div>
-    <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Active Fast-Charging Hubs</div>
-      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;">
-        <span style="display:inline-block;width:1rem;height:1rem;border:2px solid {HEX_ACTIVE_HUB};border-radius:50%;flex-shrink:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;">
-          <span style="display:block;width:0.375rem;height:0.375rem;background:{HEX_ACTIVE_HUB};border-radius:50%;"></span>
-        </span>
-        <span>Active DC Fast-Charging Hub (flat green marker + coverage ring)</span>
-      </div>
-      {arc_row}
-    </div>
-    <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Transmission Line Voltages (Line Width)</div>
-      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.75rem;height:0.44rem;background:{HEX_CRITICAL};border-radius:0.15rem;flex-shrink:0;"></span><span>&gt;= 500 kV (thick line)</span></div>
-      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.75rem;height:0.28rem;background:{HEX_MODERATE};border-radius:0.15rem;flex-shrink:0;"></span><span>230\u2013499 kV (medium line)</span></div>
-      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.75rem;height:0.16rem;background:{HEX_PRIME};border-radius:0.15rem;flex-shrink:0;"></span><span>&lt; 230 kV (thin line)</span></div>
-    </div>
-  </div>
+  <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.02em;">{legend_title}</div>
+  {body_html}
 </div>
 """.strip()
 

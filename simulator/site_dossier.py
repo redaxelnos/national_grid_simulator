@@ -1,4 +1,4 @@
-"""Site dossier, CAPEX & payback estimator, and ranked shortlist export views."""
+"""Site Due Diligence Dossier catalog, keyboard selector, and accessible companion table."""
 
 from __future__ import annotations
 
@@ -8,380 +8,199 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from a11y_helpers import render_heading
-from grid_domain import (
-    ARCHITECTURES,
-    POWER_OPTIONS,
-    calculate_capex,
-    get_or_fetch_iso_load,
-)
-from shortlist_utils import (
-    DEFAULT_WEIGHTS,
-    compute_suitability_scores,
-    export_shortlist_csv,
-    export_shortlist_geojson,
-)
+from a11y_helpers import render_accessible_table, render_heading
+from grid_domain import render_site_dossier
 from simulator.data_access import (
-    DEFAULT_MONTHLY_OM_PER_PORT,
-    calculate_national_section_30c_credit,
-    calculate_payback_metrics,
-    estimate_national_site_defaults,
-    format_load_display,
-    format_miles,
-    format_ports_display,
-    get_iso_for_point,
+    HAS_TRACT_LOOKUP,
+    _safe_float,
+    format_30c_status,
+    format_j40_status,
     normalize_text_field,
     verify_site_tract,
 )
-from tract_lookup import format_30c_status, format_j40_status
+from simulator.map_rendering import clear_focus_state
+
+try:
+    import a11y_controls as _a11y_controls
+except ImportError:
+    _a11y_controls = None
 
 
-def parse_map_selection(selection_event: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Extract a clicked candidate site or active charger hub from a PyDeck selection event."""
-    if selection_event is None:
-        return None, None
-    selection = (
-        selection_event.get("selection")
-        if isinstance(selection_event, dict)
-        else getattr(selection_event, "selection", None)
-    )
-    if not isinstance(selection, dict):
-        return None, None
+def build_site_catalog(
+    ranked_df: pd.DataFrame,
+    chargers_df: pd.DataFrame,
+) -> tuple[
+    dict[str, tuple[dict[str, Any], str]],
+    dict[str, str],
+    dict[str, tuple[float, float]],
+]:
+    """Build a unified catalog of candidate sites and active EV hubs for keyboard selection."""
+    site_catalog: dict[str, tuple[dict[str, Any], str]] = {}
+    site_labels: dict[str, str] = {}
+    site_centers: dict[str, tuple[float, float]] = {}
 
-    objects = selection.get("objects")
-    if not isinstance(objects, dict):
-        return None, None
+    if not ranked_df.empty:
+        for idx, row in ranked_df.iterrows():
+            row_dict = row.to_dict()
+            s_title = normalize_text_field(
+                row_dict.get("site_title") or row_dict.get("site_name"),
+                f"Candidate Site #{idx}",
+            )
+            s_lat = _safe_float(row_dict.get("source_lat"), 0.0)
+            s_lon = _safe_float(row_dict.get("source_lon"), 0.0)
+            status_txt = normalize_text_field(row_dict.get("status"), "Candidate")
+            site_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
+            if site_id not in site_catalog:
+                site_catalog[site_id] = (row_dict, "candidate")
+                site_labels[site_id] = f"{s_title} — {status_txt}"
+                site_centers[site_id] = (s_lat, s_lon)
 
-    candidate_hits = objects.get("candidate_sites") or []
-    if candidate_hits:
-        return candidate_hits[0], "candidate"
+    if not chargers_df.empty:
+        for idx, row in chargers_df.iterrows():
+            row_dict = row.to_dict()
+            c_title = normalize_text_field(
+                row_dict.get("site_title") or row_dict.get("station_name"),
+                f"Active Hub #{idx}",
+            )
+            c_lat = _safe_float(row_dict.get("lat"), 0.0)
+            c_lon = _safe_float(row_dict.get("lon"), 0.0)
+            net_txt = normalize_text_field(row_dict.get("ev_network"), "Unspecified Network")
+            ports_txt = normalize_text_field(row_dict.get("ports_display"), "Active Hub")
+            site_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
+            if site_id not in site_catalog:
+                site_catalog[site_id] = (row_dict, "charger")
+                site_labels[site_id] = f"{c_title} — {net_txt} ({ports_txt})"
+                site_centers[site_id] = (c_lat, c_lon)
 
-    charger_hits = objects.get("charger_core") or []
-    if charger_hits:
-        return charger_hits[0], "charger"
-
-    hexagon_hits = objects.get("all_points_hexagon") or []
-    if hexagon_hits:
-        return hexagon_hits[0], "hexagon"
-
-    return None, None
+    return site_catalog, site_labels, site_centers
 
 
-def render_site_dossier(
-    clicked_site: dict[str, Any] | None,
-    clicked_type: str | None,
-    iso_loads: dict[str, tuple[float, bool, str]],
+def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
+    """Render an accessible semantic HTML companion table for screen readers."""
+    if ranked_df.empty:
+        return
+    with st.expander("♿ Accessible Site Summary Table (Screen-Reader View)", expanded=False):
+        render_accessible_table(
+            ranked_df,
+            caption="National Candidate Sites",
+            columns=["site_title", "status", "insight"],
+            column_labels={
+                "site_title": "Site Name",
+                "status": "Classification",
+                "insight": "Executive Insight",
+            },
+            key_prefix="national_a11y_candidates",
+        )
+
+
+def render_dossier_section(
+    *,
+    selected_site: dict[str, Any] | None,
+    site_type: str | None,
+    table_selection: Any,
+    ranked_df: pd.DataFrame,
+    chargers_df: pd.DataFrame,
+    focus_point: tuple[float, float] | None,
+    centroid: Any,
+    dynamic_zoom: float,
+    tract_table_available: bool,
     live_lookup_enabled: bool,
+    summary_iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]],
-    capex_live_region=None,
+    st_mod: Any = None,
 ) -> None:
-    """Render the interactive site dossier and Dynamic CAPEX & Payback Calculator."""
-    render_heading("Site Dossier & Economics", level=2, emoji="📋")
+    """Render the Site Due Diligence Dossier and synchronized keyboard selector."""
+    s = st if st_mod is None else st_mod
+    s.markdown("---")
+    dossier_title_col, dossier_selector_col = s.columns([1.4, 2.0])
+    with dossier_title_col:
+        render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
 
-    if not clicked_site or not clicked_type:
-        st.info(
-            "Select any candidate pillar, hexagon bin, or active EV hub on the 3D map (or use the "
-            "**Keyboard Site Inspector** above) to open its site dossier and CAPEX estimator."
+    site_catalog, site_labels, site_centers = build_site_catalog(ranked_df, chargers_df)
+
+    if selected_site is None and table_selection and getattr(table_selection, "selection", None):
+        rows = table_selection.selection.get("rows", [])
+        if rows and 0 <= rows[0] < len(ranked_df):
+            selected_site = ranked_df.iloc[rows[0]].to_dict()
+            site_type = "candidate"
+
+    pointer_selected_id: str | None = None
+    if selected_site is not None and site_type in {"candidate", "charger"}:
+        p_title = normalize_text_field(
+            selected_site.get("site_title")
+            or selected_site.get("site_name")
+            or selected_site.get("station_name"),
+            "",
         )
-        return
+        p_lat = _safe_float(selected_site.get("source_lat", selected_site.get("lat")), 0.0)
+        p_lon = _safe_float(selected_site.get("source_lon", selected_site.get("lon")), 0.0)
+        candidate_id = f"{site_type}:{p_title}:{p_lat:.5f}:{p_lon:.5f}"
+        if candidate_id in site_catalog:
+            pointer_selected_id = candidate_id
 
-    focus_point = st.session_state.get("lod_focus_point")
-    if clicked_type == "hexagon":
-        pos = clicked_site.get("position") or [0.0, 0.0]
-        h_lon, h_lat = float(pos[0]), float(pos[1])
-        h_count = len(clicked_site.get("points") or [])
-        z_col1, z_col2 = st.columns([1, 4])
-        with z_col1:
-            if st.button("🔎 Zoom to Bin", key="dossier_zoom_bin_btn", use_container_width=True):
-                st.session_state["lod_focus_point"] = (h_lat, h_lon)
-                st.rerun()
-        with z_col2:
-            if focus_point and st.button("🌐 Reset ISO View", key="dossier_reset_iso_bin_btn"):
-                st.session_state.pop("lod_focus_point", None)
-                st.rerun()
-        render_heading(f"Aggregated Hexagon Bin ({h_count:,} points)", level=3, emoji="⬡")
-        st.markdown(
-            f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to "
-            "individual clickable stations and local arcs."
+    sync_map_fn = getattr(_a11y_controls, "sync_selection_from_map", None)
+    synced_select_fn = getattr(_a11y_controls, "render_synced_selectbox", None)
+    focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
+
+    if callable(sync_map_fn) and site_catalog:
+        sync_map_fn(
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            map_selected_id=pointer_selected_id,
+            valid_ids=site_catalog.keys(),
         )
-        return
 
-    focus_lat = float(clicked_site.get("source_lat", clicked_site.get("lat", 0.0)))
-    focus_lon = float(clicked_site.get("source_lon", clicked_site.get("lon", 0.0)))
-    z_col1, z_col2 = st.columns([1, 4])
-    with z_col1:
-        if st.button("🔎 Zoom to Detail", key="dossier_zoom_detail_btn", use_container_width=True):
-            st.session_state["lod_focus_point"] = (focus_lat, focus_lon)
-            st.rerun()
-    with z_col2:
-        if focus_point and st.button("🌐 Reset ISO View", key="dossier_reset_iso_btn"):
-            st.session_state.pop("lod_focus_point", None)
-            st.rerun()
-
-    if clicked_type == "charger":
-        station_name = normalize_text_field(
-            clicked_site.get("site_title") or clicked_site.get("station_name"),
-            default="Active EV Hub",
-        )
-        ev_network = normalize_text_field(clicked_site.get("ev_network"), default="Unknown")
-        ports_str = format_ports_display(clicked_site.get("ports"))
-        lon = float(clicked_site.get("lon", 0.0))
-        lat = float(clicked_site.get("lat", 0.0))
-        iso_code, iso_name = get_iso_for_point(lon, lat)[0]
-        load_pct, is_live, _ = get_or_fetch_iso_load(iso_loads, iso_code, load_fetcher)
-
-        render_heading(f"Active EV Hub: {station_name}", level=3, emoji="⚡")
-        st.markdown(
-            f"- **Operational Status:** Verified active load profile\n"
-            f"- **Charging Network:** `{ev_network}`\n"
-            f"- **Fast-Charging Ports:** `{ports_str}`\n"
-            f"- **Governing Balancing Authority:** {iso_name} (`{iso_code}`)\n"
-            f"- **Regional Grid Load:** {format_load_display(load_pct, is_live, iso_code)}"
-        )
-        return
-
-    site_title = normalize_text_field(
-        clicked_site.get("site_title") or clicked_site.get("site_name"),
-        default="Candidate Retrofit Site",
-    )
-    source_lon = float(clicked_site.get("source_lon", 0.0))
-    source_lat = float(clicked_site.get("source_lat", 0.0))
-    iso_code = clicked_site.get("site_iso_code")
-    iso_name = clicked_site.get("site_iso_name")
-    if not iso_code or not iso_name:
-        iso_code, iso_name = get_iso_for_point(source_lon, source_lat)[0]
-
-    load_pct, is_live, _ = get_or_fetch_iso_load(iso_loads, iso_code, load_fetcher)
-    dist_miles = clicked_site.get("dist_miles", 2.0)
-    trans_dist_miles = clicked_site.get("trans_dist_miles", 1.0)
-    stress_score = float(clicked_site.get("real_grid_stress", 50.0))
-    is_j40_dac = bool(clicked_site.get("is_j40_dac", False))
-    j40_status = clicked_site.get("j40_status", "Unverified")
-    section_30c_status = clicked_site.get("section_30c_status", "Unverified")
-
-    if live_lookup_enabled and not is_j40_dac and "Unverified" in str(j40_status):
-        tract_res = verify_site_tract(source_lat, source_lon, enabled=True)
-        if tract_res.verified:
-            is_j40_dac = bool(tract_res.is_j40_dac)
-            j40_status = format_j40_status(tract_res)
-            section_30c_status = format_30c_status(tract_res)
-
-    nearest_name = normalize_text_field(
-        clicked_site.get("nearest_charger"), default="Unknown Charger"
-    )
-    t_lat = clicked_site.get("target_lat")
-    t_lon = clicked_site.get("target_lon")
-
-    render_heading(f"Candidate Retrofit Site: {site_title}", level=3, emoji="⛽")
-    st.markdown(
-        f"- **Classification:** {clicked_site.get('status', 'Candidate Site')}\n"
-        f"- **Governing Balancing Authority:** {iso_name} (`{iso_code}`)\n"
-        f"- **Regional Grid Load:** {format_load_display(load_pct, is_live, iso_code)}\n"
-        f"- **Nearest Fast Charger:** `{nearest_name}` ({format_miles(dist_miles)} miles)\n"
-        f"- **Distance to Transmission Corridor:** {format_miles(trans_dist_miles)} miles\n"
-        f"- **Justice40 DAC Status:** {j40_status}\n"
-        f"- **Section 30C Eligibility:** {section_30c_status}"
-    )
-    if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
-        st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
-
-    st.markdown("#### 💰 Dynamic CAPEX & Payback Calculator")
-    defaults = estimate_national_site_defaults(dist_miles=dist_miles, iso_code=iso_code)
-    site_key_slug = f"{iso_code}_{round(source_lat, 4)}_{round(source_lon, 4)}"
-
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        ports = int(
-            st.number_input(
-                "DC Fast-Charging Ports",
-                min_value=2,
-                max_value=24,
-                value=4,
-                step=2,
-                key=f"capex_ports_{site_key_slug}",
+    keyboard_selected_id: str | None = None
+    with dossier_selector_col:
+        if callable(synced_select_fn) and site_catalog:
+            keyboard_selected_id = synced_select_fn(
+                label="Site Selector (Keyboard & Screen Reader Alternative)",
+                options=list(site_catalog.keys()),
+                format_func=lambda sid: site_labels.get(sid, str(sid)),
+                state_prefix="national_site",
+                selector_key="nat_keyboard_site_selector",
+                placeholder="Select a candidate site or active EV hub...",
+                help_text="Keyboard-accessible alternative to clicking 3D map markers.",
+                center_lookup=site_centers,
+                map_key_prefix="national_map_view",
+                focus_min_zoom=10.5,
             )
-        )
-        power_choice = st.selectbox(
-            "Charger Power Tier (kW)",
-            POWER_OPTIONS,
-            index=0,
-            key=f"capex_power_{site_key_slug}",
-        )
-        power_kw = int(str(power_choice).lower().replace("kw", "").strip())
-    with col2:
-        architecture = st.selectbox(
-            "Infrastructure Architecture",
-            list(ARCHITECTURES),
-            index=0,
-            key=f"capex_arch_{site_key_slug}",
-        )
-        pwa_met = st.checkbox(
-            "Prevailing Wage & Apprenticeship (30% 30C)",
-            value=True,
-            key=f"capex_pwa_{site_key_slug}",
-        )
-        apply_30c = st.checkbox(
-            "Apply Section 30C Tax Credit Estimate",
-            value=is_j40_dac,
-            key=f"capex_apply_30c_{site_key_slug}",
-        )
-    with col3:
-        utilization_pct = float(
-            st.number_input(
-                "Expected Utilization (%)",
-                min_value=1.0,
-                max_value=80.0,
-                value=float(defaults["utilization_pct"]),
-                step=1.0,
-                key=f"capex_util_{site_key_slug}",
-            )
-        )
-        utility_cost_kwh = float(
-            st.number_input(
-                f"Blended Utility Cost ({iso_code}, $/kWh)",
-                min_value=0.05,
-                max_value=1.00,
-                value=float(defaults["utility_rate_kwh"]),
-                step=0.01,
-                format="%.2f",
-                key=f"capex_util_rate_{site_key_slug}",
-            )
-        )
-        retail_price_kwh = float(
-            st.number_input(
-                "Retail Price ($/kWh)",
-                min_value=0.05,
-                max_value=1.50,
-                value=float(defaults["retail_price_kwh"]),
-                step=0.01,
-                format="%.2f",
-                key=f"capex_retail_{site_key_slug}",
-            )
-        )
 
-    capex_res = calculate_capex(
-        ports=ports,
-        power_kw=power_kw,
-        stress_score=stress_score,
-        architecture=architecture,
-        pwa_met=pwa_met,
-        is_30c_eligible=is_j40_dac and apply_30c,
+    if selected_site is None and keyboard_selected_id and keyboard_selected_id in site_catalog:
+        selected_site, site_type = site_catalog[keyboard_selected_id]
+    elif (
+        s.session_state.get("national_site_source") == "selector"
+        and keyboard_selected_id
+        and keyboard_selected_id in site_catalog
+        and pointer_selected_id != keyboard_selected_id
+    ):
+        selected_site, site_type = site_catalog[keyboard_selected_id]
+
+    def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
+        if callable(focus_map_fn):
+            focus_map_fn("national_map_view", target_lat, target_lon, min_zoom=10.5)
+
+    def _on_dossier_reset() -> None:
+        clear_focus_state(s.session_state)
+        s.session_state["national_map_view_lat"] = float(centroid.y)
+        s.session_state["national_map_view_lon"] = float(centroid.x)
+        s.session_state["national_map_view_zoom"] = float(dynamic_zoom)
+
+    render_heading("Selected Site Briefing & Financial Model", level=3, visual_level=4)
+    render_heading("Interconnection & Credit Summary", level=4, visual_level="compact")
+
+    render_site_dossier(
+        selected_site=selected_site,
+        site_type=site_type,
+        focus_point=focus_point,
+        tract_table_available=tract_table_available,
+        live_lookup_enabled=live_lookup_enabled,
+        verify_tract_fn=verify_site_tract if HAS_TRACT_LOOKUP else None,
+        format_j40_fn=format_j40_status if HAS_TRACT_LOOKUP else None,
+        format_30c_fn=format_30c_status if HAS_TRACT_LOOKUP else None,
+        iso_loads=summary_iso_loads,
+        load_fetcher=load_fetcher,
+        ranked_df=ranked_df,
+        on_zoom_to_point=_on_dossier_zoom,
+        on_reset_view=_on_dossier_reset,
     )
-    credit_est = calculate_national_section_30c_credit(
-        gross_capex=capex_res.gross_capex,
-        ports=ports,
-        pwa_met=pwa_met,
-        is_j40_dac=is_j40_dac,
-        apply_credit=apply_30c,
-    )
-    net_capex = max(0.0, capex_res.gross_capex - credit_est)
-
-    payback = calculate_payback_metrics(
-        ports=ports,
-        power_kw=float(power_kw),
-        net_capex=net_capex,
-        utilization_pct=utilization_pct,
-        retail_price_kwh=retail_price_kwh,
-        utility_cost_kwh=utility_cost_kwh,
-        monthly_om_per_port=DEFAULT_MONTHLY_OM_PER_PORT,
-    )
-
-    payback_text = (
-        f"{payback['simple_payback_years']:.1f} years"
-        if payback["is_viable"] and payback["simple_payback_years"] is not None
-        else "Not viable (negative or zero annual NOI)"
-    )
-    roi_text = (
-        f"{payback['five_year_roi_pct']:.1f}%"
-        if payback["five_year_roi_pct"] is not None
-        else "N/A"
-    )
-
-    st.markdown(
-        f"- **Gross Project CAPEX (Est.):** `${capex_res.gross_capex:,.0f}`\n"
-        f"- **Section 30C Credit (Planning Estimate):** `${credit_est:,.0f}`\n"
-        f"- **Net Project CAPEX (Est.):** `${net_capex:,.0f}`\n"
-        f"- **Annual Energy Dispensed:** `{payback['annual_kwh']:,.0f} kWh`\n"
-        f"- **Gross Annual Revenue:** `${payback['annual_revenue']:,.0f}`\n"
-        f"- **Annual Utility & O&M Costs:** `${payback['annual_operating_cost']:,.0f}`\n"
-        f"- **Annual Net Operating Income (NOI):** `${payback['annual_noi']:,.0f}`\n"
-        f"- **Simple Payback Period:** {payback_text}\n"
-        f"- **5-Year Cumulative ROI:** {roi_text}"
-    )
-
-    if not payback["is_viable"]:
-        st.warning(
-            "Not viable at current retail/utility tariff assumptions: annual operating costs "
-            "meet or exceed gross revenue."
-        )
-
-    if capex_live_region is not None:
-        capex_live_region.announce(
-            f"Updated CAPEX estimate for {site_title}: net CAPEX ${net_capex:,.0f}, "
-            f"simple payback {payback_text}."
-        )
-
-
-def render_shortlist_panel(candidates_df: pd.DataFrame) -> dict[str, Any] | None:
-    """Render ranked shortlist dataframe with row selection and CSV/GeoJSON downloads."""
-    if candidates_df is None or candidates_df.empty:
-        return None
-
-    render_heading("Ranked Candidate Shortlist & Export", level=2, emoji="📥")
-    ranked_df = compute_suitability_scores(candidates_df, DEFAULT_WEIGHTS)
-
-    display_cols = [
-        c
-        for c in (
-            "site_title",
-            "suitability_score",
-            "status",
-            "site_iso_code",
-            "dist_miles",
-            "trans_dist_miles",
-            "real_grid_stress",
-        )
-        if c in ranked_df.columns
-    ]
-
-    table_event = st.dataframe(
-        ranked_df[display_cols],
-        use_container_width=True,
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="shortlist_dataframe",
-    )
-
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        st.download_button(
-            "Download Ranked Shortlist (CSV)",
-            data=export_shortlist_csv(ranked_df),
-            file_name="national_grid_shortlist.csv",
-            mime="text/csv",
-            use_container_width=True,
-            key="download_shortlist_csv",
-        )
-    with dl_col2:
-        st.download_button(
-            "Download Ranked Shortlist (GeoJSON)",
-            data=export_shortlist_geojson(ranked_df),
-            file_name="national_grid_shortlist.geojson",
-            mime="application/geo+json",
-            use_container_width=True,
-            key="download_shortlist_geojson",
-        )
-
-    selection = (
-        table_event.get("selection")
-        if isinstance(table_event, dict)
-        else getattr(table_event, "selection", None)
-    )
-    if isinstance(selection, dict):
-        selected_rows = selection.get("rows") or []
-        if selected_rows:
-            row_idx = int(selected_rows[0])
-            if 0 <= row_idx < len(ranked_df):
-                return ranked_df.iloc[row_idx].to_dict()
-    return None

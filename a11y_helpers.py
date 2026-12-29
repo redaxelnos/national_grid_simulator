@@ -1,8 +1,7 @@
-"""Shared Streamlit accessibility helpers for headings, lists, live regions, and data tables.
+"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and visualizations.
 
-Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (Info and Relationships),
-SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (Status Messages) using Techniques
-G115, G140, G141, C22, ARIA22, and ARIA19.
+Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22),
+SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19).
 """
 
 from __future__ import annotations
@@ -18,7 +17,18 @@ import streamlit as st
 
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣\u2043\-*]+)\s+")
 
-_COMMON_A11Y_CSS = """
+_BASE_A11Y_CSS = """
+    .a11y-heading {
+        margin-top: 0.5rem;
+        margin-bottom: 0.5rem;
+        font-weight: 600;
+        line-height: 1.3;
+        color: inherit;
+    }
+    .a11y-h1 { font-size: 2.25rem; font-weight: 700; }
+    .a11y-h2 { font-size: 1.75rem; font-weight: 600; }
+    .a11y-h3 { font-size: 1.35rem; font-weight: 600; }
+    .a11y-h4 { font-size: 1.125rem; font-weight: 600; }
     .a11y-h5 { font-size: 1.0rem; font-weight: 600; }
     .a11y-h6 { font-size: 0.9rem; font-weight: 600; }
     .a11y-h-compact {
@@ -48,17 +58,10 @@ def decorative_icon(emoji: str) -> str:
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for semantic headings, screen-reader helpers, summaries, and companion tables."""
+    """Return CSS for semantic headings, live regions, visualization summaries, and companion tables."""
     if theme == "light":
-        return f"""
-        <style>
-            .a11y-heading {{ margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; line-height: 1.3; color: inherit; }}
-            .a11y-h1 {{ font-size: 2.1rem; }}
-            .a11y-h2 {{ font-size: 1.5rem; }}
-            .a11y-h3 {{ font-size: 1.25rem; }}
-            .a11y-h4 {{ font-size: 1.05rem; }}
-            {_COMMON_A11Y_CSS}
-            .a11y-viz-summary {{
+        theme_css = """
+            .a11y-viz-summary {
                 background-color: #f8f9fa;
                 color: #1f2937;
                 border-left: 4px solid #0d6efd;
@@ -67,31 +70,31 @@ def get_a11y_css(theme: str = "dark") -> str:
                 margin: 10px 0 14px 0;
                 font-size: 0.95rem;
                 line-height: 1.5;
-            }}
-            .a11y-viz-summary-title {{
+            }
+            .a11y-viz-summary-title {
                 font-weight: 700;
                 margin-bottom: 4px;
                 color: #111827;
-            }}
-            .a11y-table-region {{
+            }
+            .a11y-table-region {
                 overflow-x: auto;
                 max-height: 420px;
                 border: 1px solid #d1d5db;
                 border-radius: 6px;
                 background-color: #ffffff;
                 margin-bottom: 12px;
-            }}
-            .a11y-table-region:focus {{
+            }
+            .a11y-table-region:focus {
                 outline: 2px solid #0d6efd;
                 outline-offset: 2px;
-            }}
-            table.a11y-data-table {{
+            }
+            table.a11y-data-table {
                 width: 100%;
                 border-collapse: collapse;
                 font-size: 0.88rem;
                 color: #1f2937;
-            }}
-            table.a11y-data-table caption {{
+            }
+            table.a11y-data-table caption {
                 caption-side: top;
                 text-align: left;
                 font-weight: 700;
@@ -99,8 +102,8 @@ def get_a11y_css(theme: str = "dark") -> str:
                 color: #111827;
                 background-color: #f3f4f6;
                 border-bottom: 1px solid #d1d5db;
-            }}
-            table.a11y-data-table th {{
+            }
+            table.a11y-data-table th {
                 position: sticky;
                 top: 0;
                 background-color: #f9fafb;
@@ -110,94 +113,86 @@ def get_a11y_css(theme: str = "dark") -> str:
                 border-bottom: 2px solid #d1d5db;
                 font-weight: 600;
                 white-space: nowrap;
-            }}
-            table.a11y-data-table td {{
+            }
+            table.a11y-data-table td {
                 padding: 8px 12px;
                 border-bottom: 1px solid #e5e7eb;
                 vertical-align: top;
-            }}
-            table.a11y-data-table tbody tr:nth-child(even) {{
+            }
+            table.a11y-data-table tbody tr:nth-child(even) {
                 background-color: #f9fafb;
-            }}
-        </style>
+            }
         """
-
-    return f"""
-    <style>
-        .a11y-heading {{ margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; line-height: 1.3; color: #f0f6fc; }}
-        .a11y-h1 {{ font-size: 2.1rem; }}
-        .a11y-h2 {{ font-size: 1.45rem; }}
-        .a11y-h3 {{ font-size: 1.2rem; }}
-        .a11y-h4 {{ font-size: 1.02rem; }}
-        {_COMMON_A11Y_CSS}
-        .a11y-viz-summary {{
-            background-color: #161b22;
-            color: #e6edf3;
-            border: 1px solid #30363d;
-            border-left: 4px solid #58a6ff;
-            border-radius: 6px;
-            padding: 12px 16px;
-            margin: 10px 0 14px 0;
-            font-size: 0.94rem;
-            line-height: 1.5;
-        }}
-        .a11y-viz-summary-title {{
-            font-weight: 700;
-            margin-bottom: 4px;
-            color: #58a6ff;
-        }}
-        .a11y-table-region {{
-            overflow-x: auto;
-            max-height: 420px;
-            border: 1px solid #30363d;
-            border-radius: 6px;
-            background-color: #0d1117;
-            margin-bottom: 12px;
-        }}
-        .a11y-table-region:focus {{
-            outline: 2px solid #58a6ff;
-            outline-offset: 2px;
-        }}
-        table.a11y-data-table {{
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.87rem;
-            color: #e6edf3;
-        }}
-        table.a11y-data-table caption {{
-            caption-side: top;
-            text-align: left;
-            font-weight: 700;
-            padding: 10px 12px;
-            color: #f0f6fc;
-            background-color: #161b22;
-            border-bottom: 1px solid #30363d;
-        }}
-        table.a11y-data-table th {{
-            position: sticky;
-            top: 0;
-            background-color: #161b22;
-            color: #f0f6fc;
-            text-align: left;
-            padding: 8px 12px;
-            border-bottom: 2px solid #30363d;
-            font-weight: 600;
-            white-space: nowrap;
-        }}
-        table.a11y-data-table td {{
-            padding: 8px 12px;
-            border-bottom: 1px solid #21262d;
-            vertical-align: top;
-        }}
-        table.a11y-data-table tbody tr:nth-child(even) {{
-            background-color: #161b22;
-        }}
-    </style>
-    """
+    else:
+        theme_css = """
+            .a11y-viz-summary {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                border-left: 4px solid #58a6ff;
+                border-radius: 6px;
+                padding: 12px 16px;
+                margin: 10px 0 14px 0;
+                font-size: 0.94rem;
+                line-height: 1.5;
+            }
+            .a11y-viz-summary-title {
+                font-weight: 700;
+                margin-bottom: 4px;
+                color: #58a6ff;
+            }
+            .a11y-table-region {
+                overflow-x: auto;
+                max-height: 420px;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                background-color: #0d1117;
+                margin-bottom: 12px;
+            }
+            .a11y-table-region:focus {
+                outline: 2px solid #58a6ff;
+                outline-offset: 2px;
+            }
+            table.a11y-data-table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 0.87rem;
+                color: #e6edf3;
+            }
+            table.a11y-data-table caption {
+                caption-side: top;
+                text-align: left;
+                font-weight: 700;
+                padding: 10px 12px;
+                color: #f0f6fc;
+                background-color: #161b22;
+                border-bottom: 1px solid #30363d;
+            }
+            table.a11y-data-table th {
+                position: sticky;
+                top: 0;
+                background-color: #161b22;
+                color: #f0f6fc;
+                text-align: left;
+                padding: 8px 12px;
+                border-bottom: 2px solid #30363d;
+                font-weight: 600;
+                white-space: nowrap;
+            }
+            table.a11y-data-table td {
+                padding: 8px 12px;
+                border-bottom: 1px solid #21262d;
+                vertical-align: top;
+            }
+            table.a11y-data-table tbody tr:nth-child(even) {
+                background-color: #161b22;
+            }
+        """
+    return f"<style>{_BASE_A11Y_CSS}{theme_css}</style>"
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible heading, summary, live-region, and table CSS into Streamlit."""
+    """Inject accessible heading, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
@@ -209,16 +204,12 @@ def build_heading_html(
     emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
-    if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
+    if not isinstance(level, int) or level < 1 or level > 6:
         raise ValueError(f"Heading level must be an integer between 1 and 6, got {level!r}")
 
     if visual_level is None:
         size_class = f"a11y-h{level}"
-    elif (
-        isinstance(visual_level, int)
-        and not isinstance(visual_level, bool)
-        and 1 <= visual_level <= 6
-    ):
+    elif isinstance(visual_level, int) and 1 <= visual_level <= 6:
         size_class = f"a11y-h{visual_level}"
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
@@ -243,13 +234,10 @@ def render_heading(
     emoji: str | None = None,
     sidebar: bool = False,
 ) -> None:
-    """Render a semantic HTML heading (<h1..h6>) with optional visual level and decorative emoji."""
-    if container is not None:
-        target = container
-    elif sidebar:
-        target = st.sidebar
-    else:
-        target = st
+    """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
+    target = (
+        st.sidebar if (sidebar and container is None) else (st if container is None else container)
+    )
     target.markdown(
         build_heading_html(
             text,
@@ -406,8 +394,7 @@ def render_viz_summary(
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
     st.markdown(
-        build_summary_html(title, summary_text, region_label=region_label),
-        unsafe_allow_html=True,
+        build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True
     )
 
 
@@ -498,7 +485,7 @@ def render_accessible_table(
     if total_pages > 1:
         page_num = int(
             st.number_input(
-                f"{caption} - Page (1 to {total_pages}, {total_rows:,} total rows)",
+                f"{caption} — Page (1 to {total_pages}, {total_rows:,} total rows)",
                 min_value=1,
                 max_value=total_pages,
                 value=1,
@@ -511,7 +498,7 @@ def render_accessible_table(
     end_idx = min(start_idx + page_size, total_rows)
     page_df = df.iloc[start_idx:end_idx]
 
-    full_caption = f"{caption} (Showing rows {start_idx + 1}-{end_idx} of {total_rows:,})"
+    full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
     st.markdown(
         build_accessible_table_html(
             page_df,
