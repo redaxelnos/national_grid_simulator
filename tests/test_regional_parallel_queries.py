@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pandas as pd
 import psycopg2
 import pytest
+import requests
 import streamlit as st
 from psycopg2 import extensions as pg_extensions
 
@@ -558,7 +559,7 @@ def test_apptest_toggle_transmission_reuses_cached_site_data():
     with (
         patch("psycopg2.connect", side_effect=fake_connect),
         patch("streamlit_folium.st_folium", return_value=None),
-        patch("requests.Session.get", side_effect=RuntimeError("offline")),
+        patch("requests.Session.get", side_effect=requests.RequestException("offline")),
     ):
         at = AppTest.from_file(app_path, default_timeout=30)
         at.secrets["DATABASE_URL"] = "postgresql://fake/db"
