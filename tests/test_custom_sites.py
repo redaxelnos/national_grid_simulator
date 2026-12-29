@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -80,6 +81,52 @@ def test_parse_rejects_oversized_file_over_10mb() -> None:
     parsed = parse_uploaded_file(oversized, "huge.csv")
     assert parsed.error is not None
     assert "10 MB" in parsed.error
+
+
+def test_streamlit_config_enforces_max_upload_size_cap() -> None:
+    config_path = REPO_ROOT / ".streamlit" / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    server_cfg = config.get("server", {})
+    assert "maxUploadSize" in server_cfg
+    max_upload_mb = server_cfg["maxUploadSize"]
+    assert isinstance(max_upload_mb, int)
+    assert 0 < max_upload_mb <= MAX_CUSTOM_UPLOAD_BYTES // (1024 * 1024)
+
+
+def test_read_and_parse_uploaded_file_skips_getvalue_when_oversized() -> None:
+    oversized_upload = MagicMock()
+    oversized_upload.name = "huge.csv"
+    oversized_upload.size = MAX_CUSTOM_UPLOAD_BYTES + 1
+    oversized_upload.getvalue.side_effect = AssertionError("getvalue() must not be called")
+
+    file_bytes, parsed = ngs._read_and_parse_uploaded_file(oversized_upload)
+    assert file_bytes is None
+    assert parsed.error is not None
+    assert "10 MB" in parsed.error
+    oversized_upload.getvalue.assert_not_called()
+
+
+def test_read_and_parse_uploaded_file_handles_missing_size_and_valid_uploads() -> None:
+    class _UploadWithoutSize:
+        name = "sample.csv"
+
+        def getvalue(self) -> bytes:
+            return SAMPLE_CUSTOM_SITES_CSV.encode("utf-8")
+
+    file_bytes, parsed = ngs._read_and_parse_uploaded_file(_UploadWithoutSize())
+    assert file_bytes is not None
+    assert parsed.error is None
+    assert parsed.total_rows == 8
+
+    valid_upload = MagicMock()
+    valid_upload.name = "exact_cap.csv"
+    valid_upload.size = MAX_CUSTOM_UPLOAD_BYTES
+    valid_upload.getvalue.return_value = SAMPLE_CUSTOM_SITES_CSV.encode("utf-8")
+
+    exact_bytes, exact_parsed = ngs._read_and_parse_uploaded_file(valid_upload)
+    assert exact_bytes is not None
+    assert exact_parsed.error is None
+    valid_upload.getvalue.assert_called_once()
 
 
 def test_parse_empty_and_malformed_files() -> None:

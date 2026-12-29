@@ -378,6 +378,19 @@ def _parse_geojson_bytes(file_bytes: bytes) -> ParsedUpload:
     )
 
 
+def format_upload_size_limit_error(
+    actual_bytes: int | float,
+    max_bytes: int = MAX_CUSTOM_UPLOAD_BYTES,
+) -> str:
+    """Format the user-facing error message when an uploaded file exceeds the size limit."""
+    max_mb = max_bytes / (1024 * 1024)
+    actual_mb = actual_bytes / (1024 * 1024)
+    return (
+        f"File size ({actual_mb:.1f} MB) exceeds the {max_mb:.0f} MB upload limit. "
+        "Please trim or split the file and re-upload."
+    )
+
+
 def parse_uploaded_file(
     file_bytes: bytes,
     filename: str,
@@ -385,16 +398,11 @@ def parse_uploaded_file(
 ) -> ParsedUpload:
     """Parse an uploaded CSV or GeoJSON file in memory while enforcing the file size cap."""
     if len(file_bytes) > max_bytes:
-        max_mb = max_bytes / (1024 * 1024)
-        actual_mb = len(file_bytes) / (1024 * 1024)
         return ParsedUpload(
             df=pd.DataFrame(),
             file_format="unknown",
             total_rows=0,
-            error=(
-                f"File size ({actual_mb:.1f} MB) exceeds the {max_mb:.0f} MB upload limit. "
-                "Please trim or split the file and re-upload."
-            ),
+            error=format_upload_size_limit_error(len(file_bytes), max_bytes),
         )
 
     lower_name = (filename or "").strip().lower()
