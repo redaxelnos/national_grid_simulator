@@ -26,7 +26,7 @@ def load_tract_metadata(metadata_path: str | Path = DEFAULT_METADATA_PATH) -> di
     if path.exists():
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError):
             return {}
     return {"dataset_vintage": DEFAULT_VINTAGE}
 
@@ -148,8 +148,12 @@ def normalize_tract_eligibility(
         result["j40_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
         result["is_30c_eligible"] = False
         result["section_30c_status"] = "Unverified (Credits Disabled)"
-        result["section_30c_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
-        result["qualification_basis"] = "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        result["section_30c_basis"] = (
+            "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        )
+        result["qualification_basis"] = (
+            "Unverified — PostGIS census_tracts_eligibility table unavailable"
+        )
         result["dataset_vintage"] = "Unavailable"
         warnings_list.append(
             "PostGIS table `census_tracts_eligibility` is unavailable. "
@@ -164,8 +168,16 @@ def normalize_tract_eligibility(
     result["tract_verified"] = matched.astype(bool)
     result["tract_geoid"] = geoid_series.where(matched, "Unverified").astype(str)
 
-    raw_j40 = result["is_j40_dac"] if "is_j40_dac" in result.columns else pd.Series(False, index=result.index)
-    raw_30c = result["is_30c_eligible"] if "is_30c_eligible" in result.columns else pd.Series(False, index=result.index)
+    raw_j40 = (
+        result["is_j40_dac"]
+        if "is_j40_dac" in result.columns
+        else pd.Series(False, index=result.index)
+    )
+    raw_30c = (
+        result["is_30c_eligible"]
+        if "is_30c_eligible" in result.columns
+        else pd.Series(False, index=result.index)
+    )
 
     result["is_j40_dac"] = (matched & raw_j40.fillna(False).astype(bool)).astype(bool)
     result["is_30c_eligible"] = (matched & raw_30c.fillna(False).astype(bool)).astype(bool)
@@ -192,7 +204,9 @@ def normalize_tract_eligibility(
     result["section_30c_basis"] = raw_30c_basis.where(
         matched, "Unverified — outside PostGIS census-tract coverage"
     ).fillna("Ineligible (Urban, Non-LIC)")
-    result["dataset_vintage"] = raw_vintage.where(matched, vintage_fallback).fillna(vintage_fallback)
+    result["dataset_vintage"] = raw_vintage.where(matched, vintage_fallback).fillna(
+        vintage_fallback
+    )
 
     verified_j40_status = pd.Series("Yes (Verified CEJST v1.0 DAC)", index=result.index).where(
         result["is_j40_dac"], "No (Not CEJST DAC)"
