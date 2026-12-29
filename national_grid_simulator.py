@@ -30,6 +30,19 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
 from streamlit_folium import st_folium
 
+from custom_sites import (
+    AUTO_GENERATE_SITE_NAME,
+    MAX_CUSTOM_UPLOAD_SITES,
+    SAMPLE_CUSTOM_SITES_CSV,
+    ValidationResult,
+    build_buffered_bounding_polygon,
+    compute_upload_fingerprint,
+    detect_column_mapping,
+    export_validation_issues_csv,
+    parse_uploaded_file,
+    serialize_custom_points_payload,
+    validate_custom_sites,
+)
 from grid_domain import (
     ARC_TARGET_RGBA,
     BASELINE_REGION_LOAD_PCT,
@@ -37,6 +50,7 @@ from grid_domain import (
     CONTROL_SELECT_REGION,
     CONTROL_SHOW_ARCS,
     CONTROL_SHOW_TRANSMISSION,
+    CONTROL_UPLOAD_CUSTOM_SITES,
     DEFAULT_EIA_MAX_WORKERS,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
@@ -130,12 +144,14 @@ try:
     from tract_eligibility import (
         DEFAULT_VINTAGE,
         build_candidates_query,
+        build_custom_sites_query,
         load_tract_metadata,
         normalize_tract_eligibility,
     )
 except ImportError:
     DEFAULT_VINTAGE = "CEJST v1.0 / IRS 30C (2020 Tracts)"
     build_candidates_query = None
+    build_custom_sites_query = None
     load_tract_metadata = lambda: {"dataset_vintage": DEFAULT_VINTAGE}  # noqa: E731
     normalize_tract_eligibility = None
 
@@ -1069,6 +1085,110 @@ def fetch_iso_full_dataset(
             last_exc = exc
             logger.warning(
                 "PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1
+            )
+            reset_db_connection()
+    assert last_exc is not None
+    raise last_exc
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_custom_sites_dataset(
+    points_json: str,
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
+    last_exc: Exception | None = None
+    safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+    for attempt in range(2):
+        try:
+            engine = get_sqlalchemy_engine()
+            with get_db_connection() as conn:
+                truncated: list[str] = []
+                charger_cols = get_ev_chargers_columns(conn)
+                chargers_sql = _build_chargers_query(charger_cols)
+                tract_table_available = False
+
+                with engine.connect() as sa_conn:
+                    df: pd.DataFrame
+                    if callable(build_custom_sites_query):
+                        try:
+                            custom_sql = build_custom_sites_query(
+                                include_tracts=True,
+                                charger_columns=charger_cols,
+                            )
+                            df = pd.read_sql(
+                                custom_sql,
+                                sa_conn,
+                                params=(points_json, safe_candidate_cap),
+                            )
+                            tract_table_available = True
+                        except Exception as tract_err:
+                            if "census_tracts_eligibility" in str(tract_err).lower():
+                                sa_conn.rollback()
+                                fallback_sql = build_custom_sites_query(
+                                    include_tracts=False,
+                                    charger_columns=charger_cols,
+                                )
+                                df = pd.read_sql(
+                                    fallback_sql,
+                                    sa_conn,
+                                    params=(points_json, safe_candidate_cap),
+                                )
+                                tract_table_available = False
+                            else:
+                                raise
+                    else:
+                        raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+
+                    chargers_df = pd.read_sql(
+                        chargers_sql,
+                        sa_conn,
+                        params=(polygon_geojson, charger_cap + 1),
+                    )
+                    if len(chargers_df) > charger_cap:
+                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                        chargers_df = chargers_df.iloc[:charger_cap].copy()
+
+                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(
+                    df.columns
+                ):
+                    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+                    if "nearest_charger_ports" in df.columns:
+                        target_cols.append("nearest_charger_ports")
+                    if "nearest_charger_network" in df.columns:
+                        target_cols.append("nearest_charger_network")
+                    target_chargers = (
+                        df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
+                    )
+                    target_chargers = target_chargers.rename(
+                        columns={
+                            "nearest_charger": "station_name",
+                            "nearest_charger_ports": "ports",
+                            "nearest_charger_network": "ev_network",
+                            "target_lon": "lon",
+                            "target_lat": "lat",
+                        }
+                    )
+                    if "ports" not in target_chargers.columns:
+                        target_chargers["ports"] = None
+                    if "ev_network" not in target_chargers.columns:
+                        target_chargers["ev_network"] = None
+                    chargers_df = pd.concat(
+                        [
+                            chargers_df,
+                            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
+                        ],
+                        ignore_index=True,
+                    ).drop_duplicates(subset=["lon", "lat"], keep="first")
+
+                return df, chargers_df, tract_table_available, truncated
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            logger.warning(
+                "PostGIS custom-site query connection error on attempt %s; reconnecting.",
+                attempt + 1,
             )
             reset_db_connection()
     assert last_exc is not None
@@ -2084,11 +2204,14 @@ def render_app() -> None:
     st.sidebar.header("🎯 Spatial Boundary Tool")
     input_mode = st.sidebar.radio(
         "Selection Mode",
-        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY],
+        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY, CONTROL_UPLOAD_CUSTOM_SITES],
     )
 
     active_polygon = None
     selected_iso_info = None
+    custom_points_json: str | None = None
+    custom_validation_result: ValidationResult | None = None
+    custom_upload_filename: str | None = None
     map_center = list(DEFAULT_MAP_CENTER)
     map_zoom = DEFAULT_MAP_ZOOM
 
@@ -2106,7 +2229,7 @@ def render_app() -> None:
         map_center = list(selected_iso_info["center"])
         map_zoom = 6
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
-    else:
+    elif input_mode == CONTROL_CUSTOM_BOUNDARY:
         st.sidebar.markdown(
             "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
         )
@@ -2143,6 +2266,141 @@ def render_app() -> None:
         if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
             reset_drawn_boundary_state(st.session_state)
             st.rerun()
+    else:
+        uploaded_file = st.sidebar.file_uploader(
+            "Upload Candidate Sites (CSV or GeoJSON)",
+            type=["csv", "geojson", "json"],
+            key="custom_sites_uploader",
+            help=(
+                f"Upload up to {MAX_CUSTOM_UPLOAD_SITES:,} candidate sites (max 10 MB). "
+                "Points are enriched read-only in PostGIS and never persisted."
+            ),
+        )
+        st.sidebar.download_button(
+            "⬇️ Download Sample CSV",
+            data=SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"),
+            file_name="sample_custom_sites.csv",
+            mime="text/csv",
+            key="download_sample_custom_sites_csv",
+            use_container_width=True,
+        )
+
+        if uploaded_file is not None:
+            custom_upload_filename = uploaded_file.name
+            file_bytes = uploaded_file.getvalue()
+            parsed_upload = parse_uploaded_file(file_bytes, uploaded_file.name)
+
+            if parsed_upload.error:
+                st.sidebar.error(parsed_upload.error)
+            else:
+                upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
+                st.sidebar.caption(
+                    f"📄 **{uploaded_file.name}** ({parsed_upload.total_rows:,} rows)"
+                )
+
+                available_cols = list(parsed_upload.df.columns)
+                detected = detect_column_mapping(
+                    available_cols,
+                    preferred_lat=parsed_upload.preferred_lat_col,
+                    preferred_lon=parsed_upload.preferred_lon_col,
+                )
+
+                name_options = [AUTO_GENERATE_SITE_NAME, *available_cols]
+                default_name_idx = (
+                    name_options.index(detected["site_name"])
+                    if detected["site_name"] in name_options
+                    else 0
+                )
+                selected_name_col = st.sidebar.selectbox(
+                    "Site Name Column",
+                    name_options,
+                    index=default_name_idx,
+                    key=f"custom_site_name_col_{upload_fp}",
+                )
+
+                lat_idx = (
+                    available_cols.index(detected["lat"])
+                    if detected["lat"] in available_cols
+                    else 0
+                )
+                lon_idx = (
+                    available_cols.index(detected["lon"])
+                    if detected["lon"] in available_cols
+                    else (1 if len(available_cols) > 1 else 0)
+                )
+                lat_col_ui, lon_col_ui = st.sidebar.columns(2)
+                with lat_col_ui:
+                    selected_lat_col = st.selectbox(
+                        "Latitude Column",
+                        available_cols,
+                        index=lat_idx,
+                        key=f"custom_lat_col_{upload_fp}",
+                    )
+                with lon_col_ui:
+                    selected_lon_col = st.selectbox(
+                        "Longitude Column",
+                        available_cols,
+                        index=lon_idx,
+                        key=f"custom_lon_col_{upload_fp}",
+                    )
+
+                custom_validation_result = validate_custom_sites(
+                    parsed_upload,
+                    name_col=selected_name_col,
+                    lat_col=selected_lat_col,
+                    lon_col=selected_lon_col,
+                    max_sites=MAX_CUSTOM_UPLOAD_SITES,
+                    conus_bounds=CONUS_BOUNDS,
+                )
+
+                for warn_msg in custom_validation_result.warnings:
+                    st.sidebar.warning(warn_msg)
+
+                if custom_validation_result.valid_count > 0:
+                    if custom_validation_result.skipped_count > 0:
+                        st.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready · "
+                            f"{custom_validation_result.skipped_count:,} row(s) skipped"
+                        )
+                    else:
+                        st.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready"
+                        )
+                    active_polygon = build_buffered_bounding_polygon(
+                        custom_validation_result.valid_df,
+                        conus_bounds=CONUS_BOUNDS,
+                    )
+                    custom_points_json = serialize_custom_points_payload(
+                        custom_validation_result.valid_df
+                    )
+                    if active_polygon is not None:
+                        map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
+                        map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+                else:
+                    st.sidebar.error(
+                        f"0 valid continental U.S. sites found "
+                        f"({custom_validation_result.skipped_count:,} row(s) skipped). "
+                        "Adjust column mapping or inspect skipped rows below."
+                    )
+
+                if custom_validation_result.skipped_count > 0:
+                    with st.sidebar.expander(
+                        f"⚠️ View issues ({custom_validation_result.skipped_count:,} skipped)",
+                        expanded=False,
+                    ):
+                        st.dataframe(
+                            custom_validation_result.issues_df,
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+                        st.download_button(
+                            "⬇️ Download Validation Report (CSV)",
+                            data=export_validation_issues_csv(custom_validation_result.issues_df),
+                            file_name="custom_sites_validation_issues.csv",
+                            mime="text/csv",
+                            key=f"download_custom_issues_{upload_fp}",
+                            use_container_width=True,
+                        )
 
     full_iso_mode = st.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",
@@ -2308,9 +2566,21 @@ def render_app() -> None:
                 active_polygon = validated_polygon
 
     if not active_polygon:
-        st.info(
-            "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
-        )
+        if input_mode == CONTROL_UPLOAD_CUSTOM_SITES:
+            if custom_upload_filename is None:
+                st.info(
+                    "👆 Upload a CSV or GeoJSON file of candidate sites in the sidebar "
+                    "(or download the sample CSV template) to enrich and rank your portfolio."
+                )
+            else:
+                st.warning(
+                    f"⚠️ No valid continental U.S. candidate sites were found in `{custom_upload_filename}`. "
+                    "Adjust the column mapping or inspect the skipped rows report in the sidebar."
+                )
+        else:
+            st.info(
+                "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
+            )
         st.stop()
 
     # ---------------------------------------------------------
@@ -2361,13 +2631,26 @@ def render_app() -> None:
     trans_cap = FULL_ISO_TRANSMISSION_CAP if full_iso_mode else MAX_TRANSMISSION_ROWS
     truncated_layers: list[str] = []
 
-    with st.spinner(
-        "Loading regional charging stations, candidate sites, and transmission corridors..."
-    ):
+    spinner_label = (
+        "Enriching uploaded custom sites against EV chargers, transmission lines, and census tracts..."
+        if input_mode == CONTROL_UPLOAD_CUSTOM_SITES
+        else "Loading regional charging stations, candidate sites, and transmission corridors..."
+    )
+    with st.spinner(spinner_label):
         try:
-            cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
-            )
+            if input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None:
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_custom_sites_dataset(
+                        custom_points_json,
+                        polygon_str,
+                        candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                        charger_cap=chg_cap,
+                    )
+                )
+            else:
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
+                )
             df = cached_df.copy(deep=True)
             chargers_df = cached_chargers_df.copy(deep=True)
             truncated_layers.extend(site_trunc)
@@ -2394,6 +2677,13 @@ def render_app() -> None:
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
+
+    if custom_validation_result is not None and custom_validation_result.skipped_count > 0:
+        st.warning(
+            f"⚠️ **{custom_upload_filename}:** Scored {custom_validation_result.valid_count:,} valid site(s) "
+            f"and skipped {custom_validation_result.skipped_count:,} invalid row(s). "
+            "Open **View issues** in the sidebar to inspect row numbers or download the validation report."
+        )
 
     if truncated_layers:
         st.warning("⚠️ Hit safety ceiling: " + ", ".join(truncated_layers) + ".")
