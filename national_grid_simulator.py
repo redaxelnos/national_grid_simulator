@@ -414,6 +414,25 @@ def _is_connection_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_conn_open(conn: Any) -> bool:
+    closed_attr = getattr(conn, "closed", 0)
+    return not (isinstance(closed_attr, int) and closed_attr != 0)
+
+
+@contextmanager
+def _open_sql_reader_connection(engine: Engine, fallback_conn: Any):
+    try:
+        ctx = engine.connect()
+        sa_conn = ctx.__enter__()
+    except TypeError:
+        yield fallback_conn
+        return
+    try:
+        yield sa_conn
+    finally:
+        ctx.__exit__(None, None, None)
+
+
 @contextmanager
 def get_db_connection():
     db_pool = get_db_pool()
@@ -422,7 +441,7 @@ def get_db_connection():
     try:
         for _ in range(DB_POOL_MAXCONN):
             candidate = db_pool.getconn()
-            if getattr(candidate, "closed", 0) == 0:
+            if _is_conn_open(candidate):
                 conn = candidate
                 break
             db_pool.putconn(candidate, close=True)
@@ -430,7 +449,7 @@ def get_db_connection():
             raise psycopg2.InterfaceError("Unable to acquire an open database connection from pool.")
         yield conn
     except Exception as exc:
-        if _is_connection_error(exc) or (conn is not None and getattr(conn, "closed", 0) != 0):
+        if _is_connection_error(exc) or (conn is not None and not _is_conn_open(conn)):
             is_broken = True
         elif conn is not None:
             try:
@@ -440,7 +459,7 @@ def get_db_connection():
         raise
     finally:
         if conn is not None:
-            if getattr(conn, "closed", 0) != 0:
+            if not _is_conn_open(conn):
                 is_broken = True
             try:
                 db_pool.putconn(conn, close=is_broken)
@@ -818,7 +837,7 @@ def fetch_iso_full_dataset(
                 chargers_sql = _build_chargers_query(charger_cols)
                 tract_table_available = False
 
-                with engine.connect() as sa_conn:
+                with _open_sql_reader_connection(engine, conn) as sa_conn:
                     df: pd.DataFrame
                     if callable(build_candidates_query):
                         try:
@@ -1229,6 +1248,93 @@ def enrich_active_chargers(
     out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
     out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
     return out
+
+
+# ---------------------------------------------------------
+# CAPEX, Section 30C & 5-Year Payback Financial Helpers
+# ---------------------------------------------------------
+def estimate_national_site_defaults(dist_miles: Any, iso_code: str) -> dict[str, Any]:
+    gap = max(0.0, _safe_float(dist_miles, 2.0))
+    raw_util = 9.0 + min(gap / 5.0, 1.0) * 14.0
+    utilization_pct = round(float(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT)), 1)
+
+    normalized_iso = str(iso_code or "").strip().upper()
+    utility_rate_kwh = float(
+        ISO_COMMERCIAL_RATE_PRESETS.get(normalized_iso, DEFAULT_NATIONAL_UTILITY_RATE_KWH)
+    )
+    retail_price_kwh = round(max(DEFAULT_RETAIL_PRICE_KWH, utility_rate_kwh + 0.25), 2)
+
+    return {
+        "iso_code": normalized_iso or "MISO",
+        "utilization_pct": utilization_pct,
+        "utility_rate_kwh": utility_rate_kwh,
+        "retail_price_kwh": retail_price_kwh,
+    }
+
+
+def calculate_national_section_30c_credit(
+    gross_capex: float,
+    ports: int,
+    pwa_met: bool,
+    is_j40_dac: bool,
+    apply_credit: bool = True,
+) -> float:
+    if not apply_credit or not is_j40_dac:
+        return 0.0
+    credit_rate = 0.30 if pwa_met else 0.06
+    potential_credit = max(0.0, _safe_float(gross_capex, 0.0)) * credit_rate
+    max_allowable_credit = max(0, int(ports)) * 100000.0
+    return float(min(potential_credit, max_allowable_credit))
+
+
+def calculate_payback_metrics(
+    ports: int,
+    power_kw: float,
+    net_capex: float,
+    utilization_pct: float,
+    retail_price_kwh: float,
+    utility_cost_kwh: float,
+    monthly_om_per_port: float,
+) -> dict[str, Any]:
+    ports_val = max(0, int(ports))
+    power_val = max(0.0, _safe_float(power_kw, 0.0))
+    net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
+    util_val = max(0.0, _safe_float(utilization_pct, 0.0))
+    retail_val = max(0.0, _safe_float(retail_price_kwh, 0.0))
+    utility_val = max(0.0, _safe_float(utility_cost_kwh, 0.0))
+    om_val = max(0.0, _safe_float(monthly_om_per_port, 0.0))
+
+    annual_kwh = ports_val * power_val * HOURS_PER_YEAR * (util_val / 100.0)
+    annual_revenue = annual_kwh * retail_val
+    annual_energy_cost = annual_kwh * utility_val
+    annual_om_cost = ports_val * om_val * 12.0
+    annual_operating_cost = annual_energy_cost + annual_om_cost
+    annual_noi = annual_revenue - annual_operating_cost
+
+    if annual_noi <= 0.0:
+        is_viable = False
+        simple_payback_years = None
+    else:
+        is_viable = True
+        simple_payback_years = 0.0 if net_capex_val <= 0.0 else (net_capex_val / annual_noi)
+
+    five_year_net_profit = (5.0 * annual_noi) - net_capex_val
+    five_year_roi_pct = (
+        (five_year_net_profit / net_capex_val) * 100.0 if net_capex_val > 0.0 else None
+    )
+
+    return {
+        "annual_kwh": annual_kwh,
+        "annual_revenue": annual_revenue,
+        "annual_energy_cost": annual_energy_cost,
+        "annual_om_cost": annual_om_cost,
+        "annual_operating_cost": annual_operating_cost,
+        "annual_noi": annual_noi,
+        "is_viable": is_viable,
+        "simple_payback_years": simple_payback_years,
+        "five_year_net_profit": five_year_net_profit,
+        "five_year_roi_pct": five_year_roi_pct,
+    }
 
 
 # ---------------------------------------------------------
@@ -2343,16 +2449,53 @@ def render_app() -> None:
         )
 
     # ---------------------------------------------------------
-    # Dossier + One-Click Local Detail Zoom & Target Sanity Check
+    # Keyboard-Accessible Site Selector + Site Due Diligence Dossier
     # ---------------------------------------------------------
     st.markdown("---")
     st.subheader("📋 Site Due Diligence Dossier")
+
+    site_lookup: dict[str, tuple[str, dict[str, Any]]] = {}
+    selector_options = [""]
+    selector_labels = {"": "Select a site here or click a map marker / table row..."}
+
+    if show_candidates and not df.empty:
+        for idx, row in enumerate(df.reset_index(drop=True).to_dict("records")):
+            key = f"candidate::{idx}"
+            site_lookup[key] = ("candidate", row)
+            selector_options.append(key)
+            selector_labels[key] = (
+                f"[Candidate] {row['site_title']} — {row['status']} "
+                f"(DCFC: {row['dist_miles']:.2f} mi, Stress: {row['real_grid_stress']:.1f})"
+            )
+
+    if show_chargers and not chargers_df.empty:
+        for idx, row in enumerate(chargers_df.reset_index(drop=True).to_dict("records")):
+            key = f"charger::{idx}"
+            site_lookup[key] = ("charger", row)
+            selector_options.append(key)
+            selector_labels[key] = (
+                f"[Active DCFC] {row['site_title']} ({row.get('ports_display', 'Unknown')} ports)"
+            )
+
+    if st.session_state.get("nat_keyboard_site_selector") not in selector_options:
+        st.session_state["nat_keyboard_site_selector"] = ""
+
+    chosen_key = st.selectbox(
+        "⌨️ Site Selector (Keyboard & Screen Reader Alternative)",
+        options=selector_options,
+        format_func=lambda k: selector_labels.get(k, k),
+        key="nat_keyboard_site_selector",
+    )
+
     selected_site, site_type = parse_map_selection(map_selection)
     if selected_site is None and table_selection and getattr(table_selection, "selection", None):
         rows = table_selection.selection.get("rows", [])
         if rows and 0 <= rows[0] < len(ranked_df):
             selected_site = ranked_df.iloc[rows[0]].to_dict()
             site_type = "candidate"
+
+    if selected_site is None and chosen_key and chosen_key in site_lookup:
+        site_type, selected_site = site_lookup[chosen_key]
 
     if selected_site and site_type == "hexagon":
         pos = selected_site.get("position") or [0.0, 0.0]
@@ -2372,30 +2515,281 @@ def render_app() -> None:
             f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to individual clickable stations and local arcs."
         )
     elif selected_site:
-        s_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
-        s_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
+        site_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
+        site_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
         t_lat = selected_site.get("target_lat")
         t_lon = selected_site.get("target_lon")
-        nearest_name = normalize_text_field(selected_site.get("nearest_charger"), "Unknown Charger")
 
         z_col1, z_col2 = st.columns([1, 5])
         with z_col1:
             if st.button("🔎 Zoom to Detail", use_container_width=True):
-                st.session_state["lod_focus_point"] = (s_lat, s_lon)
+                st.session_state["lod_focus_point"] = (site_lat, site_lon)
                 st.rerun()
         with z_col2:
             if focus_point and st.button("🌐 Reset ISO View"):
                 st.session_state.pop("lod_focus_point", None)
                 st.rerun()
-        st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
-        st.markdown(
-            f"**Type:** `{site_type}` · **Coords:** `{s_lat:.5f}, {s_lon:.5f}` · "
-            f"**Nearest DCFC:** `{nearest_name}` (`{format_distance(selected_site.get('dist_miles'))} mi`)"
-        )
-        if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
-            st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
+
+        site_iso_code = selected_site.get("site_iso_code")
+        site_iso_name = selected_site.get("site_iso_name")
+        if not site_iso_code or not site_iso_name:
+            site_iso_code, site_iso_name = resolve_site_iso(site_lon, site_lat)
+
+        site_load_display = selected_site.get("site_load_display")
+        if not site_load_display:
+            load_val, is_live, _ = get_or_fetch_iso_load(
+                iso_loads, site_iso_code, fetch_real_time_grid_load
+            )
+            site_load_display = format_load_display(load_val, is_live, site_iso_code)
+
+        tract_result = None
+        if site_type == "candidate" and HAS_TRACT_LOOKUP and not tract_table_available:
+            with st.spinner("Verifying Census tract GEOID via Census Geocoder / TIGERweb..."):
+                tract_result = verify_site_tract(site_lat, site_lon, enabled=live_lookup_enabled)
+
+        col_a, col_b, col_c = st.columns(3)
+
+        with col_a:
+            st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
+            if site_type == "candidate":
+                if "suitability_score" in selected_site and pd.notna(
+                    selected_site.get("suitability_score")
+                ):
+                    rank_text = (
+                        f" (#{int(selected_site['rank'])})"
+                        if pd.notna(selected_site.get("rank"))
+                        else ""
+                    )
+                    st.markdown(
+                        f"**Suitability Score:** `{float(selected_site['suitability_score']):.1f} / 100`{rank_text}"
+                    )
+                st.markdown(f"**Classification:** {selected_site.get('status', 'N/A')}")
+                if tract_result is not None:
+                    st.markdown(
+                        f"**Census Tract GEOID:** `{tract_result.geoid if tract_result.verified else 'Unverified'}`"
+                    )
+                    st.markdown(f"**Justice40 DAC Status:** `{format_j40_status(tract_result)}`")
+                    st.markdown(f"**IRS Section 30C Status:** `{format_30c_status(tract_result)}`")
+                    if tract_result.verified:
+                        st.caption(
+                            f"Verified via {tract_result.source} • {tract_result.dataset_vintage}"
+                        )
+                    else:
+                        st.warning(f"⚠️ Unverified Mode: {tract_result.error}")
+                else:
+                    st.markdown(
+                        f"**Census Tract GEOID:** `{selected_site.get('tract_geoid', 'Unverified')}`"
+                    )
+                    st.markdown(
+                        f"**Justice40 DAC Status:** `{selected_site.get('j40_status', 'Unverified')}`"
+                    )
+                    st.markdown(
+                        f"**IRS Section 30C Status:** `{selected_site.get('section_30c_status', 'Unverified')}`"
+                    )
+                st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
+                st.markdown(
+                    f"**Distance to Nearest Fast Charger:** `{format_distance(selected_site.get('dist_miles'))} mi`"
+                )
+                st.markdown(
+                    f"**Distance to Nearest Transmission Line:** `{format_distance(selected_site.get('trans_dist_miles'))} mi`"
+                )
+                if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
+                    st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
+            else:
+                st.markdown("**Classification:** Active DC Fast-Charging Hub")
+                st.markdown(
+                    f"**Operating Network:** `{normalize_text_field(selected_site.get('ev_network'), 'Unspecified Network')}`"
+                )
+                st.markdown(f"**Coordinates:** `{site_lat:.5f}, {site_lon:.5f}`")
+                st.markdown(
+                    f"**Active Fast-Charging Ports:** `{format_ports_display(selected_site.get('ports'))}`"
+                )
+
+        with col_b:
+            if site_type == "candidate":
+                st.markdown("#### ⚡ Local Grid Oversight")
+                st.markdown(f"**Balancing Authority:** `{site_iso_name}` (`{site_iso_code}`)")
+                st.markdown(f"**Regional Grid Load ({site_iso_code}):** `{site_load_display}`")
+                stress_val = float(selected_site.get("real_grid_stress", 0.0))
+                st.markdown(f"**Grid Stress Index (0-100):** `{format_stress_index(stress_val)}`")
+                st.markdown(
+                    f"• **Transmission Proximity:** `{format_distance(selected_site.get('trans_dist_miles'))} mi`"
+                )
+
+                if site_iso_code == UNMAPPED_ISO_CODE:
+                    st.info(
+                        f"This site lies outside mapped balancing authority polygons and uses the {BASELINE_REGION_LOAD_PCT:.1f}% baseline load."
+                    )
+
+                if stress_val >= STRESS_CRITICAL_THRESHOLD:
+                    st.error(
+                        "Critical Transmission Constraint: High combined load and transmission distance. Utility Make-Ready required."
+                    )
+                elif stress_val >= STRESS_MODERATE_THRESHOLD:
+                    st.warning(
+                        "Moderate Upgrade Needed: Interconnection corridor requires transformer support."
+                    )
+                else:
+                    st.success("Prime Interconnection: High-voltage corridor is close and stable.")
+            else:
+                st.markdown("#### ⚡ Operating Grid Anchor Telemetry")
+                st.success("Active Load Verified: Fully operational DC Fast-Charging hub.")
+                st.markdown(f"**Balancing Authority:** `{site_iso_name}` (`{site_iso_code}`)")
+                st.markdown(f"**Regional Grid Load ({site_iso_code}):** `{site_load_display}`")
+                st.markdown("**Charger Distance Gap:** `0.00 mi` (Active Hub)")
+
+        with col_c:
+            st.markdown("#### ⚙️ Dynamic CAPEX & Payback Calculator")
+            if site_type == "candidate":
+                site_widget_key = (
+                    f"{selected_site.get('site_title', 'site')}_{site_lat:.4f}_{site_lon:.4f}"
+                )
+                default_30c = bool(
+                    (
+                        tract_result.is_30c_eligible
+                        if (tract_result and tract_result.verified)
+                        else False
+                    )
+                    or selected_site.get("is_30c_eligible", False)
+                )
+
+                ports = st.number_input("Active Ports", min_value=2, max_value=20, value=4, step=2)
+                power = st.selectbox("Power per Port", POWER_OPTIONS)
+                arch = st.selectbox("Infrastructure Architecture", ARCHITECTURES)
+                is_30c_eligible = st.checkbox(
+                    "Site in IRS Section 30C Eligible Census Tract?",
+                    value=default_30c,
+                    help="Enable if this site is located in a verified Low-Income or Non-Urban census tract.",
+                )
+                pwa_met = st.checkbox(
+                    "Prevailing Wage & Apprenticeship (PWA) Met?",
+                    value=True,
+                    help="Unlocks 30% tax credit rate versus 6% base rate for eligible tracts.",
+                )
+
+                kw_val = int(power.replace("kW", ""))
+                breakdown = calculate_capex(
+                    ports=int(ports),
+                    power_kw=kw_val,
+                    stress_score=float(selected_site.get("real_grid_stress", 50.0)),
+                    architecture=arch,
+                    pwa_met=bool(pwa_met),
+                    is_30c_eligible=bool(is_30c_eligible),
+                    tract_verified=True,
+                )
+
+                st.markdown("---")
+                st.markdown(f"**Site Peak Load:** `{breakdown.total_mw:.2f} MW`")
+                st.markdown(f"🚧 **Civil & Trenching:** `${int(breakdown.civil_cost):,}`")
+                st.markdown(
+                    f"🔌 **Make-Ready (Grid Mult: {breakdown.make_ready_multiplier}x):** "
+                    f"`${int(breakdown.make_ready_cost):,}`"
+                )
+                st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${int(breakdown.hardware_cost):,}`")
+                st.markdown(f"**Gross CAPEX:** `${int(breakdown.gross_capex):,}`")
+                st.markdown(
+                    f"🏛️ **Section 30C Credit (Planning Estimate):** `- ${int(breakdown.tax_credit):,}`"
+                )
+                st.markdown(f"💰 **Net Project CAPEX (Est.):** **`${int(breakdown.net_capex):,}`**")
+
+                st.markdown("---")
+                st.markdown("**📈 Utilization & 5-Year Payback Estimator** *(Editable Heuristic)*")
+                site_defaults = estimate_national_site_defaults(
+                    dist_miles=selected_site.get("dist_miles", 2.0),
+                    iso_code=site_iso_code,
+                )
+
+                util_pct = st.number_input(
+                    "Port Utilization (%)",
+                    min_value=1.0,
+                    max_value=100.0,
+                    value=float(site_defaults["utilization_pct"]),
+                    step=0.5,
+                    key=f"nat_util_pct_{site_widget_key}",
+                )
+                in_col1, in_col2 = st.columns(2)
+                with in_col1:
+                    retail_price = st.number_input(
+                        "Retail Price ($/kWh)",
+                        min_value=0.05,
+                        max_value=2.00,
+                        value=float(site_defaults["retail_price_kwh"]),
+                        step=0.01,
+                        format="%.2f",
+                        key=f"nat_retail_price_{site_widget_key}",
+                    )
+                with in_col2:
+                    utility_cost = st.number_input(
+                        f"Utility Cost ($/kWh · {site_iso_code})",
+                        min_value=0.01,
+                        max_value=1.50,
+                        value=float(site_defaults["utility_rate_kwh"]),
+                        step=0.01,
+                        format="%.2f",
+                        key=f"nat_utility_cost_{site_widget_key}",
+                    )
+                monthly_om = st.number_input(
+                    "Monthly O&M per Port ($/mo)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=float(DEFAULT_MONTHLY_OM_PER_PORT),
+                    step=25.0,
+                    key=f"nat_monthly_om_{site_widget_key}",
+                )
+
+                payback = calculate_payback_metrics(
+                    ports=int(ports),
+                    power_kw=float(kw_val),
+                    net_capex=float(breakdown.net_capex),
+                    utilization_pct=float(util_pct),
+                    retail_price_kwh=float(retail_price),
+                    utility_cost_kwh=float(utility_cost),
+                    monthly_om_per_port=float(monthly_om),
+                )
+
+                payback_str = (
+                    f"{payback['simple_payback_years']:.2f} yrs"
+                    if payback["is_viable"] and payback["simple_payback_years"] is not None
+                    else "Not viable"
+                )
+                roi_5yr_str = (
+                    f"{payback['five_year_roi_pct']:+.1f}%"
+                    if payback["five_year_roi_pct"] is not None
+                    else "N/A"
+                )
+
+                st.markdown(
+                    f"**Annual Energy Dispensed:** `{round(payback['annual_kwh']):,} kWh/yr`"
+                )
+                st.markdown(
+                    f"**Gross Annual Revenue:** `${round(payback['annual_revenue']):,}/yr`"
+                )
+                st.markdown(
+                    f"**Annual Utility & O&M Costs:** `${round(payback['annual_operating_cost']):,}/yr`"
+                )
+                st.markdown(
+                    f"**Annual Net Operating Income (NOI):** **`${round(payback['annual_noi']):,}/yr`**"
+                )
+                st.markdown(f"**Simple Payback Period:** **`{payback_str}`**")
+                st.markdown(f"**5-Year Cumulative ROI:** **`{roi_5yr_str}`**")
+                if not payback["is_viable"]:
+                    st.warning(
+                        "⚠️ **Not viable** under current tariff, utilization, and O&M assumptions."
+                    )
+                st.caption(
+                    "Planning estimate only; excludes DCF discounting and peak demand charges. "
+                    "Confirm Section 30C tract eligibility with official IRS guidance."
+                )
+            else:
+                st.markdown("✅ **Grid Capacity:** Verified active load profile.")
+                st.markdown("✅ **Site Permitting:** Complete and Operational.")
+                st.markdown("✅ **Utility Interconnection:** Fully Energized.")
     else:
-        st.info("Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density.")
+        st.info(
+            "👆 Click any 3D pillar (candidate gas station), green marker (active EV charger), "
+            "hexagon bin, shortlist table row, or select a site from the keyboard selector above "
+            "to load its Site Due Diligence Dossier."
+        )
 
 
 if __name__ == "__main__":
