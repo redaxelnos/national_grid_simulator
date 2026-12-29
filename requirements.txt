@@ -96,6 +96,8 @@ rpds-py==2026.9.1
     #   referencing
 shapely==2.2.0
     # via national-grid-simulator (pyproject.toml)
+sqlalchemy==2.1.10
+    # via national-grid-simulator (pyproject.toml)
 starlette==1.11.2
     # via streamlit
 streamlit==1.69.0
@@ -109,6 +111,7 @@ typing-extensions==4.16.0
     #   altair
     #   anyio
     #   referencing
+    #   sqlalchemy
     #   starlette
     #   streamlit
 tzdata==2026.6

@@ -7,11 +7,12 @@ import logging
 import math
 import os
 import sys
+import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,9 @@ import psycopg2.pool
 import requests
 import streamlit as st
 from shapely.geometry import MultiPolygon, Polygon, shape
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool
 
 from db_pool import (
     DB_POOL_MAXCONN,
@@ -30,6 +34,7 @@ from db_pool import (
 )
 from grid_domain import (
     ARC_TARGET_RGBA,
+    BASELINE_REGION_LOAD_PCT,
     DEFAULT_EIA_MAX_WORKERS,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
@@ -41,7 +46,6 @@ from grid_domain import (
     classify_stress_tier,
     compute_grid_stress,
     create_eia_http_session,
-    fetch_eia_region_load,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
@@ -71,6 +75,12 @@ if not logger.handlers:
     _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
+
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
 
 TRACT_METADATA = load_tract_metadata()
 DATASET_VINTAGE = TRACT_METADATA.get("dataset_vintage", DEFAULT_VINTAGE)
@@ -223,19 +233,33 @@ class DataEnvelope(Generic[T]):
     source: str = ""
 
 
-def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Read Streamlit secrets or environment variables safely when secrets.toml is absent."""
+def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str | None, str]:
+    """Read Streamlit secrets or environment variables and report where the value came from."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
             if val is not None and str(val).strip():
-                return str(val).strip()
+                return str(val).strip(), "st.secrets"
     except (KeyError, AttributeError, FileNotFoundError, RuntimeError):
         pass
     env_val = os.environ.get(key)
     if env_val is not None and env_val.strip():
-        return env_val.strip()
-    return default
+        return env_val.strip(), "os.environ"
+    return default, "missing"
+
+
+def _get_secret(key: str, default: str | None = None) -> str | None:
+    """Read Streamlit secrets or environment variables safely when secrets.toml is absent."""
+    val, _ = _get_secret_with_source(key, default=default)
+    return val
+
+
+def _redact_api_error(text: str, secret: str) -> str:
+    """Redact API secret tokens from error messages and cap message length."""
+    redacted = text or ""
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted[:240]
 
 
 def _safe_float(value, default: float) -> float:
@@ -436,9 +460,26 @@ def get_db_pool() -> psycopg2.pool.ThreadedConnectionPool:
     )
 
 
+@st.cache_resource(show_spinner=False)
+def get_sqlalchemy_engine() -> Engine:
+    """Create and cache a SQLAlchemy engine for PostgreSQL connections."""
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url or "YOUR_" in db_url or "USER:PASSWORD" in db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    sqlalchemy_url = (
+        "postgresql+psycopg2://" + db_url.split("://", 1)[1]
+        if db_url.startswith("postgresql://")
+        else db_url
+    )
+    return create_engine(sqlalchemy_url, poolclass=NullPool, future=True)
+
+
 def reset_db_connection() -> None:
-    """Clear the cached database pool resource so subsequent queries reconnect cleanly."""
-    get_db_pool.clear()
+    """Clear cached database resources so subsequent queries reconnect cleanly."""
+    if hasattr(get_db_pool, "clear"):
+        get_db_pool.clear()
+    if hasattr(get_sqlalchemy_engine, "clear"):
+        get_sqlalchemy_engine.clear()
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -644,17 +685,108 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
+def probe_eia_endpoint(
+    respondent: str,
+    timeout: float = 12.0,
+    session: requests.Session | None = None,
+) -> dict[str, Any]:
+    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+    eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
+    cleaned_key = (eia_key or "").strip()
+    info: dict[str, Any] = {
+        "respondent": respondent,
+        "key_source": key_source,
+        "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
+        "key_len": len(cleaned_key),
+        "http_status": None,
+        "row_count": 0,
+        "paired_periods": 0,
+        "latest_period": None,
+        "computed_load_pct": None,
+        "error": None,
+    }
+    if not info["key_present"]:
+        info["error"] = "EIA_API_KEY missing or placeholder"
+        return info
+
+    url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
+    params = [
+        ("api_key", cleaned_key),
+        ("frequency", "hourly"),
+        ("data[0]", "value"),
+        ("facets[respondent][]", respondent),
+        ("facets[type][]", "D"),
+        ("facets[type][]", "DF"),
+        ("sort[0][column]", "period"),
+        ("sort[0][direction]", "desc"),
+        ("length", "48"),
+    ]
+    http_session = session if session is not None else _get_eia_http_session()
+    try:
+        resp = http_session.get(url, params=params, timeout=timeout)
+        info["http_status"] = resp.status_code
+        resp.raise_for_status()
+        payload = resp.json()
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        detail = getattr(exc, "response", None)
+        if detail is not None:
+            info["http_status"] = getattr(detail, "status_code", info["http_status"])
+            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+        else:
+            info["error"] = _redact_api_error(str(exc), cleaned_key)
+        return info
+
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        info["error"] = _redact_api_error(str(msg), cleaned_key)
+        return info
+
+    rows = payload.get("response", {}).get("data", []) if isinstance(payload, dict) else []
+    info["row_count"] = len(rows)
+
+    by_period: dict[str, dict[str, float]] = {}
+    for row in rows:
+        period = row.get("period")
+        series_type = row.get("type")
+        val = row.get("value")
+        if period is None or series_type not in ("D", "DF") or val is None:
+            continue
+        try:
+            numeric_val = float(val)
+        except (TypeError, ValueError):
+            numeric_val = math.nan
+        if math.isfinite(numeric_val):
+            by_period.setdefault(str(period), {})[str(series_type)] = numeric_val
+
+    paired = [p for p, pair in by_period.items() if "D" in pair and "DF" in pair and pair["DF"] > 0]
+    info["paired_periods"] = len(paired)
+    if not paired:
+        info["error"] = "No paired D/DF records in response"
+        return info
+
+    latest_period = max(paired)
+    pair = by_period[latest_period]
+    info["latest_period"] = latest_period
+    info["computed_load_pct"] = round((pair["D"] / pair["DF"]) * 100.0, 1)
+    return info
+
+
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch and cache live EIA-930 regional load for a single balancing authority."""
-    eia_key = _get_secret("EIA_API_KEY")
-    if eia_key == "YOUR_EIA_API_KEY_HERE":
-        eia_key = None
-    return fetch_eia_region_load(
-        respondent=respondent,
-        api_key=eia_key,
-        session=_get_eia_http_session(),
-    )
+    """Fetch live EIA-930 demand/forecast load ratio directly from EIA v2."""
+    probe = probe_eia_endpoint(respondent, session=_get_eia_http_session())
+    if probe["computed_load_pct"] is not None and not probe["error"]:
+        return (
+            float(probe["computed_load_pct"]),
+            True,
+            f"EIA-930 {respondent} ({probe['latest_period']})",
+        )
+    status = probe["http_status"]
+    err = probe["error"] or "EIA-930 response unavailable"
+    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
+    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
+    return BASELINE_REGION_LOAD_PCT, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
@@ -753,10 +885,10 @@ def enrich_candidate_sites(
     enriched["arc_target_color"] = [list(ARC_TARGET_RGBA) for _ in range(len(enriched))]
 
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
         kpi_label = KPI_CRITICAL_STRESS_SITES
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
         kpi_label = KPI_EV_DESERT_SITES
 
     return enriched, iso_loads, kpi_label, critical_count

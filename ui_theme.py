@@ -124,6 +124,16 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         --grid-focus-offset: {t["focus_offset"]};
     }}
 
+    :root, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {{
+        color-scheme: dark;
+    }}
+
+    [data-testid="stDeckGlJsonChart"],
+    [data-testid="stDeckGlJsonChart"] iframe {{
+        color-scheme: normal;
+        background-color: var(--grid-bg-primary);
+    }}
+
     [data-testid="stMetricValue"],
     [data-testid="stMetricValue"] > div {{
         font-family: 'Consolas', monospace;

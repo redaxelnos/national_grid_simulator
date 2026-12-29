@@ -50,7 +50,7 @@ def create_folium_map(
     boundary_geojson: dict | None = None,
 ) -> folium.Map:
     """Build a fresh Folium map using keyless CARTO tiles or an explicit tile proxy URL."""
-    style_slug = STYLE_MAP.get(style_key, "voyager")
+    style_slug = STYLE_MAP.get(style_key, "darkmatter")
     if tile_proxy_url:
         tile_url = tile_proxy_url.replace("{style}", style_slug)
     else:
@@ -207,8 +207,11 @@ def build_pydeck_layers(
                 data=trans_df,
                 get_path="path",
                 get_color="color",
+                width_units="pixels",
+                width_scale=1,
+                width_min_pixels=1.5,
+                width_max_pixels=5,
                 get_width="width" if "width" in trans_df.columns else 4,
-                width_min_pixels=2,
                 pickable=False,
             )
         )
@@ -218,16 +221,26 @@ def build_pydeck_layers(
 
     if show_candidates and candidates_df is not None and not candidates_df.empty:
         if show_arcs:
+            arc_df = candidates_df.copy()
+            if "arc_color" in arc_df.columns:
+                arc_df["arc_color"] = arc_df["arc_color"].apply(
+                    lambda c: (
+                        [c[0], c[1], c[2], 140]
+                        if isinstance(c, (list, tuple)) and len(c) >= 3
+                        else c
+                    )
+                )
             layers.append(
                 pdk.Layer(
                     "ArcLayer",
                     id="deficit_arcs",
-                    data=candidates_df,
+                    data=arc_df,
                     get_source_position="[source_lon, source_lat]",
                     get_target_position="[target_lon, target_lat]",
                     get_source_color="arc_color",
                     get_target_color="arc_target_color",
-                    get_width=2,
+                    get_width=1.5,
+                    get_tilt=10,
                     pickable=False,
                 )
             )
@@ -238,24 +251,38 @@ def build_pydeck_layers(
                 data=candidates_df,
                 get_position="[source_lon, source_lat]",
                 get_elevation="elevation",
-                elevation_scale=25,
+                elevation_scale=1,
                 radius=450,
+                radius_units="meters",
+                disk_resolution=12,
                 get_fill_color="pillar_color",
+                extruded=True,
                 pickable=True,
                 auto_highlight=True,
             )
         )
 
     if show_chargers and chargers_df is not None and not chargers_df.empty:
+        halo_df = chargers_df.copy()
+        if "color_halo" in halo_df.columns:
+            halo_df["color_halo"] = halo_df["color_halo"].apply(
+                lambda c: (
+                    [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                )
+            )
         layers.append(
             pdk.Layer(
                 "ScatterplotLayer",
                 id="charger_halo",
-                data=chargers_df,
+                data=halo_df,
                 get_position="[lon, lat]",
-                get_fill_color="color_halo",
-                get_radius=900,
-                stroked=False,
+                filled=False,
+                stroked=True,
+                get_line_color="color_halo",
+                get_line_width=1.5,
+                line_width_units="pixels",
+                get_radius=1200,
+                radius_units="meters",
                 pickable=False,
             )
         )
@@ -265,10 +292,13 @@ def build_pydeck_layers(
                 id="charger_core",
                 data=chargers_df,
                 get_position="[lon, lat]",
-                get_elevation=40,
-                elevation_scale=15,
-                radius=320,
+                get_elevation=20,
+                elevation_scale=1,
+                radius=600,
+                radius_units="meters",
+                disk_resolution=12,
                 get_fill_color="color_core",
+                extruded=True,
                 pickable=True,
                 auto_highlight=True,
             )
@@ -355,7 +385,7 @@ def render_3d_telemetry_map(
     )
 
     deck = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Voyager"]),
+        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
         initial_view_state=pdk.ViewState(
             latitude=view_lat,
             longitude=view_lon,

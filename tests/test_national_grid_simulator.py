@@ -130,16 +130,38 @@ def test_single_entrypoint_page_config_render_app_and_st_folium() -> None:
 def test_sidebar_controls_render_under_live_and_fallback_telemetry(
     is_live_grid_load: bool,
 ) -> None:
-    mock_load = (
-        (82.5, True, "Live EIA-930 (PJM)")
+    mock_probe = (
+        {
+            "respondent": "PJM",
+            "key_source": "st.secrets",
+            "key_present": True,
+            "key_len": 8,
+            "http_status": 200,
+            "row_count": 2,
+            "paired_periods": 1,
+            "latest_period": "2026-12-29T00",
+            "computed_load_pct": 82.5,
+            "error": None,
+        }
         if is_live_grid_load
-        else (70.0, False, "Baseline Fallback (PJM)")
+        else {
+            "respondent": "PJM",
+            "key_source": "missing",
+            "key_present": False,
+            "key_len": 0,
+            "http_status": None,
+            "row_count": 0,
+            "paired_periods": 0,
+            "latest_period": None,
+            "computed_load_pct": None,
+            "error": "EIA_API_KEY missing or placeholder",
+        }
     )
 
     with (
         patch("psycopg2.connect", return_value=_make_mock_conn()),
         patch("pandas.read_sql", side_effect=_mock_read_sql),
-        patch("simulator.data_access.fetch_eia_region_load", return_value=mock_load),
+        patch("simulator.data_access.probe_eia_endpoint", return_value=mock_probe),
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=None),
     ):
@@ -165,7 +187,7 @@ def test_sidebar_controls_render_under_live_and_fallback_telemetry(
     if is_live_grid_load:
         assert "LIVE EIA-930" in sidebar_md
     else:
-        assert "EIA-930 FALLBACK" in sidebar_md
+        assert "FALLBACK LOAD" in sidebar_md
 
 
 def test_missing_secrets_renders_degraded_notices_without_crashing(monkeypatch) -> None:
@@ -213,13 +235,13 @@ def test_iso_preset_mode_skips_2d_map_and_switches_3d_basemap() -> None:
         assert not at.exception, f"Unexpected exception: {at.exception}"
         assert folium_calls == []
         assert len(captured_decks) == 1
-        assert "voyager-gl-style" in captured_decks[-1].map_style
+        assert "dark-matter-gl-style" in captured_decks[-1].map_style
         layer_ids = [layer.id for layer in captured_decks[-1].layers]
         assert "charger_core" in layer_ids
 
-        at.sidebar.selectbox(key="basemap_style_selector").select("Dark Matter").run()
+        at.sidebar.selectbox(key="basemap_style_selector").select("Voyager").run()
         assert not at.exception
-        assert "dark-matter-gl-style" in captured_decks[-1].map_style
+        assert "voyager-gl-style" in captured_decks[-1].map_style
 
         at.sidebar.selectbox(key="basemap_style_selector").select("Positron").run()
         assert not at.exception
@@ -351,8 +373,8 @@ def test_pillar_elevations_are_clipped() -> None:
             is_stress_mode=stress_mode,
             load_fetcher=fake_fetcher,
         )
-        assert enriched["elevation"].min() >= 40.0
-        assert enriched["elevation"].max() <= 400.0
+        assert enriched["elevation"].min() >= 50.0
+        assert enriched["elevation"].max() <= 1800.0
 
 
 def test_dynamic_zoom_frames_all_14_iso_presets() -> None:

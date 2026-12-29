@@ -20,9 +20,9 @@ ARC_TARGET_RGBA = [86, 227, 159, 210]
 HUB_CORE_RGBA = [86, 227, 159, 255]
 HUB_HALO_RGBA = [86, 227, 159, 180]
 
-VOLTAGE_HIGH_RGBA = [255, 107, 158, 240]
-VOLTAGE_MID_RGBA = [245, 166, 35, 235]
-VOLTAGE_LOW_RGBA = [86, 180, 233, 230]
+VOLTAGE_HIGH_RGBA = [255, 107, 158, 195]
+VOLTAGE_MID_RGBA = [245, 166, 35, 185]
+VOLTAGE_LOW_RGBA = [86, 180, 233, 175]
 
 
 def get_voltage_color(voltage_kv: float) -> list[int]:
@@ -39,10 +39,10 @@ def get_voltage_width(voltage_kv: float) -> float:
     """Map transmission line voltage (kV) to consistent pixel line widths."""
     val = float(voltage_kv or 0)
     if val >= 500:
-        return 7.0
+        return 6.0
     if val >= 230:
-        return 4.5
-    return 2.5
+        return 4.0
+    return 2.0
 
 
 def build_map_legend_html(is_stress_mode: bool, show_arcs: bool = True) -> str:

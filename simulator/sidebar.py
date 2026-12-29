@@ -21,7 +21,12 @@ from grid_domain import (
     VISUAL_MODES,
     get_or_fetch_iso_load,
 )
-from simulator.data_access import geocode_location
+from simulator.data_access import (
+    _get_secret,
+    fetch_real_time_grid_load,
+    geocode_location,
+    probe_eia_endpoint,
+)
 from tract_lookup import is_lookup_disabled_by_env
 
 LAYER_FOCUS_OPTIONS = [
@@ -157,7 +162,7 @@ def render_sidebar() -> SidebarState:
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
         BASEMAP_STYLES,
-        index=0,
+        index=2,
         key="basemap_style_selector",
     )
 
@@ -243,6 +248,39 @@ def render_sidebar_telemetry_status(
     render_heading("Grid Telemetry Status", level=2, emoji="📡", sidebar=True)
 
     primary_code = region_governing_isos[0][0] if region_governing_isos else "MISO"
+
+    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if show_eia_debug:
+        with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+            if st.button(
+                "🔄 Refresh EIA-930 Cache",
+                key="refresh_eia_cache_btn",
+                use_container_width=True,
+            ):
+                if hasattr(fetch_real_time_grid_load, "clear"):
+                    fetch_real_time_grid_load.clear()
+                st.rerun()
+            probe_res = probe_eia_endpoint(primary_code)
+            st.json(
+                {
+                    "respondent": probe_res["respondent"],
+                    "key_source": probe_res["key_source"],
+                    "key_present": probe_res["key_present"],
+                    "key_len": probe_res["key_len"],
+                    "http_status": probe_res["http_status"],
+                    "row_count": probe_res["row_count"],
+                    "paired_periods": probe_res["paired_periods"],
+                    "latest_period": probe_res["latest_period"],
+                    "computed_load_pct": probe_res["computed_load_pct"],
+                    "error": probe_res["error"],
+                }
+            )
+
     primary_load, primary_is_live, primary_source = get_or_fetch_iso_load(
         iso_loads, primary_code, load_fetcher
     )
@@ -256,15 +294,17 @@ def render_sidebar_telemetry_status(
 
     if primary_is_live:
         st.sidebar.markdown(
-            f'<span class="live-badge">LIVE EIA-930 ({html.escape(primary_code)}): '
+            f'<span class="live-badge">LIVE EIA-930 LOAD ({html.escape(primary_code)}): '
             f"{primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(primary_source)
     else:
         st.sidebar.markdown(
-            f'<span class="fallback-badge">EIA-930 FALLBACK ({html.escape(primary_code)}): '
-            f"{primary_load:.1f}% ({html.escape(primary_source)})</span>",
+            f'<span class="fallback-badge">FALLBACK LOAD ({html.escape(primary_code)}): '
+            f"{primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(primary_source)
 
     return primary_load, primary_is_live, primary_source

@@ -45,6 +45,8 @@ from simulator.data_access import (
     DataStatus,
     _get_eia_http_session,
     _get_secret,
+    _get_secret_with_source,
+    _redact_api_error,
     _validate_geojson_coordinates,
     cached_fetch_tract_geoid,
     calculate_national_section_30c_credit,
@@ -64,9 +66,11 @@ from simulator.data_access import (
     get_db_connection,
     get_db_pool,
     get_iso_for_point,
+    get_sqlalchemy_engine,
     get_tract_eligibility_table,
     normalize_ports_field,
     normalize_text_field,
+    probe_eia_endpoint,
     reset_db_connection,
     validate_custom_polygon,
     verify_site_tract,
@@ -126,6 +130,8 @@ __all__ = [
     "SidebarState",
     "_get_eia_http_session",
     "_get_secret",
+    "_get_secret_with_source",
+    "_redact_api_error",
     "_validate_geojson_coordinates",
     "build_pydeck_layers",
     "cached_fetch_tract_geoid",
@@ -148,11 +154,13 @@ __all__ = [
     "get_db_connection",
     "get_db_pool",
     "get_iso_for_point",
+    "get_sqlalchemy_engine",
     "get_tile_proxy_url",
     "get_tract_eligibility_table",
     "normalize_ports_field",
     "normalize_text_field",
     "parse_map_selection",
+    "probe_eia_endpoint",
     "render_app",
     "reset_db_connection",
     "reset_drawn_boundary",
@@ -225,8 +233,9 @@ def render_app() -> None:
 
     if not is_live_grid_load:
         st.warning(
-            f"Live EIA-930 telemetry unavailable for **{primary_iso_code}** ({load_source}); "
-            f"using baseline regional load estimate ({live_region_load:.1f}%)."
+            f"**EIA-930 Live Fetch Failed ({load_source}):** "
+            f"using {live_region_load:.1f}% planning fallback for **{primary_iso_code}**. "
+            'Set `EIA_DEBUG = "true"` in Secrets to inspect diagnostics.'
         )
 
     polygon_geojson = canonicalize_polygon_geojson(active_polygon)

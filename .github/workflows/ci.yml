@@ -74,6 +74,7 @@ jobs:
           import pydeck
           import requests
           import shapely
+          import sqlalchemy
           import streamlit
           import streamlit_folium
           print('All national_grid_simulator dependencies imported successfully')
