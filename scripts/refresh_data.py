@@ -2,19 +2,103 @@
 
 import json
 import os
+import re
 import sys
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
 
 import psycopg2
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 15
+REDACTED_PLACEHOLDER = "[REDACTED]"
+_URL_PATTERN = re.compile(r"(?:https?|postgres(?:ql)?)://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def _collect_secrets() -> list[str]:
+    """Collect non-empty secret environment values (and encoded forms) to scrub."""
+    raw_secrets: set[str] = set()
+    for env_name in ("EIA_API_KEY", "DATABASE_URL"):
+        val = os.environ.get(env_name, "").strip()
+        if not val:
+            continue
+        raw_secrets.add(val)
+        if env_name == "DATABASE_URL":
+            try:
+                parsed = urlsplit(val)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.password and len(parsed.password) >= 4:
+                raw_secrets.add(parsed.password)
+
+    expanded: set[str] = set()
+    for secret in raw_secrets:
+        expanded.add(secret)
+        encoded = quote(secret, safe="")
+        encoded_plus = quote_plus(secret)
+        if encoded:
+            expanded.add(encoded)
+        if encoded_plus:
+            expanded.add(encoded_plus)
+
+    return sorted(expanded, key=len, reverse=True)
+
+
+def _strip_url_query_and_userinfo(match: re.Match[str]) -> str:
+    raw_url = match.group(0)
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return raw_url.split("?", 1)[0]
+
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+
+    if netloc == parsed.netloc and not parsed.query and not parsed.fragment:
+        return raw_url
+
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def redact_string(text: str, secrets: Iterable[str] | None = None) -> str:
+    """Scrub secret values and strip URL query strings/credentials from text."""
+    secret_values = (
+        _collect_secrets()
+        if secrets is None
+        else sorted({s for s in secrets if s}, key=len, reverse=True)
+    )
+    sanitized = text
+    for secret in secret_values:
+        if secret in sanitized:
+            sanitized = sanitized.replace(secret, REDACTED_PLACEHOLDER)
+    return _URL_PATTERN.sub(_strip_url_query_and_userinfo, sanitized)
+
+
+def sanitize_manifest(value: Any, secrets: Iterable[str] | None = None) -> Any:
+    """Recursively redact secrets and URL query parameters from a manifest structure."""
+    secret_values = (
+        _collect_secrets()
+        if secrets is None
+        else sorted({s for s in secrets if s}, key=len, reverse=True)
+    )
+    if isinstance(value, str):
+        return redact_string(value, secret_values)
+    if isinstance(value, dict):
+        return {k: sanitize_manifest(v, secret_values) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_manifest(item, secret_values) for item in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_manifest(item, secret_values) for item in value)
+    return value
 
 
 def check_carto_tiles() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     url = "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png"
     entry = {
         "source": "carto_basemap_tiles",
@@ -31,12 +115,16 @@ def check_carto_tiles() -> dict:
             entry["error"] = f"CARTO tile endpoint returned HTTP {resp.status_code}"
     except (requests.RequestException, OSError) as exc:
         entry["status"] = "error"
-        entry["error"] = str(exc)
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            entry["http_status"] = exc.response.status_code
+            entry["error"] = f"CARTO tile endpoint returned HTTP {exc.response.status_code}"
+        else:
+            entry["error"] = f"CARTO tile request failed ({type(exc).__name__})"
     return entry
 
 
 def check_eia_api() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
     base_url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
     entry = {
@@ -71,12 +159,16 @@ def check_eia_api() -> dict:
             entry["error"] = "EIA-930 API returned 0 records for PJM"
     except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
         entry["status"] = "error"
-        entry["error"] = str(exc)
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            entry["http_status"] = exc.response.status_code
+            entry["error"] = f"EIA-930 API returned HTTP {exc.response.status_code}"
+        else:
+            entry["error"] = f"EIA-930 request failed ({type(exc).__name__})"
     return entry
 
 
 def check_postgis() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     db_url = os.environ.get("DATABASE_URL", "").strip()
     entry = {
         "source": "supabase_postgis_transmission_lines",
@@ -103,7 +195,7 @@ def check_postgis() -> dict:
             conn.close()
     except (psycopg2.Error, ValueError, TypeError, OSError) as exc:
         entry["status"] = "error"
-        entry["error"] = str(exc)
+        entry["error"] = f"PostGIS check failed ({type(exc).__name__})"
     return entry
 
 
@@ -111,13 +203,15 @@ def main() -> int:
     results = [check_carto_tiles(), check_eia_api(), check_postgis()]
     hard_errors = [r for r in results if r["status"] == "error"]
 
-    manifest = {
-        "repository": "redaxelnos/national_grid_simulator",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "sources_checked": len(results),
-        "sources_healthy": sum(1 for r in results if r["status"] == "ok"),
-        "datasets": results,
-    }
+    manifest = sanitize_manifest(
+        {
+            "repository": "redaxelnos/national_grid_simulator",
+            "generated_at": datetime.now(UTC).isoformat(),
+            "sources_checked": len(results),
+            "sources_healthy": sum(1 for r in results if r["status"] == "ok"),
+            "datasets": results,
+        }
+    )
 
     if len(hard_errors) == len(results):
         print("All upstream checks failed; refusing to write manifest.", file=sys.stderr)

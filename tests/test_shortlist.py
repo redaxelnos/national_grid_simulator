@@ -25,6 +25,8 @@ from shortlist_utils import (  # noqa: E402
     export_shortlist_csv,
     export_shortlist_geojson,
     min_max_normalize,
+    sanitize_csv_cell,
+    sanitize_dataframe_for_csv,
 )
 
 
@@ -82,7 +84,11 @@ def test_min_max_normalize_handles_edge_cases():
     assert list(min_max_normalize(pd.Series([7.0, 7.0]), invert=True)) == [0.5, 0.5]
     assert list(min_max_normalize(pd.Series([np.nan, np.nan]))) == [0.5, 0.5]
     assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0])))) == [0.0, 0.5, 1.0]
-    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [1.0, 0.5, 0.0]
+    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [
+        1.0,
+        0.5,
+        0.0,
+    ]
 
 
 def test_suitability_scores_deterministic_and_sensitive_to_weights():
@@ -185,7 +191,11 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "Draw":
                 for kw in node.keywords:
-                    if kw.arg == "export" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    if (
+                        kw.arg == "export"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ):
                         draw_export_true = True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "dataframe":
                 kw_map = {kw.arg: kw.value for kw in node.keywords}
@@ -202,5 +212,517 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
                 download_buttons += 1
 
     assert draw_export_true, "Folium Draw control must set export=True"
-    assert dataframe_selectable, "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    assert dataframe_selectable, (
+        "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    )
     assert download_buttons >= 2, "Expected CSV and GeoJSON st.download_button widgets"
+
+
+def test_download_buttons_use_deferred_callables_and_ignore_rerun():
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    render_app_fn = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "render_app"
+        ),
+        None,
+    )
+    assert render_app_fn is not None, "Expected render_app() function in national_grid_simulator.py"
+
+    nested_defs: dict[str, ast.FunctionDef] = {}
+    eager_export_calls: list[str] = []
+
+    def _visit_non_deferred(node: ast.AST) -> None:
+        if isinstance(node, ast.FunctionDef) and node is not render_app_fn:
+            nested_defs[node.name] = node
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {
+                "export_shortlist_csv",
+                "export_shortlist_geojson",
+            }:
+                eager_export_calls.append(node.func.id)
+        for child in ast.iter_child_nodes(node):
+            _visit_non_deferred(child)
+
+    _visit_non_deferred(render_app_fn)
+    assert not eager_export_calls, (
+        f"render_app() must not call shortlist exporters eagerly: {eager_export_calls}"
+    )
+
+    download_calls: dict[str, dict[str, ast.AST]] = {}
+    for node in ast.walk(render_app_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "download_button"
+        ):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            key_node = kw_map.get("key")
+            if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                download_calls[key_node.value] = kw_map
+
+    for expected_key in ("national_download_csv", "national_download_geojson"):
+        assert expected_key in download_calls, (
+            f"Missing st.download_button with key={expected_key!r}"
+        )
+        kw_map = download_calls[expected_key]
+
+        on_click_node = kw_map.get("on_click")
+        assert isinstance(on_click_node, ast.Constant) and on_click_node.value == "ignore", (
+            f"{expected_key} must set on_click='ignore'"
+        )
+
+        data_node = kw_map.get("data")
+        assert data_node is not None, f"{expected_key} must pass data="
+        if isinstance(data_node, ast.Lambda):
+            assert len(data_node.args.args) == 0, f"{expected_key} lambda must take zero arguments"
+        elif isinstance(data_node, ast.Name) and data_node.id in nested_defs:
+            fn_def = nested_defs[data_node.id]
+            assert len(fn_def.args.args) == 0, f"{expected_key} callable must take zero arguments"
+            for sub in ast.walk(fn_def):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "st"
+                ):
+                    pytest.fail(
+                        f"Deferred callable {fn_def.name} must not call Streamlit UI commands"
+                    )
+        else:
+            pytest.fail(
+                f"{expected_key} data= must be a zero-argument callable, got {ast.dump(data_node)}"
+            )
+
+
+class _DummyContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def metric(self, *args, **kwargs):
+        return None
+
+
+class _FakeSidebar:
+    def header(self, *args, **kwargs):
+        return None
+
+    def markdown(self, *args, **kwargs):
+        return None
+
+    def caption(self, *args, **kwargs):
+        return None
+
+    def success(self, *args, **kwargs):
+        return None
+
+    def warning(self, *args, **kwargs):
+        return None
+
+    def radio(self, label, options, index=0, **kwargs):
+        return options[index]
+
+    def selectbox(self, label, options, index=0, **kwargs):
+        return options[index]
+
+    def checkbox(self, label, value=False, **kwargs):
+        return value
+
+    def slider(self, label, min_value=None, max_value=None, value=None, **kwargs):
+        return value
+
+    def button(self, *args, **kwargs):
+        return False
+
+    def expander(self, *args, **kwargs):
+        return _DummyContext()
+
+    def form(self, *args, **kwargs):
+        return _DummyContext()
+
+
+class _FakeStreamlit:
+    def __init__(self):
+        self.session_state: dict = {}
+        self.sidebar = _FakeSidebar()
+        self.download_buttons: dict[str, dict] = {}
+
+    def set_page_config(self, *args, **kwargs):
+        return None
+
+    def markdown(self, *args, **kwargs):
+        return None
+
+    def title(self, *args, **kwargs):
+        return None
+
+    def subheader(self, *args, **kwargs):
+        return None
+
+    def caption(self, *args, **kwargs):
+        return None
+
+    def info(self, *args, **kwargs):
+        return None
+
+    def warning(self, *args, **kwargs):
+        return None
+
+    def error(self, *args, **kwargs):
+        return None
+
+    def metric(self, *args, **kwargs):
+        return None
+
+    def button(self, *args, **kwargs):
+        return False
+
+    def columns(self, spec, **kwargs):
+        count = spec if isinstance(spec, int) else len(spec)
+        return [_DummyContext() for _ in range(count)]
+
+    def container(self, *args, **kwargs):
+        return _DummyContext()
+
+    def expander(self, *args, **kwargs):
+        return _DummyContext()
+
+    def spinner(self, *args, **kwargs):
+        return _DummyContext()
+
+    def pydeck_chart(self, *args, **kwargs):
+        return None
+
+    def dataframe(self, *args, **kwargs):
+        return None
+
+    def download_button(self, label, data, **kwargs):
+        record = {"label": label, "data": data, **kwargs}
+        self.download_buttons[kwargs["key"]] = record
+        return False
+
+    def stop(self):
+        raise RuntimeError("st.stop() called unexpectedly")
+
+
+def _run_render_app_with_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    candidates_df: pd.DataFrame,
+    chargers_df: pd.DataFrame | None = None,
+) -> tuple[_FakeStreamlit, dict[str, int]]:
+    import national_grid_simulator as ngs
+
+    fake_st = _FakeStreamlit()
+    call_counts = {"csv": 0, "geojson": 0}
+
+    if chargers_df is None:
+        chargers_df = pd.DataFrame(
+            [
+                {
+                    "site_iso_code": "PJM",
+                    "site_iso_name": "PJM Interconnection",
+                    "source_lat": 40.44,
+                    "source_lon": -79.99,
+                }
+            ]
+        )
+
+    enriched_candidates = candidates_df.copy()
+    if not enriched_candidates.empty:
+        if "site_iso_code" not in enriched_candidates.columns:
+            enriched_candidates["site_iso_code"] = "PJM"
+        if "site_iso_name" not in enriched_candidates.columns:
+            enriched_candidates["site_iso_name"] = "PJM Interconnection"
+
+    def _spy_csv(df: pd.DataFrame | None) -> bytes:
+        call_counts["csv"] += 1
+        return export_shortlist_csv(df)
+
+    def _spy_geojson(df: pd.DataFrame | None) -> bytes:
+        call_counts["geojson"] += 1
+        return export_shortlist_geojson(df)
+
+    monkeypatch.setattr(ngs, "st", fake_st)
+    monkeypatch.setattr(ngs, "export_shortlist_csv", _spy_csv)
+    monkeypatch.setattr(ngs, "export_shortlist_geojson", _spy_geojson)
+    monkeypatch.setattr(
+        ngs, "fetch_real_time_grid_load", lambda iso_code: (72.5, True, "Mock EIA-930")
+    )
+    monkeypatch.setattr(
+        ngs,
+        "fetch_iso_full_dataset",
+        lambda polygon_str, candidate_cap, charger_cap: (
+            enriched_candidates,
+            chargers_df,
+            True,
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        ngs,
+        "fetch_transmission_lines",
+        lambda polygon_str, transmission_cap: (pd.DataFrame(), []),
+    )
+    monkeypatch.setattr(
+        ngs,
+        "enrich_candidate_sites",
+        lambda **kwargs: (
+            kwargs["df"],
+            {"PJM": (72.5, True, "Mock EIA-930")},
+            "EV Desert Sites",
+            len(kwargs["df"]),
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        ngs,
+        "enrich_active_chargers",
+        lambda **kwargs: kwargs["chargers_df"],
+    )
+    monkeypatch.setattr(
+        ngs,
+        "build_viewport_deck_layers",
+        lambda **kwargs: (
+            [],
+            {
+                "arcs_guarded": False,
+                "arcs_sampled": 0,
+                "halos_guarded": False,
+                "bucketed": False,
+                "candidates_rendered": len(kwargs["candidates_df"]),
+                "chargers_rendered": len(kwargs["chargers_df"]),
+                "arcs_rendered": False,
+            },
+        ),
+    )
+    monkeypatch.setattr(ngs, "_safe_render_viz_summary", lambda *args, **kwargs: None)
+
+    ngs.render_app()
+    return fake_st, call_counts
+
+
+def test_render_app_defers_shortlist_exports_until_clicked(monkeypatch: pytest.MonkeyPatch):
+    fake_st, call_counts = _run_render_app_with_mocks(monkeypatch, _sample_national_candidates())
+
+    assert call_counts == {"csv": 0, "geojson": 0}
+
+    csv_btn = fake_st.download_buttons["national_download_csv"]
+    geo_btn = fake_st.download_buttons["national_download_geojson"]
+
+    assert csv_btn["label"] == "⬇️ Export Ranked CSV"
+    assert csv_btn["mime"] == "text/csv"
+    assert csv_btn["on_click"] == "ignore"
+    assert csv_btn["disabled"] is False
+    assert csv_btn["width"] == "stretch"
+    assert callable(csv_btn["data"])
+
+    assert geo_btn["label"] == "🗺️ Export GeoJSON"
+    assert geo_btn["mime"] == "application/geo+json"
+    assert geo_btn["on_click"] == "ignore"
+    assert geo_btn["disabled"] is False
+    assert geo_btn["width"] == "stretch"
+    assert callable(geo_btn["data"])
+
+    # Trigger deferred callables on demand
+    csv_bytes = csv_btn["data"]()
+    geo_bytes = geo_btn["data"]()
+    assert call_counts == {"csv": 1, "geojson": 1}
+    assert len(csv_bytes) > 0
+    assert json.loads(geo_bytes.decode("utf-8"))["type"] == "FeatureCollection"
+
+    # Empty shortlist state keeps buttons disabled and returns safe empty payloads if invoked
+    empty_df = pd.DataFrame(columns=list(_sample_national_candidates().columns))
+    empty_st, empty_counts = _run_render_app_with_mocks(monkeypatch, empty_df)
+    assert empty_counts == {"csv": 0, "geojson": 0}
+
+    empty_csv_btn = empty_st.download_buttons["national_download_csv"]
+    empty_geo_btn = empty_st.download_buttons["national_download_geojson"]
+    assert empty_csv_btn["disabled"] is True
+    assert empty_geo_btn["disabled"] is True
+    assert empty_csv_btn["on_click"] == "ignore"
+    assert empty_geo_btn["on_click"] == "ignore"
+    assert empty_csv_btn["data"]() == b""
+    assert json.loads(empty_geo_btn["data"]().decode("utf-8")) == {
+        "type": "FeatureCollection",
+        "features": [],
+    }
+    assert empty_counts == {"csv": 0, "geojson": 0}
+
+
+def test_deferred_download_callables_match_direct_exports_5000_rows(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(42)
+    n = 5000
+    large_df = pd.DataFrame(
+        {
+            "site_name": [f"Station {i:05d}" for i in range(n)],
+            "site_title": [f"Station {i:05d}" for i in range(n)],
+            "status": ["EV Desert (>2.0 mi)"] * n,
+            "dist_miles": rng.uniform(0.1, 12.0, n),
+            "trans_dist_miles": rng.uniform(0.1, 8.0, n),
+            "real_grid_stress": rng.uniform(60.0, 140.0, n),
+            "stress_score_str": ["95.0"] * n,
+            "is_j40_dac": rng.choice([True, False], n),
+            "j40_status": ["Yes (Priority Funding Eligible)"] * n,
+            "source_lat": rng.uniform(30.0, 45.0, n),
+            "source_lon": rng.uniform(-115.0, -75.0, n),
+            "nearest_charger": ["Anchor Hub"] * n,
+            "target_lat": rng.uniform(30.0, 45.0, n),
+            "target_lon": rng.uniform(-115.0, -75.0, n),
+            "insight": ["High impact EV desert"] * n,
+            "site_iso_code": ["PJM"] * n,
+            "site_iso_name": ["PJM Interconnection"] * n,
+            "pillar_color": [[255, 45, 85, 230]] * n,
+            "arc_color": [[255, 45, 85, 180]] * n,
+            "arc_target_color": [[0, 255, 136, 250]] * n,
+            "elevation": rng.uniform(40.0, 1500.0, n),
+        }
+    )
+
+    fake_st, call_counts = _run_render_app_with_mocks(monkeypatch, large_df)
+    assert call_counts == {"csv": 0, "geojson": 0}
+
+    expected_ranked = compute_suitability_scores(large_df, DEFAULT_WEIGHTS)
+    expected_csv = export_shortlist_csv(expected_ranked)
+    expected_geojson = export_shortlist_geojson(expected_ranked)
+
+    actual_csv = fake_st.download_buttons["national_download_csv"]["data"]()
+    actual_geojson = fake_st.download_buttons["national_download_geojson"]["data"]()
+
+    assert call_counts == {"csv": 1, "geojson": 1}
+    assert actual_csv == expected_csv
+    assert actual_geojson == expected_geojson
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("=SUM(1,2)", "'=SUM(1,2)"),
+        ("+1+1", "'+1+1"),
+        ("-2+3", "'-2+3"),
+        ("@SUM(1,1)", "'@SUM(1,1)"),
+        ("\t=SUM(1,2)", "'\t=SUM(1,2)"),
+        ("\r=SUM(1,2)", "'\r'=SUM(1,2)"),
+        ("  =SUM(2,3) ", "'  =SUM(2,3) "),
+        (" \tStation", "' \tStation"),
+        ("Safe Hub\n=SUM(3,4)", "Safe Hub\n'=SUM(3,4)"),
+        ("Safe Hub\r\n  +1+1", "Safe Hub\r\n'  +1+1"),
+        ("-79.9959", "-79.9959"),
+        ("-42", "-42"),
+        ("Corridor Hub A", "Corridor Hub A"),
+        ("", ""),
+        (-79.9959, -79.9959),
+        (-5, -5),
+        (None, None),
+    ],
+)
+def test_sanitize_csv_cell_neutralizes_formulas_and_preserves_numbers(raw, expected):
+    assert sanitize_csv_cell(raw) == expected
+
+
+def test_sanitize_csv_cell_preserves_nan():
+    result = sanitize_csv_cell(np.nan)
+    assert isinstance(result, float) and np.isnan(result)
+
+
+def test_sanitize_dataframe_for_csv_preserves_input_dtypes_and_sanitizes_headers():
+    original = pd.DataFrame(
+        {
+            "=Header": ["=SUM(1,2)", None, "Safe"],
+            "source_lon": [-79.9959, -80.05, np.nan],
+            "rank": [1, 2, 3],
+        }
+    )
+    sanitized = sanitize_dataframe_for_csv(original)
+
+    assert list(original.columns) == ["=Header", "source_lon", "rank"]
+    assert original["=Header"].iloc[0] == "=SUM(1,2)"
+
+    assert list(sanitized.columns) == ["'=Header", "source_lon", "rank"]
+    assert sanitized["'=Header"].iloc[0] == "'=SUM(1,2)"
+    assert pd.isna(sanitized["'=Header"].iloc[1])
+    assert sanitized["'=Header"].iloc[2] == "Safe"
+    assert pd.api.types.is_float_dtype(sanitized["source_lon"])
+    assert pd.api.types.is_integer_dtype(sanitized["rank"])
+    assert sanitized["source_lon"].iloc[0] == -79.9959
+    assert pd.isna(sanitized["source_lon"].iloc[2])
+
+
+def test_export_shortlist_csv_neutralizes_formula_injection_and_preserves_geojson():
+    df = pd.DataFrame(
+        [
+            {
+                "site_name": "=SUM(1,2)",
+                "site_title": "  =SUM(2,3) ",
+                "status": "@SUM(1,1)",
+                "dist_miles": 6.5,
+                "trans_dist_miles": 0.3,
+                "real_grid_stress": 82.0,
+                "is_j40_dac": True,
+                "j40_status": "-2+3",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "nearest_charger": "Safe Hub\n=SUM(3,4)",
+                "insight": "+1+1",
+                "notes": None,
+            },
+            {
+                "site_name": "\t=HYPERLINK(1,2)",
+                "site_title": "Corridor Hub B",
+                "status": "Well-Served",
+                "dist_miles": 0.5,
+                "trans_dist_miles": 2.0,
+                "real_grid_stress": 95.0,
+                "is_j40_dac": False,
+                "j40_status": "No",
+                "source_lat": 40.5,
+                "source_lon": -80.05,
+                "nearest_charger": "North DCFC",
+                "insight": np.nan,
+                "notes": "-79.9959",
+            },
+        ]
+    )
+
+    ranked = compute_suitability_scores(df, DEFAULT_WEIGHTS)
+    csv_text = export_shortlist_csv(ranked).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+
+    assert len(rows) == 2
+    by_rank = {row["Rank"]: row for row in rows}
+    row1 = by_rank["1"]
+    row2 = by_rank["2"]
+
+    assert row1["Raw Site Name"] == "'=SUM(1,2)"
+    assert row1["Site Name"] == "'  =SUM(2,3) "
+    assert row1["Classification"] == "'@SUM(1,1)"
+    assert row1["Justice40 DAC Status"] == "'-2+3"
+    assert row1["Nearest Active DCFC Hub"] == "Safe Hub\n'=SUM(3,4)"
+    assert row1["Executive Insight"] == "'+1+1"
+    assert row1["Longitude"] == "-79.9959"
+    assert row1["Notes"] == ""
+
+    assert row2["Raw Site Name"] == "'\t=HYPERLINK(1,2)"
+    assert row2["Site Name"] == "Corridor Hub B"
+    assert row2["Executive Insight"] == ""
+    assert row2["Longitude"] == "-80.05"
+    assert row2["Notes"] == "-79.9959"
+
+    # GeoJSON must preserve raw unprefixed JSON string values.
+    fc = json.loads(export_shortlist_geojson(ranked).decode("utf-8"))
+    props1 = fc["features"][0]["properties"]
+    assert props1["site_name"] == "=SUM(1,2)"
+    assert props1["site_title"] == "  =SUM(2,3) "
+    assert props1["nearest_charger"] == "Safe Hub\n=SUM(3,4)"
+    assert props1["insight"] == "+1+1"
+    assert props1["notes"] is None

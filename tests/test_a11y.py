@@ -1,15 +1,12 @@
 import ast
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+import a11y_helpers
 
-import a11y_helpers  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_build_heading_html_decouples_semantic_and_visual_levels():
@@ -46,7 +43,9 @@ def test_live_region_politeness_and_roles():
 
 def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
     source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    dossier_source = (REPO_ROOT / "grid_domain" / "dossier.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+    dossier_tree = ast.parse(dossier_source)
 
     assert "from a11y_helpers import" in source
     assert "•" not in source
@@ -57,17 +56,18 @@ def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
     assert 'mount_live_region("national-capex-status"' in source
 
     heading_levels = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "render_heading"
-        ):
-            heading_levels.extend(
-                kw.value.value
-                for kw in node.keywords
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant)
-            )
+    for parsed_tree in (tree, dossier_tree):
+        for node in ast.walk(parsed_tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "render_heading"
+            ):
+                heading_levels.extend(
+                    kw.value.value
+                    for kw in node.keywords
+                    if kw.arg == "level" and isinstance(kw.value, ast.Constant)
+                )
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 in heading_levels
@@ -116,8 +116,9 @@ def test_build_accessible_table_html_renders_caption_and_scope():
 
 def test_national_grid_simulator_surfaces_insight_and_hides_emojis():
     source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    dossier_source = (REPO_ROOT / "grid_domain" / "dossier.py").read_text(encoding="utf-8")
     assert 'id="charger_core"' in source
-    assert "Executive Insight:" in source
+    assert "Executive Insight:" in (source + "\n" + dossier_source)
     assert "render_viz_summary(" in source
     assert "render_accessible_table(" in source
     assert "nat_keyboard_site_selector" in source

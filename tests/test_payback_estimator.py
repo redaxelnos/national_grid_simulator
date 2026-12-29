@@ -44,21 +44,37 @@ def test_estimate_national_site_defaults_iso_rates_and_gap_sensitivity():
 
 def test_calculate_national_section_30c_credit_rules():
     assert math.isclose(
-        ngs.calculate_national_section_30c_credit(400000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=True),
+        ngs.calculate_national_section_30c_credit(
+            400000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=True
+        ),
         120000.0,
     )
     assert math.isclose(
-        ngs.calculate_national_section_30c_credit(400000.0, 4, pwa_met=False, is_j40_dac=True, apply_credit=True),
+        ngs.calculate_national_section_30c_credit(
+            400000.0, 4, pwa_met=False, is_j40_dac=True, apply_credit=True
+        ),
         24000.0,
     )
     # Per-port $100,000 cap
     assert math.isclose(
-        ngs.calculate_national_section_30c_credit(2000000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=True),
+        ngs.calculate_national_section_30c_credit(
+            2000000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=True
+        ),
         400000.0,
     )
     # Disabled toggle or non-J40 site forces $0
-    assert ngs.calculate_national_section_30c_credit(400000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=False) == 0.0
-    assert ngs.calculate_national_section_30c_credit(400000.0, 4, pwa_met=True, is_j40_dac=False, apply_credit=True) == 0.0
+    assert (
+        ngs.calculate_national_section_30c_credit(
+            400000.0, 4, pwa_met=True, is_j40_dac=True, apply_credit=False
+        )
+        == 0.0
+    )
+    assert (
+        ngs.calculate_national_section_30c_credit(
+            400000.0, 4, pwa_met=True, is_j40_dac=False, apply_credit=True
+        )
+        == 0.0
+    )
 
 
 def test_calculate_payback_metrics_viable_and_non_viable():
@@ -234,7 +250,9 @@ def test_streamlit_national_drawer_candidate_and_charger():
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=charger_selection),
     ):
-        at_charger = AppTest.from_file(str(REPO_ROOT / "national_grid_simulator.py"), default_timeout=30)
+        at_charger = AppTest.from_file(
+            str(REPO_ROOT / "national_grid_simulator.py"), default_timeout=30
+        )
         at_charger.secrets["DATABASE_URL"] = "postgresql://test:test@localhost:5432/test"
         at_charger.secrets["EIA_API_KEY"] = "test-eia-key"
         at_charger.run()
@@ -243,4 +261,3 @@ def test_streamlit_national_drawer_candidate_and_charger():
         charger_md = "\n".join(m.value for m in at_charger.markdown)
         assert "Verified active load profile" in charger_md
         assert "Annual Energy Dispensed:" not in charger_md
-

@@ -9,7 +9,8 @@ from __future__ import annotations
 import html
 import math
 import re
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import pandas as pd
 import streamlit as st
@@ -59,9 +60,9 @@ def decorative_icon(emoji: str) -> str:
 def build_heading_html(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
     if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
@@ -92,10 +93,10 @@ def build_heading_html(
 def render_heading(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     container: Any = None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
@@ -120,7 +121,7 @@ def strip_bullet_prefix(item: str) -> str:
 def format_markdown_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
 ) -> str:
     """Format items as a native Markdown list so Streamlit emits semantic <ul>/<ol> and <li>."""
     cleaned = [strip_bullet_prefix(item) for item in items if str(item).strip()]
@@ -141,7 +142,7 @@ def format_markdown_list(
 def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
     container: Any = None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
@@ -410,7 +411,7 @@ def inject_a11y_styles(theme: str = "dark") -> None:
 def build_summary_html(
     title: str,
     summary_text: str,
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> str:
     """Build semantic HTML for a visualization text summary (WCAG 1.1.1 G95/G74)."""
     aria_label = html.escape(region_label or title)
@@ -427,7 +428,7 @@ def build_summary_html(
 def render_viz_summary(
     title: str,
     summary_text: str,
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
     st.markdown(
@@ -438,11 +439,11 @@ def render_viz_summary(
 def build_accessible_table_html(
     df: pd.DataFrame,
     caption: str,
-    columns: Optional[Sequence[str]] = None,
-    column_labels: Optional[Mapping[str, str]] = None,
-    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
     empty_message: str = "No records match the current filters.",
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> str:
     """Build a semantic HTML <table> with caption and <th scope='col'> headers (WCAG 1.1.1 G92)."""
     aria_label = html.escape(region_label or caption)
@@ -492,13 +493,13 @@ def build_accessible_table_html(
 def render_accessible_table(
     df: pd.DataFrame,
     caption: str,
-    columns: Optional[Sequence[str]] = None,
-    column_labels: Optional[Mapping[str, str]] = None,
-    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
     page_size: int = 15,
     key_prefix: str = "a11y_table",
     empty_message: str = "No records match the current filters.",
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> None:
     """Render a paginated semantic HTML data table beneath a visualization."""
     total_rows = 0 if df is None else len(df)

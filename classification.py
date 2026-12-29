@@ -41,17 +41,17 @@ def classify_transmission_stress(df):
             if m
             else f"✅ Ready to Build: High-voltage corridor stable ({d:.1f}mi)."
         )
-        for c, m, s, d in zip(crit_list, mod_list, scores_list, dists_list)
+        for c, m, s, d in zip(crit_list, mod_list, scores_list, dists_list, strict=True)
     ]
 
     pillar_color = [
         [255, 0, 128, 255] if c else ([255, 140, 0, 240] if m else [0, 229, 255, 200])
-        for c, m in zip(crit_list, mod_list)
+        for c, m in zip(crit_list, mod_list, strict=True)
     ]
 
     arc_color = [
         [255, 0, 128, 150] if c else ([255, 140, 0, 150] if m else [0, 229, 255, 100])
-        for c, m in zip(crit_list, mod_list)
+        for c, m in zip(crit_list, mod_list, strict=True)
     ]
 
     return status, insight, pillar_color, arc_color
@@ -93,17 +93,17 @@ def classify_spatial_distance(df):
             if m
             else f"📉 Low Priority: Nearest hub is {d}mi away."
         )
-        for des, m, d in zip(desert_list, mod_list, dists_list)
+        for des, m, d in zip(desert_list, mod_list, dists_list, strict=True)
     ]
 
     pillar_color = [
         [255, 45, 85, 230] if des else ([255, 179, 0, 200] if m else [0, 229, 255, 160])
-        for des, m in zip(desert_list, mod_list)
+        for des, m in zip(desert_list, mod_list, strict=True)
     ]
 
     arc_color = [
         [255, 45, 85, 180] if des else ([255, 179, 0, 140] if m else [0, 229, 255, 80])
-        for des, m in zip(desert_list, mod_list)
+        for des, m in zip(desert_list, mod_list, strict=True)
     ]
 
     return status, insight, pillar_color, arc_color
