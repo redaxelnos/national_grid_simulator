@@ -745,18 +745,18 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
 
 def get_voltage_color(v: float) -> list[int]:
     if v >= 500:
-        return [255, 107, 158, 240]
+        return [255, 107, 158, 195]
     if v >= 230:
-        return [245, 166, 35, 235]
-    return [86, 180, 233, 230]
+        return [245, 166, 35, 185]
+    return [86, 180, 233, 175]
 
 
 def get_voltage_width(v: float) -> float:
     if v >= 500:
-        return 7.0
+        return 6.0
     if v >= 230:
-        return 4.5
-    return 2.5
+        return 4.0
+    return 2.0
 
 
 def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
@@ -1093,7 +1093,6 @@ def enrich_candidate_sites(
         return enriched, iso_loads, metric_label, 0, tract_warnings
 
     if is_stress_mode:
-        # Meter-scaled column heights so dense regional clusters stay distinct pins.
         enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
 
         def _apply_stress_tier(row):
@@ -1269,7 +1268,7 @@ def create_folium_map(
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "voyager")
+    style_slug = STYLE_MAP.get(style_key, "darkmatter")
     if tile_proxy_url:
         tile_url = tile_proxy_url.replace("{style}", style_slug)
     else:
@@ -1337,11 +1336,16 @@ def build_pydeck_layers(
         )
 
     if show_arcs and show_candidates and not candidates_df.empty:
+        arc_df = candidates_df.copy()
+        if "arc_color" in arc_df.columns:
+            arc_df["arc_color"] = arc_df["arc_color"].apply(
+                lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
         layers.append(
             pdk.Layer(
                 "ArcLayer",
                 id="charger_distance_arcs",
-                data=candidates_df,
+                data=arc_df,
                 get_source_position=["source_lon", "source_lat"],
                 get_target_position=["target_lon", "target_lat"],
                 get_source_color="arc_color",
@@ -1372,17 +1376,22 @@ def build_pydeck_layers(
         )
 
     if show_chargers and not chargers_df.empty:
+        halo_df = chargers_df.copy()
+        if "color_halo" in halo_df.columns:
+            halo_df["color_halo"] = halo_df["color_halo"].apply(
+                lambda c: [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
         layers.extend(
             [
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="charger_halo",
-                    data=chargers_df,
+                    data=halo_df,
                     get_position=["lon", "lat"],
                     filled=False,
                     stroked=True,
                     get_line_color="color_halo",
-                    get_line_width=2,
+                    get_line_width=1.5,
                     line_width_units="pixels",
                     get_radius=1200,
                     radius_units="meters",
@@ -1430,7 +1439,15 @@ def render_app() -> None:
     st.markdown(
         """
         <style>
+            :root, .stApp, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
+                color-scheme: dark;
+            }
             .stApp { background-color: #0d1117; color: #c9d1d9; }
+            [data-testid="stDeckGlJsonChart"],
+            [data-testid="stDeckGlJsonChart"] iframe {
+                color-scheme: normal;
+                background-color: #0d1117;
+            }
             div[data-testid="stMetricValue"],
             div[data-testid="stMetricValue"] > div {
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -1594,7 +1611,7 @@ def render_app() -> None:
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
         ["Voyager", "Positron", "Dark Matter"],
-        index=0,
+        index=2,
         key="basemap_style_selector",
     )
 
@@ -1970,7 +1987,7 @@ def render_app() -> None:
     }
 
     r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Voyager"]),
+        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
         layers=layers,
         initial_view_state=view_state,
         tooltip=tooltip,
