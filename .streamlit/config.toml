@@ -1,5 +1,4 @@
 [server]
-maxMessageSize = 25
 maxMessageSize = 500
 
 [theme]
