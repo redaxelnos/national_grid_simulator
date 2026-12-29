@@ -223,6 +223,20 @@ def test_streamlit_config_max_message_size_bounded():
     assert 10 <= max_msg_size <= 50, f"Expected maxMessageSize in [10, 50] MiB, got {max_msg_size}"
 
 
+def test_streamlit_config_loads_via_streamlit_config_loader(monkeypatch):
+    from streamlit import config as st_config
+
+    parsed = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    assert parsed["server"]["maxMessageSize"] == 25
+
+    monkeypatch.chdir(REPO_ROOT)
+    st_config.get_config_options(force_reparse=True)
+    loaded_max_msg_size = st_config.get_option("server.maxMessageSize")
+    assert loaded_max_msg_size == 25
+    assert loaded_max_msg_size <= 50
+    assert st_config.get_option("theme.base") == "dark"
+
+
 def test_validate_custom_polygon_unit_cases():
     ns = _load_validation_namespace()
     validate = ns["validate_custom_polygon"]

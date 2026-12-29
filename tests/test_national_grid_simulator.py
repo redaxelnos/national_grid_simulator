@@ -724,7 +724,7 @@ def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
 def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
     assert CONFIG_PATH.is_file(), ".streamlit/config.toml must exist"
     config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    assert config.get("server", {}).get("maxMessageSize") == 500
+    assert config.get("server", {}).get("maxMessageSize") == 25
     theme = config.get("theme", {})
     assert theme.get("base") == "dark"
     assert theme.get("backgroundColor") == "#0d1117"
