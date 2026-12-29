@@ -251,6 +251,10 @@ LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
+ENRICHMENT_CACHE_TTL = 1800
+ENRICHMENT_CACHE_MAX_ENTRIES = 64
+RANKING_CACHE_TTL = 1800
+RANKING_CACHE_MAX_ENTRIES = 128
 
 CANDIDATE_LAYER_COLUMNS: tuple[str, ...] = (
     "source_lon",
@@ -1135,6 +1139,24 @@ def fetch_iso_full_dataset(
                         ignore_index=True,
                     ).drop_duplicates(subset=["lon", "lat"], keep="first")
 
+                if (
+                    not df.empty
+                    and not {"site_iso_code", "site_iso_name"}.issubset(df.columns)
+                    and {"source_lon", "source_lat"}.issubset(df.columns)
+                ):
+                    resolved_cand_isos = resolve_site_isos(df["source_lon"], df["source_lat"])
+                    df["site_iso_code"] = [code for code, _ in resolved_cand_isos]
+                    df["site_iso_name"] = [name for _, name in resolved_cand_isos]
+
+                if (
+                    not chargers_df.empty
+                    and not {"site_iso_code", "site_iso_name"}.issubset(chargers_df.columns)
+                    and {"lon", "lat"}.issubset(chargers_df.columns)
+                ):
+                    resolved_chg_isos = resolve_site_isos(chargers_df["lon"], chargers_df["lat"])
+                    chargers_df["site_iso_code"] = [code for code, _ in resolved_chg_isos]
+                    chargers_df["site_iso_name"] = [name for _, name in resolved_chg_isos]
+
                 return df, chargers_df, tract_table_available, truncated
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             last_exc = exc
@@ -1489,9 +1511,10 @@ def enrich_candidate_sites(
         if "tract_geoid" not in enriched.columns:
             enriched["tract_geoid"] = "Unverified"
 
-    resolved_isos = resolve_site_isos(enriched["source_lon"], enriched["source_lat"])
-    enriched["site_iso_code"] = [code for code, _ in resolved_isos]
-    enriched["site_iso_name"] = [name for _, name in resolved_isos]
+    if not {"site_iso_code", "site_iso_name"}.issubset(enriched.columns):
+        resolved_isos = resolve_site_isos(enriched["source_lon"], enriched["source_lat"])
+        enriched["site_iso_code"] = [code for code, _ in resolved_isos]
+        enriched["site_iso_name"] = [name for _, name in resolved_isos]
 
     iso_loads = fetch_loads_for_iso_codes(enriched["site_iso_code"].tolist(), load_fetcher)
 
@@ -1553,9 +1576,10 @@ def enrich_active_chargers(
         return pd.DataFrame()
 
     out = chargers_df.copy()
-    resolved_isos = resolve_site_isos(out["lon"], out["lat"])
-    out["site_iso_code"] = [code for code, _ in resolved_isos]
-    out["site_iso_name"] = [name for _, name in resolved_isos]
+    if not {"site_iso_code", "site_iso_name"}.issubset(out.columns):
+        resolved_isos = resolve_site_isos(out["lon"], out["lat"])
+        out["site_iso_code"] = [code for code, _ in resolved_isos]
+        out["site_iso_name"] = [name for _, name in resolved_isos]
 
     missing_codes = [c for c in out["site_iso_code"].unique() if c not in iso_loads]
     if missing_codes:
@@ -1596,6 +1620,163 @@ def enrich_active_chargers(
     out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
     out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
     return out
+
+
+def snapshot_iso_loads_key(
+    iso_loads: dict[str, tuple[float, bool, str]],
+) -> tuple[tuple[str, float, bool, str], ...]:
+    """Convert an ISO load map into a deterministic hashable cache key."""
+    return tuple(
+        sorted(
+            (str(code), float(load_pct), bool(is_live), str(source_label))
+            for code, (load_pct, is_live, source_label) in iso_loads.items()
+        )
+    )
+
+
+def _iso_loads_from_key(
+    iso_loads_key: tuple[tuple[str, float, bool, str], ...],
+) -> dict[str, tuple[float, bool, str]]:
+    return {
+        code: (load_pct, is_live, source_label)
+        for code, load_pct, is_live, source_label in iso_loads_key
+    }
+
+
+def normalize_ranking_weights_key(
+    weights: dict[str, float],
+) -> tuple[float, float, float]:
+    """Return a canonical normalized (ev_desert, grid_proximity, justice40) weight tuple."""
+    w_ev = max(0.0, float(weights.get("ev_desert", 0.0)))
+    w_grid = max(0.0, float(weights.get("grid_proximity", 0.0)))
+    w_j40 = max(0.0, float(weights.get("justice40", 0.0)))
+    total = w_ev + w_grid + w_j40
+    if total <= 0.0:
+        return (0.0, 0.0, 0.0)
+    return (round(w_ev / total, 12), round(w_grid / total, 12), round(w_j40 / total, 12))
+
+
+def _dataset_frame_signature(df: pd.DataFrame | None) -> str:
+    """Return a lightweight O(1) structural fingerprint for a fetched DataFrame."""
+    if df is None or df.empty:
+        return "empty"
+    n = len(df)
+    cols = ",".join(str(c) for c in df.columns)
+    first_val = df.iloc[0, 0] if df.shape[1] > 0 else ""
+    last_val = df.iloc[-1, 0] if df.shape[1] > 0 else ""
+    return f"{n}:{cols}:{first_val}:{last_val}"
+
+
+@st.cache_data(
+    ttl=ENRICHMENT_CACHE_TTL,
+    max_entries=ENRICHMENT_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _resolve_dataset_isos_cached(
+    polygon_str: str,
+    cand_cap: int,
+    chg_cap: int,
+    _df: pd.DataFrame,
+    _chargers_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cand_out = _df
+    if (
+        cand_out is not None
+        and not cand_out.empty
+        and not {"site_iso_code", "site_iso_name"}.issubset(cand_out.columns)
+        and {"source_lon", "source_lat"}.issubset(cand_out.columns)
+    ):
+        cand_out = cand_out.copy()
+        resolved_cand = resolve_site_isos(cand_out["source_lon"], cand_out["source_lat"])
+        cand_out["site_iso_code"] = [code for code, _ in resolved_cand]
+        cand_out["site_iso_name"] = [name for _, name in resolved_cand]
+
+    chg_out = _chargers_df
+    if (
+        chg_out is not None
+        and not chg_out.empty
+        and not {"site_iso_code", "site_iso_name"}.issubset(chg_out.columns)
+        and {"lon", "lat"}.issubset(chg_out.columns)
+    ):
+        chg_out = chg_out.copy()
+        resolved_chg = resolve_site_isos(chg_out["lon"], chg_out["lat"])
+        chg_out["site_iso_code"] = [code for code, _ in resolved_chg]
+        chg_out["site_iso_name"] = [name for _, name in resolved_chg]
+
+    return cand_out, chg_out
+
+
+@st.cache_data(
+    ttl=ENRICHMENT_CACHE_TTL,
+    max_entries=ENRICHMENT_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _enrich_candidate_sites_cached(
+    polygon_str: str,
+    cand_cap: int,
+    chg_cap: int,
+    is_stress_mode: bool,
+    j40_filter: bool,
+    tract_table_available: bool,
+    iso_loads_key: tuple[tuple[str, float, bool, str], ...],
+    _df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
+    preloaded = _iso_loads_from_key(iso_loads_key)
+
+    def _snapshot_fetcher(code: str) -> tuple[float, bool, str]:
+        if code in preloaded:
+            return preloaded[code]
+        return fetch_real_time_grid_load(code)
+
+    return enrich_candidate_sites(
+        df=_df,
+        is_stress_mode=is_stress_mode,
+        j40_filter=j40_filter,
+        tract_table_available=tract_table_available,
+        load_fetcher=_snapshot_fetcher,
+    )
+
+
+@st.cache_data(
+    ttl=ENRICHMENT_CACHE_TTL,
+    max_entries=ENRICHMENT_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _enrich_active_chargers_cached(
+    polygon_str: str,
+    cand_cap: int,
+    chg_cap: int,
+    iso_loads_key: tuple[tuple[str, float, bool, str], ...],
+    _chargers_df: pd.DataFrame,
+) -> pd.DataFrame:
+    preloaded = _iso_loads_from_key(iso_loads_key)
+
+    def _snapshot_fetcher(code: str) -> tuple[float, bool, str]:
+        if code in preloaded:
+            return preloaded[code]
+        return fetch_real_time_grid_load(code)
+
+    return enrich_active_chargers(
+        chargers_df=_chargers_df,
+        iso_loads=preloaded,
+        load_fetcher=_snapshot_fetcher,
+    )
+
+
+@st.cache_data(
+    ttl=RANKING_CACHE_TTL,
+    max_entries=RANKING_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _compute_suitability_scores_cached(
+    candidate_enrichment_key: tuple[Any, ...],
+    normalized_weights: tuple[float, float, float],
+    _df: pd.DataFrame,
+    _weights: dict[str, float],
+) -> pd.DataFrame:
+    if _df is None or _df.empty:
+        return pd.DataFrame()
+    return compute_suitability_scores(_df, _weights)
 
 
 # ---------------------------------------------------------
@@ -2702,15 +2883,15 @@ def render_app() -> None:
                 cached_df, cached_chargers_df, tract_table_available, site_trunc = (
                     fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
                 )
-            df = cached_df.copy(deep=True)
-            chargers_df = cached_chargers_df.copy(deep=True)
+            df = cached_df
+            chargers_df = cached_chargers_df
             truncated_layers.extend(site_trunc)
 
             if show_transmission:
                 cached_trans_df, trans_trunc = fetch_transmission_lines(
                     polygon_str, transmission_cap=trans_cap
                 )
-                trans_df = cached_trans_df.copy(deep=True)
+                trans_df = cached_trans_df
                 truncated_layers.extend(trans_trunc)
             else:
                 trans_df = pd.DataFrame()
@@ -2746,24 +2927,76 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Enrichment & Ranking (Full ISO Dataset)
     # ---------------------------------------------------------
+    is_custom_upload = input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None
+    base_dataset_key = (
+        f"custom:{custom_points_json}:{polygon_str}" if is_custom_upload else polygon_str
+    )
+    effective_cand_cap = MAX_CUSTOM_UPLOAD_SITES if is_custom_upload else cand_cap
     is_stress_mode = visual_mode == MODE_STRESS_INDEX
-    df, iso_loads, metric_label, metric_val, tract_warnings = enrich_candidate_sites(
-        df=df,
-        is_stress_mode=is_stress_mode,
-        j40_filter=j40_filter,
-        tract_table_available=tract_table_available,
-        load_fetcher=fetch_real_time_grid_load,
+    if (not df.empty and not {"site_iso_code", "site_iso_name"}.issubset(df.columns)) or (
+        not chargers_df.empty
+        and not {"site_iso_code", "site_iso_name"}.issubset(chargers_df.columns)
+    ):
+        iso_dataset_key = (
+            f"{base_dataset_key}|iso:{_dataset_frame_signature(df)}"
+            f"|{_dataset_frame_signature(chargers_df)}"
+        )
+        df, chargers_df = _resolve_dataset_isos_cached(
+            iso_dataset_key, effective_cand_cap, chg_cap, df, chargers_df
+        )
+
+    cand_dataset_key = f"{base_dataset_key}|cand:{_dataset_frame_signature(df)}"
+    chg_dataset_key = f"{base_dataset_key}|chg:{_dataset_frame_signature(chargers_df)}"
+
+    all_iso_codes: list[str] = []
+    if not df.empty and "site_iso_code" in df.columns:
+        all_iso_codes.extend(df["site_iso_code"].unique().tolist())
+    if not chargers_df.empty and "site_iso_code" in chargers_df.columns:
+        all_iso_codes.extend(chargers_df["site_iso_code"].unique().tolist())
+    resolved_iso_loads = (
+        fetch_loads_for_iso_codes(all_iso_codes, fetch_real_time_grid_load) if all_iso_codes else {}
+    )
+    iso_loads_key = snapshot_iso_loads_key(resolved_iso_loads)
+    candidate_enrichment_key = (
+        cand_dataset_key,
+        effective_cand_cap,
+        chg_cap,
+        is_stress_mode,
+        j40_filter,
+        tract_table_available,
+        iso_loads_key,
+    )
+
+    df, _iso_loads, metric_label, metric_val, tract_warnings = _enrich_candidate_sites_cached(
+        cand_dataset_key,
+        effective_cand_cap,
+        chg_cap,
+        is_stress_mode,
+        j40_filter,
+        tract_table_available,
+        iso_loads_key,
+        df,
     )
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
 
+    normalized_weights = normalize_ranking_weights_key(shortlist_weights)
     ranked_df = (
-        compute_suitability_scores(df, shortlist_weights) if not df.empty else pd.DataFrame()
+        _compute_suitability_scores_cached(
+            candidate_enrichment_key,
+            normalized_weights,
+            df,
+            shortlist_weights,
+        )
+        if not df.empty
+        else pd.DataFrame()
     )
-    chargers_df = enrich_active_chargers(
-        chargers_df=chargers_df,
-        iso_loads=iso_loads,
-        load_fetcher=fetch_real_time_grid_load,
+    chargers_df = _enrich_active_chargers_cached(
+        chg_dataset_key,
+        effective_cand_cap,
+        chg_cap,
+        iso_loads_key,
+        chargers_df,
     )
 
     if not df.empty:
@@ -2802,8 +3035,11 @@ def render_app() -> None:
     )
 
     iso_summary_items = []
+    summary_iso_loads = dict(resolved_iso_loads)
     for code, name in active_isos.items():
-        load_val, is_live, _ = get_or_fetch_iso_load(iso_loads, code, fetch_real_time_grid_load)
+        load_val, is_live, _ = get_or_fetch_iso_load(
+            summary_iso_loads, code, fetch_real_time_grid_load
+        )
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
@@ -3121,7 +3357,7 @@ def render_app() -> None:
         verify_tract_fn=verify_site_tract if HAS_TRACT_LOOKUP else None,
         format_j40_fn=format_j40_status if HAS_TRACT_LOOKUP else None,
         format_30c_fn=format_30c_status if HAS_TRACT_LOOKUP else None,
-        iso_loads=iso_loads,
+        iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         ranked_df=ranked_df,
         on_zoom_to_point=_on_dossier_zoom,
