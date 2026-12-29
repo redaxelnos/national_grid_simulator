@@ -7,10 +7,11 @@ import logging
 import math
 import os
 import sys
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 import folium
 import numpy as np
@@ -115,6 +116,12 @@ from ui_theme import (
 
 calculate_capex = shared_calculate_capex
 
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
+
 logger = logging.getLogger(__name__)
 if not logger.handlers:
     _handler = logging.StreamHandler(sys.stderr)
@@ -189,19 +196,32 @@ class DataEnvelope(Generic[T]):
     source: str = ""
 
 
-def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str | None, str]:
+    """Read Streamlit secrets or environment variables and report where the value came from."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
             if val is not None and str(val).strip():
-                return str(val).strip()
+                return str(val).strip(), "st.secrets"
     except (AttributeError, KeyError, FileNotFoundError, RuntimeError):
         pass
     env_val = os.environ.get(key)
     if env_val is not None and env_val.strip():
-        return env_val.strip()
-    return default
+        return env_val.strip(), "os.environ"
+    return default, "missing"
+
+
+def _get_secret(key: str, default: str | None = None) -> str | None:
+    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+    val, _ = _get_secret_with_source(key, default=default)
+    return val
+
+
+def _redact_api_error(text: str, secret: str) -> str:
+    redacted = text or ""
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted[:240]
 
 
 @st.cache_resource(show_spinner=False)
@@ -549,7 +569,7 @@ def _get_connection_holder():
 
 
 def reset_db_connection() -> None:
-    """Close and clear any cached psycopg2 connection."""
+    """Close and clear any cached psycopg2 connection and SQLAlchemy engine."""
     holder = _get_connection_holder()
     conn = holder.get("conn")
     if conn is not None:
@@ -558,6 +578,8 @@ def reset_db_connection() -> None:
         except psycopg2.Error:
             pass
         holder["conn"] = None
+    if hasattr(get_db_engine, "clear"):
+        get_db_engine.clear()
 
 
 def get_db_connection(force_reconnect: bool = False):
@@ -698,6 +720,86 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session()
 
 
+def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]:
+    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+    eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
+    cleaned_key = (eia_key or "").strip()
+    info: dict[str, Any] = {
+        "respondent": respondent,
+        "key_source": key_source,
+        "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
+        "key_len": len(cleaned_key),
+        "http_status": None,
+        "row_count": 0,
+        "paired_periods": 0,
+        "latest_period": None,
+        "computed_load_pct": None,
+        "error": None,
+    }
+    if not info["key_present"]:
+        info["error"] = "EIA_API_KEY missing or placeholder"
+        return info
+
+    url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
+    params = [
+        ("api_key", cleaned_key),
+        ("frequency", "hourly"),
+        ("data[0]", "value"),
+        ("facets[respondent][]", respondent),
+        ("facets[type][]", "D"),
+        ("facets[type][]", "DF"),
+        ("sort[0][column]", "period"),
+        ("sort[0][direction]", "desc"),
+        ("length", "48"),
+    ]
+    try:
+        resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
+        info["http_status"] = resp.status_code
+        resp.raise_for_status()
+        payload = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        detail = getattr(exc, "response", None)
+        if detail is not None:
+            info["http_status"] = getattr(detail, "status_code", info["http_status"])
+            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+        else:
+            info["error"] = _redact_api_error(str(exc), cleaned_key)
+        return info
+
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        info["error"] = _redact_api_error(str(msg), cleaned_key)
+        return info
+
+    rows = payload.get("response", {}).get("data", []) if isinstance(payload, dict) else []
+    info["row_count"] = len(rows)
+
+    by_period: dict[str, dict[str, float]] = {}
+    for row in rows:
+        period = row.get("period")
+        series_type = row.get("type")
+        val = row.get("value")
+        if period is None or series_type not in ("D", "DF") or val is None:
+            continue
+        try:
+            by_period.setdefault(str(period), {})[str(series_type)] = float(val)
+        except (TypeError, ValueError):
+            continue
+
+    paired = [p for p, pair in by_period.items() if "D" in pair and "DF" in pair and pair["DF"] > 0]
+    info["paired_periods"] = len(paired)
+    if not paired:
+        info["error"] = "No paired D/DF records in response"
+        return info
+
+    latest_period = max(paired)
+    pair = by_period[latest_period]
+    info["latest_period"] = latest_period
+    info["computed_load_pct"] = round((pair["D"] / pair["DF"]) * 100.0, 1)
+    return info
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     """Fetch live EIA-930 demand utilization for a balancing authority, falling back cleanly."""
@@ -783,7 +885,7 @@ def enrich_candidate_sites(
         )
 
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
 
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
@@ -795,7 +897,7 @@ def enrich_candidate_sites(
         metric_label = KPI_CRITICAL_STRESS_SITES
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
 
         def _apply_distance_tier(row):
             tier = classify_distance_tier(row["dist_miles"])
@@ -922,7 +1024,7 @@ def create_folium_map(
         m = folium.Map(
             location=center,
             zoom_start=zoom,
-            tiles=carto_tiles.get(style_key, "CartoDB voyager"),
+            tiles=carto_tiles.get(style_key, "CartoDB dark_matter"),
         )
     if boundary_geojson:
         folium.GeoJson(
@@ -967,6 +1069,14 @@ def render_app() -> None:
     st.markdown(
         """
         <style>
+            :root, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
+                color-scheme: dark;
+            }
+            [data-testid="stDeckGlJsonChart"],
+            [data-testid="stDeckGlJsonChart"] iframe {
+                color-scheme: normal;
+                background-color: #0d1117;
+            }
             .st-key-critical_kpi_alert [data-testid="stMetricValue"],
             .st-key-critical_kpi_alert [data-testid="stMetricValue"] > div {
                 color: #ff7b72;
@@ -1096,7 +1206,7 @@ def render_app() -> None:
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
         ["Voyager", "Positron", "Dark Matter"],
-        index=0,
+        index=2,
         key="basemap_style_selector",
     )
 
@@ -1252,20 +1362,54 @@ def render_app() -> None:
             unsafe_allow_html=True,
         )
 
-    live_region_load, is_eia_live, _eia_source = fetch_real_time_grid_load(primary_iso_code)
+    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if show_eia_debug:
+        with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+            if st.button(
+                "🔄 Refresh EIA-930 Cache",
+                key="refresh_eia_cache_btn",
+                width="stretch",
+            ):
+                fetch_real_time_grid_load.clear()
+                st.rerun()
+            probe_res = probe_eia_endpoint(primary_iso_code)
+            st.json(
+                {
+                    "respondent": probe_res["respondent"],
+                    "key_source": probe_res["key_source"],
+                    "key_present": probe_res["key_present"],
+                    "key_len": probe_res["key_len"],
+                    "http_status": probe_res["http_status"],
+                    "row_count": probe_res["row_count"],
+                    "paired_periods": probe_res["paired_periods"],
+                    "latest_period": probe_res["latest_period"],
+                    "computed_load_pct": probe_res["computed_load_pct"],
+                    "error": probe_res["error"],
+                }
+            )
+
+    live_region_load, is_eia_live, eia_source = fetch_real_time_grid_load(primary_iso_code)
     if is_eia_live:
         st.sidebar.markdown(
             f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {live_region_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(eia_source)
     else:
         st.sidebar.markdown(
-            "<span class='fallback-badge'>EIA-930 TELEMETRY OFFLINE</span>",
+            f"<span class='fallback-badge'>FALLBACK LOAD: {live_region_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(eia_source)
         st.warning(
-            "**EIA-930 Telemetry Offline:** Live regional grid demand could not be retrieved "
-            "(missing or unreachable `EIA_API_KEY`). Baseline planning load assumptions are active."
+            f"**EIA-930 Live Fetch Failed ({eia_source}):** "
+            f"using {live_region_load:.1f}% planning fallback. "
+            'Set `EIA_DEBUG = "true"` in Secrets to inspect diagnostics.'
         )
 
     filter_actions = [
