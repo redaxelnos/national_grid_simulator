@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "National grid simulator Streamlit application"
 requires-python = ">=3.11"
 dependencies = [
+    "ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@dd44e2465458a6f2daab8f7e2fcfe2443e3478ba#subdirectory=packages/ev-grid-shared",
     "folium",
     "numpy",
     "pandas",
@@ -11,6 +12,7 @@ dependencies = [
     "pydeck",
     "requests",
     "shapely",
+    "sqlalchemy",
     "streamlit",
     "streamlit-folium",
 ]
