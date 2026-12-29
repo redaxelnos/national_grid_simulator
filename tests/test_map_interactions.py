@@ -344,11 +344,24 @@ def test_render_app_wires_ranked_df_reset_button_and_dynamic_legend():
     assert "candidates_df=df," not in source
 
     # Reset ISO View is rendered when focus_point is active outside if selected_site:
-    reset_idx = source.index('st.button("🌐 Reset ISO View"')
-    selected_site_idx = source.index(
-        "selected_site, site_type = parse_map_selection(map_selection)"
+    reset_button_lines = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "button"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "🌐 Reset ISO View"
+    ]
+    assert reset_button_lines
+    selected_site_line = (
+        source[
+            : source.index("selected_site, site_type = parse_map_selection(map_selection)")
+        ].count("\n")
+        + 1
     )
-    assert reset_idx < selected_site_idx
+    assert min(reset_button_lines) < selected_site_line
 
     # build_map_legend_html call passes show_candidates, show_chargers, show_transmission, render_mode
     legend_call_found = False
