@@ -21,12 +21,22 @@ if str(REPO_ROOT) not in sys.path:
 from shortlist_utils import (  # noqa: E402
     DEFAULT_WEIGHTS,
     INTERNAL_RENDER_COLUMNS,
+    MAX_COMPARISON_SITES,
+    basket_to_dataframe,
+    compute_comparison_best_flags,
     compute_suitability_scores,
     export_shortlist_csv,
     export_shortlist_geojson,
+    format_coordinates,
+    is_site_pinned,
+    make_site_key,
     min_max_normalize,
+    pin_site_to_basket,
+    pin_sites_to_basket,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
+    sync_basket_with_ranked_df,
+    unpin_site_from_basket,
 )
 
 
@@ -205,7 +215,7 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
                     isinstance(on_sel, ast.Constant)
                     and on_sel.value == "rerun"
                     and isinstance(sel_mode, ast.Constant)
-                    and sel_mode.value == "single-row"
+                    and sel_mode.value == "multi-row"
                 ):
                     dataframe_selectable = True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "download_button":
@@ -213,9 +223,191 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
 
     assert draw_export_true, "Folium Draw control must set export=True"
     assert dataframe_selectable, (
-        "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+        "st.dataframe must configure on_select='rerun' and selection_mode='multi-row'"
     )
-    assert download_buttons >= 2, "Expected CSV and GeoJSON st.download_button widgets"
+    assert download_buttons >= 4, (
+        "Expected full-ISO and curated comparison CSV/GeoJSON st.download_button widgets"
+    )
+
+
+def _make_site(
+    idx: int,
+    *,
+    score: float = 80.0,
+    dist: float = 3.0,
+    trans: float = 1.0,
+    stress: float = 75.0,
+    j40: bool = False,
+) -> dict:
+    return {
+        "rank": idx,
+        "site_name": f"Site {idx}",
+        "site_title": f"Site {idx}",
+        "suitability_score": score,
+        "status": "EV Desert (>2.0 mi)" if dist >= 2.0 else "Well-Served",
+        "dist_miles": dist,
+        "trans_dist_miles": trans,
+        "real_grid_stress": stress,
+        "is_j40_dac": j40,
+        "j40_status": "Yes (Priority Funding Eligible)" if j40 else "No",
+        "source_lat": 40.0 + idx * 0.01,
+        "source_lon": -79.9 - idx * 0.01,
+        "nearest_charger": f"Hub {idx}",
+        "pillar_color": [255, 45, 85, 230],
+        "arc_color": [255, 45, 85, 180],
+        "arc_target_color": [0, 255, 136, 250],
+        "elevation": 500.0,
+    }
+
+
+def test_make_site_key_survives_ranking_recalculations():
+    df = _sample_national_candidates()
+    r_default = compute_suitability_scores(df, DEFAULT_WEIGHTS)
+    r_equity = compute_suitability_scores(
+        df, {"ev_desert": 0.0, "grid_proximity": 0.0, "justice40": 100.0}
+    )
+
+    row_a1 = r_default[r_default["site_title"] == "Corridor Hub A"].iloc[0].to_dict()
+    row_a2 = r_equity[r_equity["site_title"] == "Corridor Hub A"].iloc[0].to_dict()
+    assert make_site_key(row_a1) == make_site_key(row_a2)
+    assert make_site_key(row_a1) == "corridor hub a|40.44060|-79.99590"
+
+
+def test_comparison_basket_enforces_five_site_cap_with_warning():
+    basket: list[dict] = []
+    for idx in range(1, MAX_COMPARISON_SITES + 1):
+        basket, status, warning = pin_site_to_basket(basket, _make_site(idx))
+        assert status == "pinned"
+        assert warning is None
+
+    assert len(basket) == 5
+
+    # Re-pinning an existing site refreshes without duplicating or erroring
+    basket, dup_status, dup_warning = pin_site_to_basket(basket, _make_site(1, score=95.0))
+    assert dup_status == "already_pinned"
+    assert dup_warning is None
+    assert len(basket) == 5
+    assert basket[0]["suitability_score"] == 95.0
+
+    # Pinning a 6th site returns an inline warning and preserves all 5 existing finalists
+    existing_keys = [make_site_key(s) for s in basket]
+    basket, full_status, full_warning = pin_site_to_basket(basket, _make_site(6))
+    assert full_status == "limit_reached"
+    assert full_warning is not None
+    assert "5/5" in full_warning
+    assert [make_site_key(s) for s in basket] == existing_keys
+
+
+def test_batch_pin_unpin_and_sync_across_filter_and_weight_changes():
+    sites = [_make_site(i, score=90.0 - i) for i in range(1, 7)]
+    basket, counts, warning = pin_sites_to_basket([], sites)
+    assert len(basket) == 5
+    assert counts == {"added": 5, "already_pinned": 0, "skipped_limit": 1}
+    assert warning is not None
+    assert "5-site limit" in warning
+
+    # Unpin Site 2
+    key_2 = make_site_key(sites[1])
+    basket = unpin_site_from_basket(basket, key_2)
+    assert len(basket) == 4
+    assert not is_site_pinned(basket, sites[1])
+
+    # Filter narrows ranked_df to only Site 1 (with updated weight/score); Sites 3-5 stay pinned
+    filtered_ranked = pd.DataFrame([_make_site(1, score=99.5)])
+    synced = sync_basket_with_ranked_df(basket, filtered_ranked)
+    assert len(synced) == 4
+    assert synced[0]["suitability_score"] == 99.5
+    assert [s["site_title"] for s in synced] == ["Site 1", "Site 3", "Site 4", "Site 5"]
+
+
+def test_compute_comparison_best_flags_highlights_best_per_metric():
+    s1 = _make_site(1, score=92.4, dist=6.5, trans=0.3, stress=82.0, j40=True)
+    s2 = _make_site(2, score=88.1, dist=4.2, trans=0.8, stress=71.2, j40=True)
+    s3 = _make_site(3, score=84.6, dist=3.8, trans=1.1, stress=71.2, j40=False)
+
+    flags = compute_comparison_best_flags([s1, s2, s3])
+    k1, k2, k3 = make_site_key(s1), make_site_key(s2), make_site_key(s3)
+
+    assert flags["suitability_score"] == {k1}
+    assert flags["dist_miles"] == {k1}
+    assert flags["trans_dist_miles"] == {k1}
+    assert flags["real_grid_stress"] == {k2, k3}  # lowest grid stress wins (tie highlighted)
+    assert flags["is_j40_dac"] == {k1, k2}
+    assert format_coordinates(34.0522, -118.2437) == "34.0522° N, 118.2437° W"
+
+
+def test_curated_comparison_exports_only_pinned_finalists():
+    full_ranked = compute_suitability_scores(
+        pd.DataFrame([_make_site(i, score=90.0 - i, dist=5.0 - i * 0.5) for i in range(1, 7)]),
+        DEFAULT_WEIGHTS,
+    )
+    selected = [full_ranked.iloc[0].to_dict(), full_ranked.iloc[2].to_dict()]
+    basket, _, _ = pin_sites_to_basket([], selected)
+    basket_df = basket_to_dataframe(basket)
+
+    csv_text = export_shortlist_csv(basket_df).decode("utf-8")
+    reader = csv.DictReader(io.StringIO(csv_text))
+    headers = reader.fieldnames or []
+    rows = list(reader)
+
+    assert len(rows) == 2
+    assert {r["Site Name"] for r in rows} == {
+        selected[0]["site_title"],
+        selected[1]["site_title"],
+    }
+    assert "Suitability Score (0-100)" in headers
+    assert "site_key" not in headers
+    assert "Site Key" not in headers
+    for forbidden in INTERNAL_RENDER_COLUMNS:
+        assert forbidden not in headers
+
+    fc = json.loads(export_shortlist_geojson(basket_df).decode("utf-8"))
+    assert fc["type"] == "FeatureCollection"
+    assert len(fc["features"]) == 2
+    for feat in fc["features"]:
+        assert "site_key" not in feat["properties"]
+        for forbidden in INTERNAL_RENDER_COLUMNS:
+            assert forbidden not in feat["properties"]
+
+
+def test_pydeck_layers_include_pinned_comparison_highlight_overlay():
+    import national_grid_simulator as ngs
+
+    candidates = _sample_national_candidates()
+    pinned = [candidates.iloc[0].to_dict()]
+
+    layers, notes = ngs.build_viewport_deck_layers(
+        trans_df=pd.DataFrame(),
+        candidates_df=candidates,
+        chargers_df=pd.DataFrame(),
+        show_transmission=False,
+        show_arcs=False,
+        show_candidates=True,
+        show_chargers=False,
+        zoom=8.0,
+        render_mode="Bucketed Columns / Scatter (Fast LOD)",
+        is_stress_mode=False,
+        pinned_sites=pinned,
+    )
+    layer_ids = [layer.id for layer in layers]
+    assert "pinned_comparison_sites" in layer_ids
+    assert notes["pinned_rendered"] == 1
+
+    hex_layers, hex_notes = ngs.build_viewport_deck_layers(
+        trans_df=pd.DataFrame(),
+        candidates_df=candidates,
+        chargers_df=pd.DataFrame(),
+        show_transmission=False,
+        show_arcs=False,
+        show_candidates=True,
+        show_chargers=False,
+        zoom=8.0,
+        render_mode="HexagonLayer (All Points)",
+        is_stress_mode=False,
+        pinned_sites=pinned,
+    )
+    assert "pinned_comparison_sites" in [layer.id for layer in hex_layers]
+    assert hex_notes["pinned_rendered"] == 1
 
 
 def test_download_buttons_use_deferred_callables_and_ignore_rerun():
