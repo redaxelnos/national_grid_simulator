@@ -1,5 +1,5 @@
-from pathlib import Path
 import re
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -97,7 +97,9 @@ def test_all_basemap_styles_render_keyless_urls_and_draw_controls(
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert f"https://basemaps.cartocdn.com/rastertiles/{expected_slug}/{{z}}/{{x}}/{{y}}.png" in html
+    assert (
+        f"https://basemaps.cartocdn.com/rastertiles/{expected_slug}/{{z}}/{{x}}/{{y}}.png" in html
+    )
     assert "L.Control.Draw" in html
 
 
