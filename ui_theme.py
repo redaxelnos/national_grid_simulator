@@ -98,6 +98,93 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         white-space: normal;
         overflow-wrap: break-word;
     }
+
+    .comparison-count-pill {
+        background-color: var(--grid-bg-secondary);
+        color: var(--grid-text-muted);
+        border: 1px solid var(--grid-border);
+        border-radius: 0.25rem;
+        padding: 0.2rem 0.55rem;
+        font-size: 0.75rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+        display: inline-block;
+        vertical-align: middle;
+        margin-left: 0.5rem;
+    }
+
+    .comparison-card {
+        background-color: var(--grid-bg-secondary);
+        border: 1px solid var(--grid-border);
+        border-radius: 0.5rem;
+        padding: 0.9rem 1rem;
+        margin-bottom: 0.5rem;
+        color: var(--grid-text-primary);
+    }
+
+    .comparison-card-header {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.5rem;
+        padding-bottom: 0.65rem;
+        margin-bottom: 0.4rem;
+        border-bottom: 1px solid var(--grid-border);
+    }
+
+    .comparison-rank-badge {
+        background-color: var(--grid-badge-bg);
+        color: var(--grid-badge-fg);
+        border: 1px solid var(--grid-border);
+        border-radius: 0.25rem;
+        padding: 0.1rem 0.4rem;
+        font-size: 0.75rem;
+        font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+    }
+
+    .comparison-site-title {
+        color: var(--grid-text-bright);
+        font-size: 0.95rem;
+        font-weight: 600;
+        line-height: 1.3;
+        overflow-wrap: anywhere;
+    }
+
+    .comparison-metric-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.42rem 0;
+        border-bottom: 1px solid var(--grid-border);
+        font-size: 0.8125rem;
+        line-height: 1.35;
+    }
+
+    .comparison-metric-row:last-child {
+        border-bottom: none;
+        padding-bottom: 0;
+    }
+
+    .comparison-metric-label {
+        color: var(--grid-text-muted);
+        flex-shrink: 0;
+    }
+
+    .comparison-metric-value {
+        color: var(--grid-text-primary);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+        text-align: right;
+        overflow-wrap: anywhere;
+    }
+
+    .comparison-metric-best {
+        color: var(--grid-metric-value);
+        font-weight: 700;
+    }
 """
 
     return f"""

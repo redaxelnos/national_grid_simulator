@@ -45,7 +45,11 @@ def get_voltage_width(voltage_kv: float) -> float:
     return 2.5
 
 
-def build_map_legend_html(is_stress_mode: bool, show_arcs: bool = True) -> str:
+def build_map_legend_html(
+    is_stress_mode: bool,
+    show_arcs: bool = True,
+    pinned_count: int = 0,
+) -> str:
     """Build an accessible persistent HTML map legend shared by both simulators.
 
     Always pairs color swatches and line thicknesses with explicit text labels.
@@ -87,6 +91,16 @@ def build_map_legend_html(is_stress_mode: bool, show_arcs: bool = True) -> str:
             "<span>Charger Distance Connection (candidate site to nearest active hub)</span></div>"
         )
 
+    pinned_row = ""
+    if pinned_count > 0:
+        pinned_row = (
+            "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+            "<span style='display:inline-block;width:1rem;height:1rem;border:2.5px solid #00ff88;"
+            "border-radius:50%;flex-shrink:0;box-sizing:border-box;'></span>"
+            f"<span>Pinned Comparison Finalists ({pinned_count} highlighted ring"
+            f"{'s' if pinned_count != 1 else ''})</span></div>"
+        )
+
     return f"""
 <div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #30363d;border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
   <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.02em;">Map Legend — Status Tiers, Active Fast-Charging Hubs &amp; Transmission Voltages</div>
@@ -104,6 +118,7 @@ def build_map_legend_html(is_stress_mode: bool, show_arcs: bool = True) -> str:
         <span>Active DC Fast-Charging Hub (flat green marker + coverage ring)</span>
       </div>
       {arc_row}
+      {pinned_row}
     </div>
     <div>
       <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Transmission Line Voltages (Line Width)</div>
