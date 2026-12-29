@@ -27,7 +27,7 @@ from simulator.data_access import (
     geocode_location,
     probe_eia_endpoint,
 )
-from simulator.map_rendering import ISOLATION_MODES
+from simulator.map_rendering import RENDER_MODES
 from tract_lookup import is_lookup_disabled_by_env
 
 LAYER_FOCUS_OPTIONS = [
@@ -56,7 +56,10 @@ class SidebarState:
     live_lookup_enabled: bool
     camera_pitch: int = 45
     camera_bearing: int = 0
-    isolation_mode: str = "All Layers"
+    full_iso_mode: bool = False
+    render_mode: str = "Bucketed LOD Columns (Fastest)"
+    uncapped_all_points: bool = False
+    force_arcs: bool = False
 
 
 def reset_drawn_boundary(session_state) -> None:
@@ -154,16 +157,6 @@ def render_sidebar() -> SidebarState:
     )
 
     st.sidebar.markdown("---")
-    render_heading("Layer Isolation Test", level=2, emoji="🧪", sidebar=True)
-    isolation_mode = st.sidebar.radio(
-        "Isolate One Layer (map_style=None)",
-        ISOLATION_MODES,
-        index=0,
-        key="layer_isolation_mode",
-        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
-    )
-
-    st.sidebar.markdown("---")
     render_heading("Map Overlays", level=2, emoji="🗺️", sidebar=True)
     show_transmission = st.sidebar.checkbox(
         CONTROL_SHOW_TRANSMISSION,
@@ -230,6 +223,34 @@ def render_sidebar() -> SidebarState:
         ),
     )
 
+    st.sidebar.markdown("---")
+    render_heading("Full-Dataset Map Rendering", level=2, emoji="🌐", sidebar=True)
+    full_iso_mode = st.sidebar.checkbox(
+        "Full ISO / Power-Pool Dataset (Ranking & Export)",
+        value=False,
+        key="full_iso_mode",
+        help="Fetch expanded regional ISO records (up to 50,000 rows) for ranking, filtering, and export.",
+    )
+    render_mode = st.sidebar.radio(
+        "Density / Point Mode",
+        RENDER_MODES,
+        index=RENDER_MODES.index("Bucketed LOD Columns (Fastest)"),
+        key="render_mode",
+        help="HexagonLayer and HeatmapLayer display all points with zero rows dropped.",
+    )
+    uncapped_all_points = st.sidebar.checkbox(
+        "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
+        value=False,
+        key="uncapped_all_points",
+        help="Pass every candidate site and hub directly to WebGL without bucketing.",
+    )
+    force_arcs = st.sidebar.checkbox(
+        "Force Arcs Above 5,000 Candidates",
+        value=False,
+        key="force_arcs",
+        help="Overrides the safe ArcLayer guard when rendering uncapped ISO views.",
+    )
+
     return SidebarState(
         input_mode=input_mode,
         selected_iso_key=selected_iso_key,
@@ -247,7 +268,10 @@ def render_sidebar() -> SidebarState:
         live_lookup_enabled=live_lookup_enabled,
         camera_pitch=camera_pitch,
         camera_bearing=camera_bearing,
-        isolation_mode=isolation_mode,
+        full_iso_mode=full_iso_mode,
+        render_mode=render_mode,
+        uncapped_all_points=uncapped_all_points,
+        force_arcs=force_arcs,
     )
 
 

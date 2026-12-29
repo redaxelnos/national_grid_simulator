@@ -81,6 +81,19 @@ def render_site_dossier(
         )
         return
 
+    focus_lat = float(clicked_site.get("source_lat", clicked_site.get("lat", 0.0)))
+    focus_lon = float(clicked_site.get("source_lon", clicked_site.get("lon", 0.0)))
+    focus_point = st.session_state.get("lod_focus_point")
+    z_col1, z_col2 = st.columns([1, 4])
+    with z_col1:
+        if st.button("🔎 Zoom to Detail", key="dossier_zoom_detail_btn", use_container_width=True):
+            st.session_state["lod_focus_point"] = (focus_lat, focus_lon)
+            st.rerun()
+    with z_col2:
+        if focus_point and st.button("🌐 Reset ISO View", key="dossier_reset_iso_btn"):
+            st.session_state.pop("lod_focus_point", None)
+            st.rerun()
+
     if clicked_type == "charger":
         station_name = normalize_text_field(
             clicked_site.get("site_title") or clicked_site.get("station_name"),

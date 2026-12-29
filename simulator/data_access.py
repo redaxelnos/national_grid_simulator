@@ -90,6 +90,14 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_CANDIDATE_ROWS = 5000
 MAX_CHARGER_ROWS = 5000
 MAX_TRANSMISSION_ROWS = 2500
+FULL_ISO_CANDIDATE_CAP = 50000
+FULL_ISO_CHARGER_CAP = 50000
+FULL_ISO_TRANSMISSION_CAP = 25000
+MAX_HALO_CHARGERS = 1500
+MAX_SAFE_ARCS = 5000
+LOD_CANDIDATE_RENDER_CAP = 4500
+LOD_CHARGER_RENDER_CAP = 4500
+LOD_TRANSMISSION_RENDER_CAP = 2500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
 
@@ -570,44 +578,54 @@ def _merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Da
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
-def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+def fetch_regional_sites(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Query bounded candidate sites and active chargers within polygon_geojson."""
     truncated_layers: list[str] = []
     with get_db_connection() as conn:
         df = pd.read_sql(
             CANDIDATES_QUERY,
             conn,
-            params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1, MAX_CANDIDATE_ROWS + 1),
+            params=(polygon_geojson, candidate_cap + 1, candidate_cap + 1),
         )
-        if len(df) > MAX_CANDIDATE_ROWS:
-            truncated_layers.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
-            df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
+        if len(df) > candidate_cap:
+            truncated_layers.append(f"candidate sites (capped at {candidate_cap:,})")
+            df = df.iloc[:candidate_cap].copy()
 
         chargers_df = pd.read_sql(
             CHARGERS_QUERY,
             conn,
-            params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
+            params=(polygon_geojson, charger_cap + 1),
         )
-        if len(chargers_df) > MAX_CHARGER_ROWS:
-            truncated_layers.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
-            chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
+        if len(chargers_df) > charger_cap:
+            truncated_layers.append(f"EV chargers (capped at {charger_cap:,})")
+            chargers_df = chargers_df.iloc[:charger_cap].copy()
 
     chargers_df = _merge_target_chargers(df, chargers_df)
     return df, chargers_df, truncated_layers
 
 
+fetch_iso_full_dataset = fetch_regional_sites
+
+
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
-def fetch_transmission_lines(polygon_geojson: str) -> tuple[pd.DataFrame, list[str]]:
+def fetch_transmission_lines(
+    polygon_geojson: str,
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+) -> tuple[pd.DataFrame, list[str]]:
     """Query bounded high-voltage transmission corridors within polygon_geojson."""
     truncated_layers: list[str] = []
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(TRANSMISSION_QUERY, (polygon_geojson, MAX_TRANSMISSION_ROWS + 1))
+            cur.execute(TRANSMISSION_QUERY, (polygon_geojson, transmission_cap + 1))
             rows = cur.fetchall()
 
-    if len(rows) > MAX_TRANSMISSION_ROWS:
-        truncated_layers.append(f"transmission lines (capped at {MAX_TRANSMISSION_ROWS:,})")
-        rows = rows[:MAX_TRANSMISSION_ROWS]
+    if len(rows) > transmission_cap:
+        truncated_layers.append(f"transmission lines (capped at {transmission_cap:,})")
+        rows = rows[:transmission_cap]
 
     trans_df = parse_transmission_rows(rows)
     if not trans_df.empty:
@@ -619,16 +637,30 @@ def fetch_transmission_lines(polygon_geojson: str) -> tuple[pd.DataFrame, list[s
 def execute_postgis_queries(
     polygon_geojson: str,
     include_transmission: bool,
+    full_iso_mode: bool = False,
 ) -> DataEnvelope[tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]]:
     """Execute spatial queries with stale-pool reset and sanitized error envelopes."""
     empty_payload = (pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), [])
 
     try:
-        df, chargers_df, site_truncations = fetch_regional_sites(polygon_geojson)
+        if full_iso_mode:
+            df, chargers_df, site_truncations = fetch_regional_sites(
+                polygon_geojson,
+                candidate_cap=FULL_ISO_CANDIDATE_CAP,
+                charger_cap=FULL_ISO_CHARGER_CAP,
+            )
+        else:
+            df, chargers_df, site_truncations = fetch_regional_sites(polygon_geojson)
         trans_df = pd.DataFrame()
         trans_truncations: list[str] = []
         if include_transmission:
-            trans_df, trans_truncations = fetch_transmission_lines(polygon_geojson)
+            if full_iso_mode:
+                trans_df, trans_truncations = fetch_transmission_lines(
+                    polygon_geojson,
+                    transmission_cap=FULL_ISO_TRANSMISSION_CAP,
+                )
+            else:
+                trans_df, trans_truncations = fetch_transmission_lines(polygon_geojson)
         truncated = [*site_truncations, *trans_truncations]
         return DataEnvelope(
             status=DataStatus.LIVE,
