@@ -183,11 +183,19 @@ FULL_ISO_CANDIDATE_CAP = 50000
 FULL_ISO_CHARGER_CAP = 50000
 FULL_ISO_TRANSMISSION_CAP = 25000
 MAX_HALO_CHARGERS = 1500
+MAX_SAFE_ARCS = 5000
 LOD_CANDIDATE_RENDER_CAP = 4500
 LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
+
+RENDER_MODES = [
+    "HexagonLayer (All Points)",
+    "HeatmapLayer (All Points)",
+    "Uncapped Scatter / Columns (All Points)",
+    "Bucketed LOD Columns (Fastest)",
+]
 
 DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
@@ -1221,92 +1229,7 @@ def enrich_active_chargers(
 
 
 # ---------------------------------------------------------
-# CAPEX, Section 30C & 5-Year Payback Financial Helpers
-# ---------------------------------------------------------
-def estimate_national_site_defaults(dist_miles: Any, iso_code: str) -> dict[str, Any]:
-    gap = max(0.0, _safe_float(dist_miles, 2.0))
-    raw_util = 9.0 + min(gap / 5.0, 1.0) * 14.0
-    utilization_pct = round(float(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT)), 1)
-
-    normalized_iso = str(iso_code or "").strip().upper()
-    utility_rate_kwh = float(ISO_COMMERCIAL_RATE_PRESETS.get(normalized_iso, DEFAULT_NATIONAL_UTILITY_RATE_KWH))
-    retail_price_kwh = round(max(DEFAULT_RETAIL_PRICE_KWH, utility_rate_kwh + 0.25), 2)
-
-    return {
-        "iso_code": normalized_iso or "MISO",
-        "utilization_pct": utilization_pct,
-        "utility_rate_kwh": utility_rate_kwh,
-        "retail_price_kwh": retail_price_kwh,
-    }
-
-
-def calculate_national_section_30c_credit(
-    gross_capex: float,
-    ports: int,
-    pwa_met: bool,
-    is_j40_dac: bool,
-    apply_credit: bool = True,
-) -> float:
-    if not apply_credit or not is_j40_dac:
-        return 0.0
-    credit_rate = 0.30 if pwa_met else 0.06
-    potential_credit = max(0.0, _safe_float(gross_capex, 0.0)) * credit_rate
-    max_allowable_credit = max(0, int(ports)) * 100000.0
-    return float(min(potential_credit, max_allowable_credit))
-
-
-def calculate_payback_metrics(
-    ports: int,
-    power_kw: float,
-    net_capex: float,
-    utilization_pct: float,
-    retail_price_kwh: float,
-    utility_cost_kwh: float,
-    monthly_om_per_port: float,
-) -> dict[str, Any]:
-    ports_val = max(0, int(ports))
-    power_val = max(0.0, _safe_float(power_kw, 0.0))
-    net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
-    util_val = max(0.0, _safe_float(utilization_pct, 0.0))
-    retail_val = max(0.0, _safe_float(retail_price_kwh, 0.0))
-    utility_val = max(0.0, _safe_float(utility_cost_kwh, 0.0))
-    om_val = max(0.0, _safe_float(monthly_om_per_port, 0.0))
-
-    annual_kwh = ports_val * power_val * HOURS_PER_YEAR * (util_val / 100.0)
-    annual_revenue = annual_kwh * retail_val
-    annual_energy_cost = annual_kwh * utility_val
-    annual_om_cost = ports_val * om_val * 12.0
-    annual_operating_cost = annual_energy_cost + annual_om_cost
-    annual_noi = annual_revenue - annual_operating_cost
-
-    if annual_noi <= 0.0:
-        is_viable = False
-        simple_payback_years = None
-    else:
-        is_viable = True
-        simple_payback_years = 0.0 if net_capex_val <= 0.0 else (net_capex_val / annual_noi)
-
-    five_year_net_profit = (5.0 * annual_noi) - net_capex_val
-    five_year_roi_pct = (
-        (five_year_net_profit / net_capex_val) * 100.0 if net_capex_val > 0.0 else None
-    )
-
-    return {
-        "annual_kwh": annual_kwh,
-        "annual_revenue": annual_revenue,
-        "annual_energy_cost": annual_energy_cost,
-        "annual_om_cost": annual_om_cost,
-        "annual_operating_cost": annual_operating_cost,
-        "annual_noi": annual_noi,
-        "is_viable": is_viable,
-        "simple_payback_years": simple_payback_years,
-        "five_year_net_profit": five_year_net_profit,
-        "five_year_roi_pct": five_year_roi_pct,
-    }
-
-
-# ---------------------------------------------------------
-# Map Rendering, Spatial Bucketing (LOD) & Selection Helpers
+# Map Rendering, Density Aggregation & Selection Helpers
 # ---------------------------------------------------------
 def create_folium_map(
     style_key: str,
@@ -1395,6 +1318,40 @@ def _bucket_points_for_lod(
     return bucketed, True
 
 
+def _build_all_points_density_df(
+    candidates_df: pd.DataFrame,
+    chargers_df: pd.DataFrame,
+    show_candidates: bool,
+    show_chargers: bool,
+    is_stress_mode: bool,
+) -> pd.DataFrame:
+    frames: list[pd.DataFrame] = []
+    if show_candidates and candidates_df is not None and not candidates_df.empty:
+        weight_col = "real_grid_stress" if (is_stress_mode and "real_grid_stress" in candidates_df.columns) else "dist_miles"
+        c_df = pd.DataFrame(
+            {
+                "lon": candidates_df["source_lon"].astype(float),
+                "lat": candidates_df["source_lat"].astype(float),
+                "weight": candidates_df[weight_col].fillna(1.0).astype(float).clip(lower=0.5),
+                "kind": "candidate",
+            }
+        )
+        frames.append(c_df)
+    if show_chargers and chargers_df is not None and not chargers_df.empty:
+        h_df = pd.DataFrame(
+            {
+                "lon": chargers_df["lon"].astype(float),
+                "lat": chargers_df["lat"].astype(float),
+                "weight": 1.0,
+                "kind": "charger",
+            }
+        )
+        frames.append(h_df)
+    if not frames:
+        return pd.DataFrame(columns=["lon", "lat", "weight", "kind"])
+    return pd.concat(frames, ignore_index=True)
+
+
 def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -1404,6 +1361,10 @@ def build_viewport_deck_layers(
     show_candidates: bool,
     show_chargers: bool,
     zoom: float,
+    render_mode: str,
+    is_stress_mode: bool,
+    uncapped_all_points: bool = False,
+    force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
@@ -1412,32 +1373,18 @@ def build_viewport_deck_layers(
         "chargers_rendered": 0,
         "transmission_rendered": 0,
         "bucketed": False,
+        "arcs_guarded": False,
+        "halos_guarded": False,
+        "mode": render_mode,
     }
-
-    cand_render, cand_bucketed = _bucket_points_for_lod(
-        candidates_df,
-        lat_col="source_lat",
-        lon_col="source_lon",
-        max_rows=LOD_CANDIDATE_RENDER_CAP,
-        priority_col="real_grid_stress" if "real_grid_stress" in candidates_df.columns else None,
-        focus_point=focus_point,
-    )
-    charger_render, chg_bucketed = _bucket_points_for_lod(
-        chargers_df,
-        lat_col="lat",
-        lon_col="lon",
-        max_rows=LOD_CHARGER_RENDER_CAP,
-        focus_point=focus_point,
-    )
-    lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
 
     if show_transmission and not trans_df.empty:
         trans_render = trans_df.copy()
-        if zoom < 6.5 and "voltage" in trans_render.columns:
+        if zoom < 6.5 and not uncapped_all_points and "voltage" in trans_render.columns:
             backbone = trans_render[trans_render["voltage"] >= 230]
             if not backbone.empty:
                 trans_render = backbone
-        if len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
+        if not uncapped_all_points and len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
             trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP].copy()
         lod_notes["transmission_rendered"] = len(trans_render)
         layers.append(
@@ -1456,48 +1403,140 @@ def build_viewport_deck_layers(
             )
         )
 
-    if show_arcs and show_candidates and cand_render is not None and not cand_render.empty:
-        arc_df = cand_render.copy()
-        if "arc_color" in arc_df.columns:
-            arc_df["arc_color"] = arc_df["arc_color"].apply(
-                lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-            )
-        layers.append(
-            pdk.Layer(
-                "ArcLayer",
-                id="charger_distance_arcs",
-                data=arc_df,
-                get_source_position=["source_lon", "source_lat"],
-                get_target_position=["target_lon", "target_lat"],
-                get_source_color="arc_color",
-                get_target_color="arc_target_color",
-                get_width=1.5,
-                get_tilt=10,
-                pickable=False,
-            )
+    # Full-dataset aggregated density views (ZERO rows dropped)
+    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+        density_df = _build_all_points_density_df(
+            candidates_df=candidates_df,
+            chargers_df=chargers_df,
+            show_candidates=show_candidates,
+            show_chargers=show_chargers,
+            is_stress_mode=is_stress_mode,
         )
+        lod_notes["candidates_rendered"] = len(candidates_df) if show_candidates else 0
+        lod_notes["chargers_rendered"] = len(chargers_df) if show_chargers else 0
+
+        if not density_df.empty:
+            if render_mode == "HexagonLayer (All Points)":
+                layers.append(
+                    pdk.Layer(
+                        "HexagonLayer",
+                        id="all_points_hexagon",
+                        data=density_df,
+                        get_position=["lon", "lat"],
+                        get_elevation_weight="weight",
+                        get_color_weight="weight",
+                        elevation_scale=25,
+                        elevation_range=[0, 3000],
+                        extruded=True,
+                        radius=6000 if zoom < 7 else 2000,
+                        coverage=0.88,
+                        pickable=True,
+                        auto_highlight=True,
+                    )
+                )
+            else:
+                layers.append(
+                    pdk.Layer(
+                        "HeatmapLayer",
+                        id="all_points_heatmap",
+                        data=density_df,
+                        get_position=["lon", "lat"],
+                        get_weight="weight",
+                        radius_pixels=28,
+                        intensity=1.2,
+                        threshold=0.05,
+                        opacity=0.85,
+                    )
+                )
+        return layers, lod_notes
+
+    # Point/Column views (either uncapped all points or bucketed LOD)
+    if uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)":
+        cand_render = candidates_df
+        charger_render = chargers_df
+        lod_notes["bucketed"] = False
+    else:
+        cand_render, cand_bucketed = _bucket_points_for_lod(
+            candidates_df,
+            lat_col="source_lat",
+            lon_col="source_lon",
+            max_rows=LOD_CANDIDATE_RENDER_CAP,
+            priority_col="real_grid_stress" if "real_grid_stress" in candidates_df.columns else None,
+            focus_point=focus_point,
+        )
+        charger_render, chg_bucketed = _bucket_points_for_lod(
+            chargers_df,
+            lat_col="lat",
+            lon_col="lon",
+            max_rows=LOD_CHARGER_RENDER_CAP,
+            focus_point=focus_point,
+        )
+        lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
+
+    # Safe ArcLayer guard above MAX_SAFE_ARCS unless explicitly overridden
+    if show_arcs and show_candidates and cand_render is not None and not cand_render.empty:
+        if len(cand_render) > MAX_SAFE_ARCS and not force_arcs:
+            lod_notes["arcs_guarded"] = True
+        else:
+            arc_df = cand_render.copy()
+            if "arc_color" in arc_df.columns:
+                arc_df["arc_color"] = arc_df["arc_color"].apply(
+                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                )
+            layers.append(
+                pdk.Layer(
+                    "ArcLayer",
+                    id="charger_distance_arcs",
+                    data=arc_df,
+                    get_source_position=["source_lon", "source_lat"],
+                    get_target_position=["target_lon", "target_lat"],
+                    get_source_color="arc_color",
+                    get_target_color="arc_target_color",
+                    get_width=1.5,
+                    get_tilt=10,
+                    pickable=False,
+                )
+            )
 
     if show_candidates and cand_render is not None and not cand_render.empty:
         lod_notes["candidates_rendered"] = len(cand_render)
-        layers.append(
-            pdk.Layer(
-                "ColumnLayer",
-                id="candidate_sites",
-                data=cand_render,
-                get_position=["source_lon", "source_lat"],
-                get_elevation="elevation",
-                elevation_scale=1,
-                radius=45,
-                radius_scale=1,
-                radius_min_pixels=3,
-                radius_max_pixels=10,
-                disk_resolution=12,
-                get_fill_color="pillar_color",
-                extruded=True,
-                pickable=True,
-                auto_highlight=False,
+        if len(cand_render) > MAX_SAFE_ARCS:
+            layers.append(
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    id="candidate_sites",
+                    data=cand_render,
+                    get_position=["source_lon", "source_lat"],
+                    filled=True,
+                    get_fill_color="pillar_color",
+                    radius_units="meters",
+                    get_radius=180,
+                    radius_min_pixels=2,
+                    radius_max_pixels=5,
+                    pickable=True,
+                    auto_highlight=False,
+                )
             )
-        )
+        else:
+            layers.append(
+                pdk.Layer(
+                    "ColumnLayer",
+                    id="candidate_sites",
+                    data=cand_render,
+                    get_position=["source_lon", "source_lat"],
+                    get_elevation="elevation",
+                    elevation_scale=1,
+                    radius=45,
+                    radius_scale=1,
+                    radius_min_pixels=3,
+                    radius_max_pixels=10,
+                    disk_resolution=12,
+                    get_fill_color="pillar_color",
+                    extruded=True,
+                    pickable=True,
+                    auto_highlight=False,
+                )
+            )
 
     if show_chargers and charger_render is not None and not charger_render.empty:
         lod_notes["chargers_rendered"] = len(charger_render)
@@ -1531,6 +1570,8 @@ def build_viewport_deck_layers(
                     pickable=False,
                 )
             )
+        else:
+            lod_notes["halos_guarded"] = True
 
         layers.append(
             pdk.Layer(
@@ -1731,7 +1772,26 @@ def render_app() -> None:
     full_iso_mode = st.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",
         value=True,
-        help="Fetch full regional ISO records for ranking, filtering, and export while bucketing 3D map layers for speed.",
+        help="Fetch all regional ISO records for ranking, filtering, and export.",
+    )
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("🌐 Full-Dataset Map Rendering")
+    render_mode = st.sidebar.radio(
+        "Density / Point Mode",
+        RENDER_MODES,
+        index=0,
+        help="HexagonLayer and HeatmapLayer display all 22,710+ points with zero rows dropped.",
+    )
+    uncapped_all_points = st.sidebar.checkbox(
+        "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
+        value=False,
+        help="Pass every candidate site and hub directly to WebGL without bucketing.",
+    )
+    force_arcs = st.sidebar.checkbox(
+        "Force Arcs Above 5,000 Candidates",
+        value=False,
+        help="Overrides the safe ArcLayer guard when rendering uncapped ISO views.",
     )
 
     st.sidebar.markdown("---")
@@ -1803,8 +1863,9 @@ def render_app() -> None:
             methodology_blocks.extend(f"* {b}" for b in bullets)
         methodology_blocks.extend(
             [
-                "**Full-ISO Data vs. Bucketed 3D Rendering**",
-                "* Ranking, filtering, dossier inspection, and CSV/GeoJSON exports use the full cached ISO dataset; 3D layers bucket dense points above 4,500 rows to protect browser WebGL stability.",
+                "**Full-Dataset WebGL Modes**",
+                "* `HexagonLayer (All Points)` and `HeatmapLayer (All Points)` aggregate every fetched candidate site and EV hub without dropping rows.",
+                "* Safe guards automatically disable `ArcLayer` above 5,000 candidates and `charger_halo` above 1,500 hubs unless overridden.",
             ]
         )
         st.markdown("\n\n".join(methodology_blocks))
@@ -1988,7 +2049,7 @@ def render_app() -> None:
     iso_names_str = "; ".join(iso_summary_items)
 
     # ---------------------------------------------------------
-    # PyDeck 3D Visualization Layer (Bucketed LOD)
+    # PyDeck 3D Visualization Layer (All-Points Density or Uncapped/LOD)
     # ---------------------------------------------------------
     show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
@@ -2006,14 +2067,34 @@ def render_app() -> None:
         show_candidates=show_candidates,
         show_chargers=show_chargers,
         zoom=dynamic_zoom,
+        render_mode=render_mode,
+        is_stress_mode=is_stress_mode,
+        uncapped_all_points=uncapped_all_points,
+        force_arcs=force_arcs,
         focus_point=focus_point,
     )
 
-    if lod_notes["bucketed"]:
+    guard_bits: list[str] = []
+    if lod_notes["arcs_guarded"]:
+        guard_bits.append(f"ArcLayer auto-guarded above {MAX_SAFE_ARCS:,} candidates")
+    if lod_notes["halos_guarded"]:
+        guard_bits.append(f"halos auto-guarded above {MAX_HALO_CHARGERS:,} hubs")
+    guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
+
+    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+        st.caption(
+            f"{render_mode}: aggregating all {lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
+            f"({lod_notes['candidates_rendered']:,} candidates + {lod_notes['chargers_rendered']:,} hubs) with zero rows dropped."
+        )
+    elif lod_notes["bucketed"]:
         st.caption(
             f"LOD view active: rendering {lod_notes['candidates_rendered']:,} of {len(df):,} candidates and "
-            f"{lod_notes['chargers_rendered']:,} of {len(chargers_df):,} hubs on WebGL; "
-            "tables, filters, and exports cover 100% of the fetched ISO dataset."
+            f"{lod_notes['chargers_rendered']:,} of {len(chargers_df):,} hubs{guard_suffix}."
+        )
+    else:
+        st.caption(
+            f"Uncapped view active: rendering {lod_notes['candidates_rendered']:,} candidates and "
+            f"{lod_notes['chargers_rendered']:,} hubs{guard_suffix}."
         )
 
     view_state = pdk.ViewState(
@@ -2043,7 +2124,7 @@ def render_app() -> None:
     )
 
     st.markdown(
-        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
+        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs and not lod_notes["arcs_guarded"]),
         unsafe_allow_html=True,
     )
 
