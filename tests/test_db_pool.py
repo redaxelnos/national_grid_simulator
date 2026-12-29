@@ -278,7 +278,7 @@ def test_stale_closed_connection_in_pool_is_discarded_on_checkout():
         patch.object(st, "secrets", {"DATABASE_URL": "postgresql://fake/db"}),
     ):
         # Simulate the idle connection in the pool being closed externally
-        pool = ns["get_db_pool"]()
+        ns["get_db_pool"]()
         stale_conn = connections[0]
         stale_conn.closed = 2
 

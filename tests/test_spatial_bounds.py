@@ -6,7 +6,6 @@ import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 from shapely.geometry import MultiPolygon, Polygon, box, shape
 from streamlit.testing.v1 import AppTest
 

@@ -31,7 +31,6 @@ from streamlit_folium import st_folium
 
 from grid_domain import (
     ARC_TARGET_RGBA,
-    ARCHITECTURES,
     BASELINE_REGION_LOAD_PCT,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
@@ -47,15 +46,11 @@ from grid_domain import (
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     MODE_STRESS_INDEX,
-    POWER_OPTIONS,
     SHARED_METHODOLOGY_SECTIONS,
     STRESS_CRITICAL_THRESHOLD,
-    STRESS_MODERATE_THRESHOLD,
-    UNMAPPED_ISO_CODE,
     VISUAL_MODES,
     build_map_legend_html,
     build_tooltip_html,
-    calculate_capex,
     classify_distance_tier,
     classify_stress_tier,
     compute_grid_stress,
@@ -107,8 +102,6 @@ try:
     from tract_lookup import (
         TractLookupError,
         fetch_tract_geoid,
-        format_30c_status,
-        format_j40_status,
         is_lookup_disabled_by_env,
         load_eligibility_table,
         make_unverified_result,
@@ -1952,7 +1945,7 @@ def render_app() -> None:
     st.sidebar.markdown("---")
     st.sidebar.header("⚖️ Equity & Policy Filters")
     env_lookup_disabled = is_lookup_disabled_by_env() if HAS_TRACT_LOOKUP else True
-    live_lookup_enabled = st.sidebar.checkbox(
+    st.sidebar.checkbox(
         "Enable On-Demand Census/ArcGIS Tract Lookup",
         value=not env_lookup_disabled,
         disabled=env_lookup_disabled,
