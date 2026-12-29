@@ -1,6 +1,8 @@
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from typing import Any
 
 import pandas as pd
 import psycopg2
@@ -9,6 +11,7 @@ from psycopg2.pool import ThreadedConnectionPool
 
 DB_POOL_MINCONN = 1
 DB_POOL_MAXCONN = 12
+DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_QUERY_WORKERS = 3
 STALE_CONNECTION_MAX_RETRIES = 1
 _CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
@@ -27,9 +30,15 @@ def create_connection_pool(
     dsn: str,
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
+    statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
 ) -> ThreadedConnectionPool:
-    """Create a bounded psycopg2 ThreadedConnectionPool with autocommit enabled."""
-    return AutocommitThreadedConnectionPool(minconn=minconn, maxconn=maxconn, dsn=dsn)
+    """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
+    return AutocommitThreadedConnectionPool(
+        minconn=minconn,
+        maxconn=maxconn,
+        dsn=dsn,
+        options=f"-c statement_timeout={statement_timeout_ms}",
+    )
 
 
 def _is_connection_open(conn) -> bool:
@@ -131,11 +140,31 @@ def parse_transmission_rows(rows) -> pd.DataFrame:
 
 
 def fetch_transmission_dataframe(
-    pool: ThreadedConnectionPool, query: str, params=None
+    pool: ThreadedConnectionPool,
+    query: str,
+    params=None,
+    parser: Callable[[list], pd.DataFrame] = parse_transmission_rows,
 ) -> pd.DataFrame:
     """Execute the transmission lines query on a pooled connection with a managed cursor."""
     _, rows = _execute_read_query(pool, query, params)
-    return parse_transmission_rows(rows)
+    return parser(rows)
+
+
+def _fetch_candidates_dataframe(
+    pool: ThreadedConnectionPool,
+    query: str,
+    params=None,
+    fallback_query: str | None = None,
+    fallback_params=None,
+) -> tuple[pd.DataFrame, bool]:
+    """Execute the candidates query, falling back if census_tracts_eligibility is unavailable."""
+    try:
+        return fetch_dataframe(pool, query, params), True
+    except (psycopg2.Error, RuntimeError) as exc:
+        if fallback_query is not None and "census_tracts_eligibility" in str(exc).lower():
+            fb_params = fallback_params if fallback_params is not None else params
+            return fetch_dataframe(pool, fallback_query, fb_params), False
+        raise
 
 
 def merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
@@ -164,25 +193,54 @@ def execute_regional_queries(
     polygon_str: str,
     show_transmission: bool,
     max_workers: int = MAX_QUERY_WORKERS,
+    *,
+    candidates_params: tuple | None = None,
+    chargers_params: tuple | None = None,
+    transmission_params: tuple | None = None,
+    fallback_candidates_query: str | None = None,
+    fallback_candidates_params: tuple | None = None,
+    transmission_parser: Callable[[list], pd.DataFrame] = parse_transmission_rows,
+    charger_merger: Callable[[pd.DataFrame, pd.DataFrame], pd.DataFrame] = merge_target_chargers,
+    query_metadata: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Run independent regional PostGIS queries concurrently using separate pooled connections."""
-    params = (polygon_str,)
-    bounded_workers = min(max_workers, 3 if show_transmission else 2)
+    default_params = (polygon_str,)
+    cand_params = candidates_params if candidates_params is not None else default_params
+    chg_params = chargers_params if chargers_params is not None else default_params
+    trans_params = transmission_params if transmission_params is not None else default_params
+    bounded_workers = max(1, min(max_workers, 3 if show_transmission else 2))
 
     with ThreadPoolExecutor(max_workers=bounded_workers) as executor:
-        candidates_future = executor.submit(fetch_dataframe, pool, candidates_query, params)
-        chargers_future = executor.submit(fetch_dataframe, pool, chargers_query, params)
+        candidates_future = executor.submit(
+            _fetch_candidates_dataframe,
+            pool,
+            candidates_query,
+            cand_params,
+            fallback_candidates_query,
+            fallback_candidates_params,
+        )
+        chargers_future = executor.submit(fetch_dataframe, pool, chargers_query, chg_params)
         transmission_future = (
-            executor.submit(fetch_transmission_dataframe, pool, transmission_query, params)
+            executor.submit(
+                fetch_transmission_dataframe,
+                pool,
+                transmission_query,
+                trans_params,
+                transmission_parser,
+            )
             if show_transmission
             else None
         )
 
-        df = candidates_future.result()
+        df, tract_table_available = candidates_future.result()
         chargers_df = chargers_future.result()
         trans_df = (
             transmission_future.result() if transmission_future is not None else pd.DataFrame()
         )
 
-    chargers_df = merge_target_chargers(df, chargers_df)
+    if query_metadata is not None:
+        query_metadata["tract_table_available"] = tract_table_available
+        query_metadata["used_candidates_fallback"] = not tract_table_available
+
+    chargers_df = charger_merger(df, chargers_df)
     return df, chargers_df, trans_df

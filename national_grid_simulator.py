@@ -23,9 +23,6 @@ from psycopg2.pool import ThreadedConnectionPool
 import pydeck as pdk
 import requests
 from shapely.geometry import MultiPolygon, Polygon, box, shape
-from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
-from sqlalchemy.pool import NullPool
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -84,11 +81,15 @@ try:
         DB_POOL_MAXCONN,
         DB_POOL_MINCONN,
         create_connection_pool,
+        execute_regional_queries,
+        fetch_transmission_dataframe,
     )
 except ImportError:
     DB_POOL_MINCONN = 1
-    DB_POOL_MAXCONN = 10
+    DB_POOL_MAXCONN = 12
     create_connection_pool = None
+    execute_regional_queries = None
+    fetch_transmission_dataframe = None
 
 try:
     from tract_eligibility import (
@@ -366,7 +367,7 @@ def _safe_render_viz_summary(title: str, text: str) -> None:
 
 
 # ---------------------------------------------------------
-# Database Connection Pool & SQLAlchemy Engine
+# Database Connection Pool
 # ---------------------------------------------------------
 @st.cache_resource
 def get_db_pool():
@@ -379,6 +380,7 @@ def get_db_pool():
                 db_url,
                 minconn=DB_POOL_MINCONN,
                 maxconn=DB_POOL_MAXCONN,
+                statement_timeout_ms=DB_STATEMENT_TIMEOUT_MS,
             )
         except TypeError:
             pass
@@ -388,19 +390,6 @@ def get_db_pool():
         dsn=db_url,
         options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
     )
-
-
-@st.cache_resource(show_spinner=False)
-def get_sqlalchemy_engine() -> Engine:
-    db_url = _get_secret("DATABASE_URL")
-    if not db_url:
-        raise RuntimeError("MISSING_DATABASE_URL")
-    sqlalchemy_url = (
-        "postgresql+psycopg2://" + db_url.split("://", 1)[1]
-        if db_url.startswith("postgresql://")
-        else db_url
-    )
-    return create_engine(sqlalchemy_url, poolclass=NullPool, future=True)
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -454,27 +443,35 @@ def get_db_connection():
 def reset_db_connection() -> None:
     if hasattr(get_db_pool, "clear"):
         get_db_pool.clear()
-    if hasattr(get_sqlalchemy_engine, "clear"):
-        get_sqlalchemy_engine.clear()
+    if hasattr(get_ev_chargers_columns, "clear"):
+        get_ev_chargers_columns.clear()
 
 
-def get_ev_chargers_columns(conn) -> set[str]:
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, show_spinner=False)
+def get_ev_chargers_columns(_conn=None) -> set[str]:
+    query = """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'ev_chargers'
+          AND table_schema = ANY(current_schemas(false));
+    """
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT column_name
-                FROM information_schema.columns
-                WHERE table_name = 'ev_chargers'
-                  AND table_schema = ANY(current_schemas(false));
-                """
-            )
-            return {row[0] for row in cur.fetchall()}
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if _conn is not None:
+            with _conn.cursor() as cur:
+                cur.execute(query)
+                return {row[0] for row in cur.fetchall()}
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                return {row[0] for row in cur.fetchall()}
+    except (psycopg2.OperationalError, psycopg2.InterfaceError):
+        raise
+    except (psycopg2.Error, OSError, RuntimeError):
+        if _conn is not None:
+            try:
+                _conn.rollback()
+            except (psycopg2.Error, OSError):
+                logger.debug("Ignoring rollback error after ev_chargers schema lookup failure")
         return set()
 
 
@@ -802,94 +799,158 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]], simplify_step: int =
     return trans_df
 
 
+def merge_simulator_target_chargers(
+    df: pd.DataFrame, chargers_df: pd.DataFrame
+) -> pd.DataFrame:
+    """Merge nearest target chargers from candidate sites into the active chargers DataFrame."""
+    if df.empty or not {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
+        return chargers_df
+    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+    if "nearest_charger_ports" in df.columns:
+        target_cols.append("nearest_charger_ports")
+    if "nearest_charger_network" in df.columns:
+        target_cols.append("nearest_charger_network")
+    target_chargers = (
+        df[target_cols]
+        .drop_duplicates(subset=["target_lon", "target_lat"])
+        .copy()
+    )
+    target_chargers = target_chargers.rename(
+        columns={
+            "nearest_charger": "station_name",
+            "nearest_charger_ports": "ports",
+            "nearest_charger_network": "ev_network",
+            "target_lon": "lon",
+            "target_lat": "lat",
+        }
+    )
+    if "ports" not in target_chargers.columns:
+        target_chargers["ports"] = None
+    if "ev_network" not in target_chargers.columns:
+        target_chargers["ev_network"] = None
+    return pd.concat(
+        [chargers_df, target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]]],
+        ignore_index=True,
+    ).drop_duplicates(subset=["lon", "lat"], keep="first")
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_regional_dataset(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+    show_transmission: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            pool = get_db_pool()
+            charger_cols = get_ev_chargers_columns()
+            chargers_sql = _build_chargers_query(charger_cols)
+            fallback_sql = _build_fallback_candidates_query(charger_cols)
+            fallback_params = (polygon_geojson, candidate_cap + 1)
+
+            has_tract_query = callable(build_candidates_query)
+            if has_tract_query:
+                tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+                if tract_sql.count("%s") == 1:
+                    candidates_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
+                    candidates_params: tuple[Any, ...] = (polygon_geojson, candidate_cap + 1)
+                else:
+                    candidates_sql = tract_sql
+                    candidates_params = (polygon_geojson,)
+                active_fallback_sql: str | None = fallback_sql
+            else:
+                candidates_sql = fallback_sql
+                candidates_params = fallback_params
+                active_fallback_sql = None
+
+            charger_truncated: list[str] = []
+            trans_truncated: list[str] = []
+            query_metadata: dict[str, Any] = {}
+
+            def _parse_transmission(
+                rows: list[tuple[Any, Any]],
+                _trans_truncated: list[str] = trans_truncated,
+            ) -> pd.DataFrame:
+                if len(rows) > transmission_cap:
+                    _trans_truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+                    rows = rows[:transmission_cap]
+                return extract_transmission_paths(rows)
+
+            def _merge_chargers(
+                raw_df: pd.DataFrame,
+                raw_chargers_df: pd.DataFrame,
+                _charger_truncated: list[str] = charger_truncated,
+            ) -> pd.DataFrame:
+                bounded_df = (
+                    raw_df.iloc[:candidate_cap] if len(raw_df) > candidate_cap else raw_df
+                )
+                if len(raw_chargers_df) > charger_cap:
+                    _charger_truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                    bounded_chargers = raw_chargers_df.iloc[:charger_cap].copy()
+                else:
+                    bounded_chargers = raw_chargers_df
+                return merge_simulator_target_chargers(bounded_df, bounded_chargers)
+
+            if not callable(execute_regional_queries):
+                raise RuntimeError("db_pool.execute_regional_queries is unavailable")
+
+            df, chargers_df, trans_df = execute_regional_queries(
+                pool=pool,
+                candidates_query=candidates_sql,
+                chargers_query=chargers_sql,
+                transmission_query=TRANSMISSION_QUERY,
+                polygon_str=polygon_geojson,
+                show_transmission=show_transmission,
+                candidates_params=candidates_params,
+                chargers_params=(polygon_geojson, charger_cap + 1),
+                transmission_params=(polygon_geojson, transmission_cap + 1),
+                fallback_candidates_query=active_fallback_sql,
+                fallback_candidates_params=fallback_params,
+                transmission_parser=_parse_transmission,
+                charger_merger=_merge_chargers,
+                query_metadata=query_metadata,
+            )
+
+            site_truncated: list[str] = []
+            if len(df) > candidate_cap:
+                site_truncated.append(f"candidate sites (capped at {candidate_cap:,})")
+                df = df.iloc[:candidate_cap].copy()
+            site_truncated.extend(charger_truncated)
+
+            tract_table_available = (
+                bool(query_metadata.get("tract_table_available", True))
+                if has_tract_query
+                else False
+            )
+
+            return df, chargers_df, trans_df, tract_table_available, site_truncated, trans_truncated
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            logger.warning(
+                "PostGIS regional query connection error on attempt %s; reconnecting.",
+                attempt + 1,
+            )
+            reset_db_connection()
+    assert last_exc is not None
+    raise last_exc
+
+
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_iso_full_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        try:
-            engine = get_sqlalchemy_engine()
-            with get_db_connection() as conn:
-                truncated: list[str] = []
-                charger_cols = get_ev_chargers_columns(conn)
-                chargers_sql = _build_chargers_query(charger_cols)
-                tract_table_available = False
-
-                with engine.connect() as sa_conn:
-                    df: pd.DataFrame
-                    if callable(build_candidates_query):
-                        try:
-                            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
-                            if tract_sql.count("%s") == 1:
-                                bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
-                            else:
-                                df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
-                            tract_table_available = True
-                        except Exception as tract_err:
-                            if "census_tracts_eligibility" in str(tract_err).lower():
-                                sa_conn.rollback()
-                                fallback_sql = _build_fallback_candidates_query(charger_cols)
-                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
-                                tract_table_available = False
-                            else:
-                                raise
-                    else:
-                        fallback_sql = _build_fallback_candidates_query(charger_cols)
-                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
-
-                    if len(df) > candidate_cap:
-                        truncated.append(f"candidate sites (capped at {candidate_cap:,})")
-                        df = df.iloc[:candidate_cap].copy()
-
-                    chargers_df = pd.read_sql(
-                        chargers_sql,
-                        sa_conn,
-                        params=(polygon_geojson, charger_cap + 1),
-                    )
-                    if len(chargers_df) > charger_cap:
-                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
-                        chargers_df = chargers_df.iloc[:charger_cap].copy()
-
-                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
-                    target_cols = ["nearest_charger", "target_lon", "target_lat"]
-                    if "nearest_charger_ports" in df.columns:
-                        target_cols.append("nearest_charger_ports")
-                    if "nearest_charger_network" in df.columns:
-                        target_cols.append("nearest_charger_network")
-                    target_chargers = (
-                        df[target_cols]
-                        .drop_duplicates(subset=["target_lon", "target_lat"])
-                        .copy()
-                    )
-                    target_chargers = target_chargers.rename(
-                        columns={
-                            "nearest_charger": "station_name",
-                            "nearest_charger_ports": "ports",
-                            "nearest_charger_network": "ev_network",
-                            "target_lon": "lon",
-                            "target_lat": "lat",
-                        }
-                    )
-                    if "ports" not in target_chargers.columns:
-                        target_chargers["ports"] = None
-                    if "ev_network" not in target_chargers.columns:
-                        target_chargers["ev_network"] = None
-                    chargers_df = pd.concat(
-                        [chargers_df, target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]]],
-                        ignore_index=True,
-                    ).drop_duplicates(subset=["lon", "lat"], keep="first")
-
-                return df, chargers_df, tract_table_available, truncated
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
-            last_exc = exc
-            logger.warning("PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1)
-            reset_db_connection()
-    assert last_exc is not None
-    raise last_exc
+    df, chargers_df, _, tract_table_available, site_truncated, _ = fetch_regional_dataset(
+        polygon_geojson,
+        candidate_cap=candidate_cap,
+        charger_cap=charger_cap,
+        show_transmission=False,
+    )
+    return df, chargers_df, tract_table_available, site_truncated
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
@@ -900,18 +961,37 @@ def fetch_transmission_lines(
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
+            truncated: list[str] = []
+
+            def _parse_rows(
+                rows: list[tuple[Any, Any]],
+                _truncated: list[str] = truncated,
+            ) -> pd.DataFrame:
+                if len(rows) > transmission_cap:
+                    _truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+                    rows = rows[:transmission_cap]
+                return extract_transmission_paths(rows)
+
+            if callable(fetch_transmission_dataframe):
+                trans_df = fetch_transmission_dataframe(
+                    get_db_pool(),
+                    TRANSMISSION_QUERY,
+                    (polygon_geojson, transmission_cap + 1),
+                    parser=_parse_rows,
+                )
+                return trans_df, truncated
+
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(TRANSMISSION_QUERY, (polygon_geojson, transmission_cap + 1))
                     rows = cur.fetchall()
-            truncated: list[str] = []
-            if len(rows) > transmission_cap:
-                truncated.append(f"transmission lines (capped at {transmission_cap:,})")
-                rows = rows[:transmission_cap]
-            return extract_transmission_paths(rows), truncated
+            return _parse_rows(rows), truncated
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             last_exc = exc
-            logger.warning("PostGIS transmission query connection error on attempt %s; reconnecting.", attempt + 1)
+            logger.warning(
+                "PostGIS transmission query connection error on attempt %s; reconnecting.",
+                attempt + 1,
+            )
             reset_db_connection()
     assert last_exc is not None
     raise last_exc
@@ -2087,21 +2167,91 @@ def render_app() -> None:
 
     with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
         try:
-            cached_df, cached_chargers_df, tract_table_available, site_trunc = fetch_iso_full_dataset(
-                polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap
+            loaded_with_trans: set[tuple[str, int, int, int]] = st.session_state.setdefault(
+                "_loaded_regional_with_trans", set()
             )
-            df = cached_df.copy(deep=True)
-            chargers_df = cached_chargers_df.copy(deep=True)
-            truncated_layers.extend(site_trunc)
+            loaded_no_trans: set[tuple[str, int, int]] = st.session_state.setdefault(
+                "_loaded_regional_no_trans", set()
+            )
+            trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
+            site_cache_key = (polygon_str, cand_cap, chg_cap)
 
             if show_transmission:
-                cached_trans_df, trans_trunc = fetch_transmission_lines(
-                    polygon_str, transmission_cap=trans_cap
-                )
+                if site_cache_key in loaded_no_trans and trans_cache_key not in loaded_with_trans:
+                    (
+                        cached_df,
+                        cached_chargers_df,
+                        _,
+                        tract_table_available,
+                        site_trunc,
+                        _,
+                    ) = fetch_regional_dataset(
+                        polygon_str,
+                        candidate_cap=cand_cap,
+                        charger_cap=chg_cap,
+                        transmission_cap=trans_cap,
+                        show_transmission=False,
+                    )
+                    cached_trans_df, trans_trunc = fetch_transmission_lines(
+                        polygon_str, transmission_cap=trans_cap
+                    )
+                else:
+                    (
+                        cached_df,
+                        cached_chargers_df,
+                        cached_trans_df,
+                        tract_table_available,
+                        site_trunc,
+                        trans_trunc,
+                    ) = fetch_regional_dataset(
+                        polygon_str,
+                        candidate_cap=cand_cap,
+                        charger_cap=chg_cap,
+                        transmission_cap=trans_cap,
+                        show_transmission=True,
+                    )
+                    loaded_with_trans.add(trans_cache_key)
+                df = cached_df.copy(deep=True)
+                chargers_df = cached_chargers_df.copy(deep=True)
                 trans_df = cached_trans_df.copy(deep=True)
+                truncated_layers.extend(site_trunc)
                 truncated_layers.extend(trans_trunc)
             else:
+                if trans_cache_key in loaded_with_trans:
+                    (
+                        cached_df,
+                        cached_chargers_df,
+                        _,
+                        tract_table_available,
+                        site_trunc,
+                        _,
+                    ) = fetch_regional_dataset(
+                        polygon_str,
+                        candidate_cap=cand_cap,
+                        charger_cap=chg_cap,
+                        transmission_cap=trans_cap,
+                        show_transmission=True,
+                    )
+                else:
+                    (
+                        cached_df,
+                        cached_chargers_df,
+                        _,
+                        tract_table_available,
+                        site_trunc,
+                        _,
+                    ) = fetch_regional_dataset(
+                        polygon_str,
+                        candidate_cap=cand_cap,
+                        charger_cap=chg_cap,
+                        transmission_cap=trans_cap,
+                        show_transmission=False,
+                    )
+                    loaded_no_trans.add(site_cache_key)
+                df = cached_df.copy(deep=True)
+                chargers_df = cached_chargers_df.copy(deep=True)
                 trans_df = pd.DataFrame()
+                truncated_layers.extend(site_trunc)
         except Exception as exc:
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 st.error("Database Configuration Required: set `DATABASE_URL` in Streamlit secrets.")
@@ -2110,6 +2260,8 @@ def render_app() -> None:
                 st.error("Unable to query the regional spatial database.")
             if st.button("🔄 Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
+                st.session_state.pop("_loaded_regional_with_trans", None)
+                st.session_state.pop("_loaded_regional_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
