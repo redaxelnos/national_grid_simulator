@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
 import math
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
 import numpy as np
 import requests
-from requests.adapters import HTTPAdapter
 import shapely
+from requests.adapters import HTTPAdapter
 from shapely import STRtree
 from shapely.geometry import Point, Polygon
 
