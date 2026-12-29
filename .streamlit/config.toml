@@ -1,5 +1,6 @@
 [server]
 maxMessageSize = 25
+maxUploadSize = 10
 
 [theme]
 base = "dark"

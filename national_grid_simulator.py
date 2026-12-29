@@ -51,13 +51,16 @@ from a11y_helpers import (
 )
 from custom_sites import (
     AUTO_GENERATE_SITE_NAME,
+    MAX_CUSTOM_UPLOAD_BYTES,
     MAX_CUSTOM_UPLOAD_SITES,
     SAMPLE_CUSTOM_SITES_CSV,
+    ParsedUpload,
     ValidationResult,
     build_buffered_bounding_polygon,
     compute_upload_fingerprint,
     detect_column_mapping,
     export_validation_issues_csv,
+    format_upload_size_limit_error,
     parse_uploaded_file,
     serialize_custom_points_payload,
     validate_custom_sites,
@@ -2467,6 +2470,28 @@ def _render_comparison_panel(
                     st.rerun()
 
 
+def _read_and_parse_uploaded_file(
+    uploaded_file: Any,
+    max_bytes: int = MAX_CUSTOM_UPLOAD_BYTES,
+) -> tuple[bytes | None, ParsedUpload]:
+    """Check uploaded_file.size before reading bytes into memory, then parse."""
+    reported_size = getattr(uploaded_file, "size", None)
+    if (
+        isinstance(reported_size, (int, float))
+        and not isinstance(reported_size, bool)
+        and reported_size > max_bytes
+    ):
+        return None, ParsedUpload(
+            df=pd.DataFrame(),
+            file_format="unknown",
+            total_rows=0,
+            error=format_upload_size_limit_error(reported_size, max_bytes),
+        )
+
+    file_bytes = uploaded_file.getvalue()
+    return file_bytes, parse_uploaded_file(file_bytes, uploaded_file.name, max_bytes=max_bytes)
+
+
 # ---------------------------------------------------------
 # Main Streamlit Application
 # ---------------------------------------------------------
@@ -2674,11 +2699,13 @@ def render_app() -> None:
 
         if uploaded_file is not None:
             custom_upload_filename = uploaded_file.name
-            file_bytes = uploaded_file.getvalue()
-            parsed_upload = parse_uploaded_file(file_bytes, uploaded_file.name)
+            file_bytes, parsed_upload = _read_and_parse_uploaded_file(uploaded_file)
 
-            if parsed_upload.error:
-                st.sidebar.error(parsed_upload.error)
+            if parsed_upload.error or file_bytes is None:
+                st.sidebar.error(
+                    parsed_upload.error
+                    or format_upload_size_limit_error(MAX_CUSTOM_UPLOAD_BYTES + 1)
+                )
             else:
                 upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
                 st.sidebar.caption(
