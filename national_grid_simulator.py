@@ -11,6 +11,7 @@ import math
 import os
 import sys
 from typing import Any, Callable, Generic, TypeVar
+import warnings
 
 import folium
 from folium.plugins import Draw
@@ -74,7 +75,7 @@ from shortlist_utils import (
     export_shortlist_geojson,
 )
 
-# Optional / sibling modules loaded defensively to stay compatible across PR revisions
+# Optional / sibling modules loaded defensively across PR revisions
 try:
     from db_pool import (
         DB_POOL_MAXCONN,
@@ -117,18 +118,24 @@ except ImportError:
 
 try:
     import ui_theme as _ui_theme
-except ImportError:
+except Exception:
     _ui_theme = None
 
 try:
     import a11y_helpers as _a11y_helpers
-except ImportError:
+except Exception:
     _a11y_helpers = None
 
 try:
     import a11y_controls as _a11y_controls
-except ImportError:
+except Exception:
     _a11y_controls = None
+
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
 
 
 # ---------------------------------------------------------
@@ -214,7 +221,6 @@ STREET_ADDRESS_CLASSES = {
     "building", "highway", "amenity", "shop", "office", "tourism", "leisure",
 }
 
-# Regional Commercial Electricity Rate Presets ($/kWh, blended heuristic defaults)
 ISO_COMMERCIAL_RATE_PRESETS = {
     "CISO": 0.26,
     "ISNE": 0.24,
@@ -259,7 +265,6 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
 
 
 def _safe_float(value: Any, default: float) -> float:
-    """Convert value to finite float, returning default for None/NaN/unparseable values."""
     if value is None:
         return float(default)
     try:
@@ -270,7 +275,6 @@ def _safe_float(value: Any, default: float) -> float:
 
 
 def format_ports_display(ports_val: Any) -> str:
-    """Format charger port counts honestly, returning 'Unknown' when unavailable."""
     if ports_val is None:
         return "Unknown"
     try:
@@ -403,7 +407,6 @@ def get_db_connection():
 
 
 def reset_db_connection() -> None:
-    """Clear cached DB connection pool so the next request reconnects cleanly."""
     if hasattr(get_db_pool, "clear"):
         get_db_pool.clear()
 
@@ -462,7 +465,6 @@ def verify_site_tract(lat: float, lon: float, enabled: bool):
 # Custom Polygon Validation, Geocoding & Session Helpers
 # ---------------------------------------------------------
 def canonicalize_polygon_geojson(polygon) -> str:
-    """Return a deterministic canonical GeoJSON string for a Shapely geometry."""
     normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
     return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
 
@@ -504,10 +506,6 @@ def _validate_geojson_coordinates(geom_dict: dict[str, Any], max_vertices: int):
 
 
 def validate_custom_polygon(geom_dict: Any):
-    """
-    Validate a user-drawn GeoJSON geometry before dispatching PostGIS queries.
-    Returns (shapely_geometry, None) on success or (None, reason_message) on failure.
-    """
     if not isinstance(geom_dict, dict):
         return None, "Drawn geometry is missing or malformed."
 
@@ -572,7 +570,6 @@ def validate_custom_polygon(geom_dict: Any):
 
 
 def reset_drawn_boundary_state(session_state) -> None:
-    """Clear only drawing-related session state keys so sidebar controls persist."""
     drawing_exact_keys = {
         "drawn_boundary",
         "drawn_polygon_geojson",
@@ -603,7 +600,6 @@ def _determine_location_zoom(result: dict[str, Any]) -> int:
 
 @st.cache_data(ttl=86400)
 def geocode_location(query: str) -> dict[str, Any] | None:
-    """Geocode a U.S. address, city, or ZIP code via OpenStreetMap Nominatim."""
     if not query or not isinstance(query, str) or not query.strip():
         return None
     try:
@@ -758,7 +754,6 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    """Query PostGIS for candidate fuel stations and active EV chargers with row caps and reconnect retry."""
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
@@ -806,7 +801,6 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
                     truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
                     chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
 
-                # Ensure nearest target chargers referenced by candidate arcs exist in chargers_df
                 if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
                     target_cols = ["nearest_charger", "target_lon", "target_lat"]
                     if "nearest_charger_ports" in df.columns:
@@ -847,7 +841,6 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_transmission_lines(polygon_geojson: str) -> tuple[pd.DataFrame, list[str]]:
-    """Query PostGIS for transmission corridors within the active polygon."""
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
@@ -878,7 +871,6 @@ def _get_eia_http_session() -> requests.Session:
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch and cache live EIA-930 regional load for a single balancing authority."""
     eia_key = _get_secret("EIA_API_KEY")
     if eia_key == "YOUR_EIA_API_KEY_HERE":
         eia_key = None
@@ -904,7 +896,6 @@ def compute_zoom_for_bounds(
     min_zoom: float = 3.0,
     max_zoom: float = 14.0,
 ) -> float:
-    """Compute a PyDeck Web Mercator zoom level framing (minx, miny, maxx, maxy)."""
     minx, miny, maxx, maxy = bounds
     lon_span = max(float(maxx) - float(minx), 1e-4)
 
@@ -927,7 +918,6 @@ def enrich_candidate_sites(
     tract_table_available: bool = False,
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
-    """Round distances, normalize tract flags, resolve per-site ISOs & EIA-930 loads, and score tiers."""
     metric_label = KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES
     tract_warnings: list[str] = []
     if df is None or df.empty:
@@ -1021,7 +1011,6 @@ def enrich_active_chargers(
     iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
 ) -> pd.DataFrame:
-    """Enrich active fast-charging hubs with per-site ISO telemetry and unified display fields."""
     if chargers_df is None or chargers_df.empty:
         return pd.DataFrame()
 
@@ -1074,7 +1063,6 @@ def enrich_active_chargers(
 # CAPEX, Section 30C & 5-Year Payback Financial Helpers
 # ---------------------------------------------------------
 def estimate_national_site_defaults(dist_miles: Any, iso_code: str) -> dict[str, Any]:
-    """Deterministic utilization and commercial electricity rate presets for payback scenarios."""
     gap = max(0.0, _safe_float(dist_miles, 2.0))
     raw_util = 9.0 + min(gap / 5.0, 1.0) * 14.0
     utilization_pct = round(float(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT)), 1)
@@ -1098,7 +1086,6 @@ def calculate_national_section_30c_credit(
     is_j40_dac: bool,
     apply_credit: bool = True,
 ) -> float:
-    """Compute optional IRS Section 30C planning credit (30% with PWA, 6% base, capped at $100k/port)."""
     if not apply_credit or not is_j40_dac:
         return 0.0
     credit_rate = 0.30 if pwa_met else 0.06
@@ -1116,7 +1103,6 @@ def calculate_payback_metrics(
     utility_cost_kwh: float,
     monthly_om_per_port: float,
 ) -> dict[str, Any]:
-    """Calculate annual energy dispensed, revenue, operating costs, NOI, simple payback, and 5-year ROI."""
     ports_val = max(0, int(ports))
     power_val = max(0.0, _safe_float(power_kw, 0.0))
     net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
@@ -1550,30 +1536,21 @@ def render_app() -> None:
     camera_pitch = st.sidebar.slider("Camera Pitch", min_value=30, max_value=60, value=52, step=1)
     camera_bearing = st.sidebar.slider("Camera Rotation", min_value=-180, max_value=180, value=-22, step=2)
 
-        with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
-        ...
+    with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
+        methodology_blocks: list[str] = []
+        for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
+            methodology_blocks.append(f"**{heading}**")
+            methodology_blocks.extend(f"* {b}" for b in bullets)
+        methodology_blocks.extend(
+            [
+                "**Per-Site Balancing Authority Resolution**",
+                "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
+                f"* Live EIA-930 load is fetched once per unique balancing authority and cached for 1 hour. Unmapped or offline regions fall back to a documented {BASELINE_REGION_LOAD_PCT:.1f}% baseline load.",
+                "**Justice40 & IRS Section 30C Tract Verification**",
+                f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
+            ]
+        )
         st.markdown("\n\n".join(methodology_blocks))
-
-    with st.sidebar.expander("🧪 EIA Debug (Temporary)", expanded=False):
-        _k = _get_secret("EIA_API_KEY") or ""
-        st.write({"eia_key_present": bool(_k), "eia_key_len": len(_k)})
-        if st.button("Test EIA-930 PJM Now", key="test_eia_pjm_btn"):
-            fetch_real_time_grid_load.clear()
-            try:
-                _r = requests.get(
-                    "https://api.eia.gov/v2/electricity/rto/region-data/data/",
-                    params={
-                        "api_key": _k,
-                        "facets[respondent][]": "PJM",
-                        "frequency": "hourly",
-                        "data[0]": "value",
-                        "length": 4,
-                    },
-                    timeout=10,
-                )
-                st.write({"status": _r.status_code, "body": _r.text[:500]})
-            except Exception as _exc:
-                st.exception(_exc)
 
     # ---------------------------------------------------------
     # Interactive Folium Map (Custom Drawing Mode)
