@@ -64,6 +64,7 @@ import numpy
 import shapely
 import requests
 import psycopg2
+import sqlalchemy
 print('All national_grid_simulator dependencies imported successfully')
 "
 ```
