@@ -28,8 +28,9 @@ jobs:
   refresh-postgis-tracts:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+    outputs:
+      metadata_changed: ${{ steps.check-metadata.outputs.changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,12 +53,13 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           STATES: ${{ inputs.states }}
         run: |
+          LC_ALL=C
           if [ "$DRY_RUN" = "true" ] || [ -z "$DATABASE_URL" ]; then
             echo "Running in dry-run validation mode (sample state PA=42, county Allegheny=42003)."
             python scripts/refresh_postgis_tracts.py --dry-run --states 42 --counties 42003 --min-rows 350
           elif [ -n "$STATES" ]; then
             states_pattern='^[0-9]{2}( [0-9]{2})*$'
-            if [[ ! "$STATES" =~ $states_pattern ]]; then
+            if [[ "$STATES" == *$'\n'* || "$STATES" == *$'\r'* ]] || [[ ! "$STATES" =~ $states_pattern ]]; then
               echo "Error: Invalid states input '$STATES'. Expected space-separated 2-digit state FIPS codes (e.g. '42' or '42 06')." >&2
               exit 1
             fi
@@ -70,8 +72,43 @@ jobs:
       - name: Run tract eligibility test suite
         run: pytest -v tests/
 
-      - name: Open Pull Request for updated vintage metadata
+      - name: Check for updated vintage metadata
+        id: check-metadata
         if: ${{ inputs.dry_run != true && inputs.dry_run != 'true' && github.event_name != 'pull_request' }}
+        run: |
+          if ! git diff --quiet data/census_tracts_metadata.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No census-tract metadata changes detected."
+          fi
+
+      - name: Upload updated vintage metadata
+        if: ${{ steps.check-metadata.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-tracts-metadata
+          path: data/census_tracts_metadata.json
+          retention-days: 1
+
+  commit-vintage-metadata:
+    needs: refresh-postgis-tracts
+    if: ${{ needs.refresh-postgis-tracts.outputs.metadata_changed == 'true' && inputs.dry_run != true && inputs.dry_run != 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download updated vintage metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: census-tracts-metadata
+          path: data
+
+      - name: Open Pull Request for updated vintage metadata
         uses: peter-evans/create-pull-request@v7
         with:
           commit-message: "chore(data): update PostGIS census-tract vintage metadata"

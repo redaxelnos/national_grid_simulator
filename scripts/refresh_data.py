@@ -5,7 +5,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
@@ -98,7 +98,7 @@ def sanitize_manifest(value: Any, secrets: Iterable[str] | None = None) -> Any:
 
 
 def check_carto_tiles() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     url = "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png"
     entry = {
         "source": "carto_basemap_tiles",
@@ -124,7 +124,7 @@ def check_carto_tiles() -> dict:
 
 
 def check_eia_api() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
     base_url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
     entry = {
@@ -168,7 +168,7 @@ def check_eia_api() -> dict:
 
 
 def check_postgis() -> dict:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     db_url = os.environ.get("DATABASE_URL", "").strip()
     entry = {
         "source": "supabase_postgis_transmission_lines",
@@ -206,7 +206,7 @@ def main() -> int:
     manifest = sanitize_manifest(
         {
             "repository": "redaxelnos/national_grid_simulator",
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "sources_checked": len(results),
             "sources_healthy": sum(1 for r in results if r["status"] == "ok"),
             "datasets": results,
