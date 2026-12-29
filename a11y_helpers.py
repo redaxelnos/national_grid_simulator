@@ -55,7 +55,7 @@ _SHARED_HEADING_SR_CSS = """
 
 def build_heading_html(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: int | str | None = None,
     extra_class: str = "",
     emoji: str | None = None,
