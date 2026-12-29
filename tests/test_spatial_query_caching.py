@@ -8,7 +8,6 @@ import pytest
 from shapely.geometry import Polygon, box
 from streamlit.testing.v1 import AppTest
 
-
 APP_PATH = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
 
@@ -245,9 +244,7 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         # show_arcs, camera_pitch, camera_bearing
         at.sidebar.radio[1].set_value("Candidate Gas Station Retrofits Only").run(timeout=30)
         at.sidebar.selectbox[1].set_value("Dark Matter").run(timeout=30)
-        at.sidebar.radio[2].set_value(
-            "Grid Stress Index (0-100)"
-        ).run(timeout=30)
+        at.sidebar.radio[2].set_value("Grid Stress Index (0-100)").run(timeout=30)
         at.sidebar.checkbox[2].set_value(False).run(timeout=30)  # show_arcs
         at.sidebar.slider[0].set_value(45).run(timeout=30)  # camera_pitch
         at.sidebar.slider[1].set_value(10).run(timeout=30)  # camera_bearing

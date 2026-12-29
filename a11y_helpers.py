@@ -1,25 +1,24 @@
-"""Shared Streamlit accessibility helpers for semantic headings, lists, and live regions.
+"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and visualizations.
 
-Implements WCAG 2.2 SC 1.3.1 (Info and Relationships) and SC 4.1.3 (Status Messages)
-using Techniques G115, G140, G141, C22, ARIA22, and ARIA19.
-"""Reusable visualization accessibility helpers for Streamlit applications.
-
-Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.4.13 (SCR39),
-and SC 4.1.2 (ARIA14, G108) patterns consistently across Streamlit apps.
+Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22),
+SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19) patterns consistently
+across Streamlit apps.
 """
 
 from __future__ import annotations
 
 import html
+import math
 import re
-from typing import Iterable, Optional, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
+import pandas as pd
 import streamlit as st
 
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[\u2022\u25aa\u25e6\u25cf\u2023\u2043\-*]+)\s+")
 
-_A11Y_CSS = """
-<style>
+_SHARED_HEADING_SR_CSS = """
     .a11y-heading {
         margin-top: 0.5rem;
         margin-bottom: 0.5rem;
@@ -51,20 +50,15 @@ _A11Y_CSS = """
         white-space: nowrap !important;
         border: 0 !important;
     }
-</style>
 """
-
-
-def inject_a11y_styles() -> None:
-    """Inject CSS utility classes that decouple visual heading size from semantic level."""
-    st.markdown(_A11Y_CSS, unsafe_allow_html=True)
 
 
 def build_heading_html(
     text: str,
     level: int,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     extra_class: str = "",
+    emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
     if not isinstance(level, int) or level < 1 or level > 6:
@@ -77,29 +71,36 @@ def build_heading_html(
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
     else:
-        raise ValueError(
-            f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}"
-        )
+        raise ValueError(f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}")
 
     classes = ["a11y-heading", size_class]
     if extra_class:
         classes.append(extra_class.strip())
     class_attr = html.escape(" ".join(classes), quote=True)
     escaped_text = html.escape(str(text))
-    return f'<h{level} class="{class_attr}">{escaped_text}</h{level}>'
+    prefix = f"{decorative_icon(emoji)} " if emoji else ""
+    return f'<h{level} class="{class_attr}">{prefix}{escaped_text}</h{level}>'
 
 
 def render_heading(
     text: str,
-    level: int,
-    visual_level: Optional[Union[int, str]] = None,
+    level: int = 2,
+    visual_level: int | str | None = None,
     container=None,
     extra_class: str = "",
+    emoji: str | None = None,
+    sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = st if container is None else container
+    target = container if container is not None else (st.sidebar if sidebar else st)
     target.markdown(
-        build_heading_html(text, level=level, visual_level=visual_level, extra_class=extra_class),
+        build_heading_html(
+            text,
+            level=level,
+            visual_level=visual_level,
+            extra_class=extra_class,
+            emoji=emoji,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -112,7 +113,7 @@ def strip_bullet_prefix(item: str) -> str:
 def format_markdown_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
 ) -> str:
     """Format items as a native Markdown list so Streamlit emits semantic <ul>/<ol> and <li>."""
     cleaned = [strip_bullet_prefix(item) for item in items if str(item).strip()]
@@ -133,7 +134,7 @@ def format_markdown_list(
 def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
     container=None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
@@ -221,11 +222,7 @@ def mount_live_region(
         politeness=politeness,
         container=container,
         visually_hidden=visually_hidden,
-import math
-from typing import Any, Callable, Mapping, Sequence
-
-import pandas as pd
-import streamlit as st
+    )
 
 
 def decorative_icon(emoji: str) -> str:
@@ -233,32 +230,13 @@ def decorative_icon(emoji: str) -> str:
     return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
 
 
-def render_heading(
-    text: str,
-    level: int = 2,
-    emoji: str | None = None,
-    sidebar: bool = False,
-) -> None:
-    """Render a semantic HTML heading with an optional aria-hidden decorative emoji."""
-    clamped_level = max(1, min(6, int(level)))
-    escaped_text = html.escape(text)
-    prefix = f"{decorative_icon(emoji)} " if emoji else ""
-    markup = f'<h{clamped_level} class="a11y-heading a11y-h{clamped_level}">{prefix}{escaped_text}</h{clamped_level}>'
-    target = st.sidebar if sidebar else st
-    target.markdown(markup, unsafe_allow_html=True)
-
-
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible visualization summaries and semantic companion tables."""
+    """Return CSS for accessible headings, screen-reader utilities, summaries, and tables."""
     if theme == "light":
-        return """
+        return f"""
         <style>
-            .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; }
-            .a11y-h1 { font-size: 2.1rem; }
-            .a11y-h2 { font-size: 1.5rem; }
-            .a11y-h3 { font-size: 1.25rem; }
-            .a11y-h4 { font-size: 1.05rem; }
-            .a11y-viz-summary {
+            {_SHARED_HEADING_SR_CSS}
+            .a11y-viz-summary {{
                 background-color: #f8f9fa;
                 color: #1f2937;
                 border-left: 4px solid #0d6efd;
@@ -267,31 +245,31 @@ def get_a11y_css(theme: str = "dark") -> str:
                 margin: 10px 0 14px 0;
                 font-size: 0.95rem;
                 line-height: 1.5;
-            }
-            .a11y-viz-summary-title {
+            }}
+            .a11y-viz-summary-title {{
                 font-weight: 700;
                 margin-bottom: 4px;
                 color: #111827;
-            }
-            .a11y-table-region {
+            }}
+            .a11y-table-region {{
                 overflow-x: auto;
                 max-height: 420px;
                 border: 1px solid #d1d5db;
                 border-radius: 6px;
                 background-color: #ffffff;
                 margin-bottom: 12px;
-            }
-            .a11y-table-region:focus {
+            }}
+            .a11y-table-region:focus {{
                 outline: 2px solid #0d6efd;
                 outline-offset: 2px;
-            }
-            table.a11y-data-table {
+            }}
+            table.a11y-data-table {{
                 width: 100%;
                 border-collapse: collapse;
                 font-size: 0.88rem;
                 color: #1f2937;
-            }
-            table.a11y-data-table caption {
+            }}
+            table.a11y-data-table caption {{
                 caption-side: top;
                 text-align: left;
                 font-weight: 700;
@@ -299,8 +277,8 @@ def get_a11y_css(theme: str = "dark") -> str:
                 color: #111827;
                 background-color: #f3f4f6;
                 border-bottom: 1px solid #d1d5db;
-            }
-            table.a11y-data-table th {
+            }}
+            table.a11y-data-table th {{
                 position: sticky;
                 top: 0;
                 background-color: #f9fafb;
@@ -310,26 +288,22 @@ def get_a11y_css(theme: str = "dark") -> str:
                 border-bottom: 2px solid #d1d5db;
                 font-weight: 600;
                 white-space: nowrap;
-            }
-            table.a11y-data-table td {
+            }}
+            table.a11y-data-table td {{
                 padding: 8px 12px;
                 border-bottom: 1px solid #e5e7eb;
                 vertical-align: top;
-            }
-            table.a11y-data-table tbody tr:nth-child(even) {
+            }}
+            table.a11y-data-table tbody tr:nth-child(even) {{
                 background-color: #f9fafb;
-            }
+            }}
         </style>
         """
 
-    return """
+    return f"""
     <style>
-        .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; color: #f0f6fc; }
-        .a11y-h1 { font-size: 2.1rem; }
-        .a11y-h2 { font-size: 1.45rem; }
-        .a11y-h3 { font-size: 1.2rem; }
-        .a11y-h4 { font-size: 1.02rem; }
-        .a11y-viz-summary {
+        {_SHARED_HEADING_SR_CSS}
+        .a11y-viz-summary {{
             background-color: #161b22;
             color: #e6edf3;
             border: 1px solid #30363d;
@@ -339,31 +313,31 @@ def get_a11y_css(theme: str = "dark") -> str:
             margin: 10px 0 14px 0;
             font-size: 0.94rem;
             line-height: 1.5;
-        }
-        .a11y-viz-summary-title {
+        }}
+        .a11y-viz-summary-title {{
             font-weight: 700;
             margin-bottom: 4px;
             color: #58a6ff;
-        }
-        .a11y-table-region {
+        }}
+        .a11y-table-region {{
             overflow-x: auto;
             max-height: 420px;
             border: 1px solid #30363d;
             border-radius: 6px;
             background-color: #0d1117;
             margin-bottom: 12px;
-        }
-        .a11y-table-region:focus {
+        }}
+        .a11y-table-region:focus {{
             outline: 2px solid #58a6ff;
             outline-offset: 2px;
-        }
-        table.a11y-data-table {
+        }}
+        table.a11y-data-table {{
             width: 100%;
             border-collapse: collapse;
             font-size: 0.87rem;
             color: #e6edf3;
-        }
-        table.a11y-data-table caption {
+        }}
+        table.a11y-data-table caption {{
             caption-side: top;
             text-align: left;
             font-weight: 700;
@@ -371,8 +345,8 @@ def get_a11y_css(theme: str = "dark") -> str:
             color: #f0f6fc;
             background-color: #161b22;
             border-bottom: 1px solid #30363d;
-        }
-        table.a11y-data-table th {
+        }}
+        table.a11y-data-table th {{
             position: sticky;
             top: 0;
             background-color: #161b22;
@@ -382,15 +356,15 @@ def get_a11y_css(theme: str = "dark") -> str:
             border-bottom: 2px solid #30363d;
             font-weight: 600;
             white-space: nowrap;
-        }
-        table.a11y-data-table td {
+        }}
+        table.a11y-data-table td {{
             padding: 8px 12px;
             border-bottom: 1px solid #21262d;
             vertical-align: top;
-        }
-        table.a11y-data-table tbody tr:nth-child(even) {
+        }}
+        table.a11y-data-table tbody tr:nth-child(even) {{
             background-color: #161b22;
-        }
+        }}
     </style>
     """
 
@@ -423,7 +397,9 @@ def render_viz_summary(
     region_label: str | None = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
-    st.markdown(build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True)
+    st.markdown(
+        build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True
+    )
 
 
 def build_accessible_table_html(
@@ -453,8 +429,7 @@ def build_accessible_table_html(
     fmt_map = formatters or {}
 
     header_cells = "".join(
-        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>'
-        for col in selected_cols
+        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>' for col in selected_cols
     )
 
     body_rows = []
@@ -527,7 +502,7 @@ def render_accessible_table(
     end_idx = min(start_idx + page_size, total_rows)
     page_df = df.iloc[start_idx:end_idx]
 
-    full_caption = f"{caption} (Showing rows {start_idx + 1}–{end_idx} of {total_rows:,})"
+    full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
     st.markdown(
         build_accessible_table_html(
             page_df,

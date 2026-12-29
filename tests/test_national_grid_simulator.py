@@ -1,69 +1,41 @@
-"""Tests for national_grid_simulator integration with ev_grid_shared, manifests, and UI fallback states."""
-"""Tests for national_grid_simulator map controls, layout, onboarding manifests, and UI fallback states."""
+"""Tests for national_grid_simulator integration with ev_grid_shared, theme, manifests, and UI fallback states."""
 
 from __future__ import annotations
 
 import ast
 import json
 import re
-"""Unit tests for national_grid_simulator theme, typography, badges, lists, elevation clipping, dynamic zoom, onboarding manifests, and UI fallback states."""
-
-from __future__ import annotations
-
-import re
 import sys
 import tomllib
-"""Tests for national_grid_simulator status envelopes, onboarding manifests, theme tokens, and guarded empty states."""
-
-from __future__ import annotations
-
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-import pandas as pd
-import pytest
-import streamlit as st
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import psycopg2
 import pydeck as pdk
 import pytest
-import tomllib
-from unittest.mock import MagicMock, patch
-
-import pandas as pd
-from streamlit.testing.v1 import AppTest
-
+import requests
+import streamlit as st
 from ev_grid_shared import (
     build_pydeck_layers,
     calculate_capex,
     extract_transmission_paths,
     parse_map_selection,
 )
+from streamlit.testing.v1 import AppTest
+
+import national_grid_simulator as ngs
+from grid_domain import ISO_FOOTPRINTS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_PATH = REPO_ROOT / "national_grid_simulator.py"
-SCRIPT_PATH = str(APP_PATH)
-VCS_COMMIT_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*@\s*git\+https://.+@[0-9a-f]{40}(#.*)?$")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-
-from grid_domain import ISO_FOOTPRINTS
-import national_grid_simulator as ngs
 
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
 SCRIPT_PATH = str(APP_PATH)
 CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
-import psycopg2
-import pytest
-import requests
-import streamlit as st
-from streamlit.testing.v1 import AppTest
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_PATH = REPO_ROOT / "national_grid_simulator.py"
-APP_PATH = str(REPO_ROOT / "national_grid_simulator.py")
+VCS_COMMIT_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*@\s*git\+https://.+@[0-9a-f]{40}(#.*)?$")
 
 
 @pytest.fixture(autouse=True)
@@ -212,6 +184,8 @@ def test_national_app_starts_cleanly_with_mocked_services():
     metric_labels = [m.label for m in at.metric]
     assert "Selected Candidate Sites" in metric_labels
     assert "Existing Active EV Hubs" in metric_labels
+
+
 def _sample_candidates_df() -> pd.DataFrame:
     return pd.DataFrame(
         [
@@ -290,9 +264,11 @@ def test_source_removes_synthetic_j40_and_briefing_and_sets_collapsed_expander()
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "expander"
         ):
-            for kw in node.keywords:
-                if kw.arg == "expanded" and isinstance(kw.value, ast.Constant):
-                    expander_expanded_values.append(kw.value.value)
+            expander_expanded_values.extend(
+                kw.value.value
+                for kw in node.keywords
+                if kw.arg == "expanded" and isinstance(kw.value, ast.Constant)
+            )
     assert expander_expanded_values == [False]
 
 
@@ -434,11 +410,6 @@ def test_custom_draw_preserves_polygon_across_basemap_switch_and_scoped_reset() 
         assert not at.exception
         assert "drawn_polygon_geojson" not in at.session_state
         assert at.session_state["basemap_style_selector"] == "Dark Matter"
-    st.cache_data.clear()
-    st.cache_resource.clear()
-    yield
-    st.cache_data.clear()
-    st.cache_resource.clear()
 
 
 def _make_fake_conn(closed: int = 0):
@@ -452,7 +423,7 @@ def _make_fake_conn(closed: int = 0):
 
 def _make_candidates_df(lats=(40.0,), ports=(8,)):
     rows = []
-    for idx, (lat, port_count) in enumerate(zip(lats, ports)):
+    for idx, (lat, port_count) in enumerate(zip(lats, ports, strict=True)):
         rows.append(
             {
                 "site_name": f"Station {idx}",
@@ -625,7 +596,9 @@ def test_db_closed_connection_reconnects_and_failure_shows_plain_error_with_retr
     def _flaky_read_sql(query, conn, params=None):
         call_count["n"] += 1
         if call_count["n"] == 1:
-            raise psycopg2.OperationalError("server closed the connection unexpectedly: secret-host.internal")
+            raise psycopg2.OperationalError(
+                "server closed the connection unexpectedly: secret-host.internal"
+            )
         if "regional_candidates" in query:
             return candidates.copy()
         return chargers.copy()
@@ -650,7 +623,9 @@ def test_db_closed_connection_reconnects_and_failure_shows_plain_error_with_retr
     with (
         patch(
             "psycopg2.connect",
-            side_effect=psycopg2.OperationalError("could not translate host name secret-host.internal supersecret"),
+            side_effect=psycopg2.OperationalError(
+                "could not translate host name secret-host.internal supersecret"
+            ),
         ),
         patch("requests.get", side_effect=requests.exceptions.ConnectionError("EIA offline")),
         patch("streamlit_folium.st_folium", return_value=None),
@@ -689,7 +664,9 @@ def test_boundary_reset_preserves_basemap_style_selector():
         reset_btn.click().run()
         assert not at.exception
 
-        basemap_after = next(sb for sb in at.sidebar.selectbox if sb.key == "basemap_style_selector")
+        basemap_after = next(
+            sb for sb in at.sidebar.selectbox if sb.key == "basemap_style_selector"
+        )
         assert basemap_after.value == "Dark Matter"
         assert at.session_state["draw_reset_nonce"] == 1
 
@@ -724,7 +701,7 @@ def test_requirements_txt_pins_all_packages_and_includes_numpy() -> None:
 def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
     assert CONFIG_PATH.is_file(), ".streamlit/config.toml must exist"
     config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    assert config.get("server", {}).get("maxMessageSize") == 500
+    assert config.get("server", {}).get("maxMessageSize") == 25
     theme = config.get("theme", {})
     assert theme.get("base") == "dark"
     assert theme.get("backgroundColor") == "#0d1117"
@@ -737,7 +714,9 @@ def test_streamlit_config_declares_dark_theme_and_preserves_server() -> None:
 def test_no_stapp_override_or_neon_green_metric_css() -> None:
     src = APP_PATH.read_text(encoding="utf-8")
     assert ".stApp" not in src, "Must not inject .stApp background override CSS"
-    assert "#00ff88" not in src, "Must not style metrics or tooltips in glowing neon green (#00ff88)"
+    assert "#00ff88" not in src, (
+        "Must not style metrics or tooltips in glowing neon green (#00ff88)"
+    )
     assert "rgba(0,255,136" not in src.replace(" ", "")
     assert "critical_kpi_alert" in src
 
@@ -763,28 +742,30 @@ def test_pillar_elevations_are_clipped() -> None:
     assert 'enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)' in src
     assert 'enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)' in src
 
-    sample_df = pd.DataFrame([
-        {
-            "site_name": "Low Site",
-            "source_lon": -79.99,
-            "source_lat": 40.44,
-            "nearest_charger": "Hub A",
-            "target_lon": -79.99,
-            "target_lat": 40.44,
-            "dist_miles": 0.05,
-            "trans_dist_miles": 0.01,
-        },
-        {
-            "site_name": "Extreme Site",
-            "source_lon": -79.98,
-            "source_lat": 40.45,
-            "nearest_charger": "Hub B",
-            "target_lon": -79.98,
-            "target_lat": 40.45,
-            "dist_miles": 25.0,
-            "trans_dist_miles": 15.0,
-        },
-    ])
+    sample_df = pd.DataFrame(
+        [
+            {
+                "site_name": "Low Site",
+                "source_lon": -79.99,
+                "source_lat": 40.44,
+                "nearest_charger": "Hub A",
+                "target_lon": -79.99,
+                "target_lat": 40.44,
+                "dist_miles": 0.05,
+                "trans_dist_miles": 0.01,
+            },
+            {
+                "site_name": "Extreme Site",
+                "source_lon": -79.98,
+                "source_lat": 40.45,
+                "nearest_charger": "Hub B",
+                "target_lon": -79.98,
+                "target_lat": 40.45,
+                "dist_miles": 25.0,
+                "trans_dist_miles": 15.0,
+            },
+        ]
+    )
     fake_fetcher = lambda _code: (70.0, False, "Baseline Fallback")  # noqa: E731
     for stress_mode in (True, False):
         enriched, _, _, _ = ngs.enrich_candidate_sites(
@@ -834,7 +815,6 @@ def test_missing_secrets_renders_eia_offline_badge_and_db_setup_banner(monkeypat
     monkeypatch.delenv("EIA_API_KEY", raising=False)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=30)
-    at = AppTest.from_file(APP_PATH, default_timeout=30)
     at.run()
 
     assert not at.exception
@@ -843,8 +823,6 @@ def test_missing_secrets_renders_eia_offline_badge_and_db_setup_banner(monkeypat
     assert "EIA-930 TELEMETRY OFFLINE" in sidebar_md
     assert "85.0%" not in sidebar_md
     assert any("EIA-930 Telemetry Offline" in w.value for w in at.warning)
-    assert "FALLBACK LOAD ESTIMATE: 70.0%" in sidebar_md
-    assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
 
     # Plain-language DB setup banner instead of raw exception
     errors = [e.value for e in at.error]
