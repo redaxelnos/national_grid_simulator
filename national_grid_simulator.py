@@ -56,7 +56,6 @@ from grid_domain import (
     classify_stress_tier,
     compute_grid_stress,
     create_eia_http_session,
-    fetch_eia_region_load,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
@@ -249,19 +248,32 @@ HOURS_PER_YEAR = 8760.0
 # ---------------------------------------------------------
 # Secret, Formatting & Accessibility Wrappers
 # ---------------------------------------------------------
-def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str | None, str]:
+    """Read Streamlit secrets or environment variables and report where the value came from."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
             if val is not None and str(val).strip():
-                return str(val).strip()
+                return str(val).strip(), "st.secrets"
     except Exception:
         pass
     env_val = os.environ.get(key)
     if env_val is not None and env_val.strip():
-        return env_val.strip()
-    return default
+        return env_val.strip(), "os.environ"
+    return default, "missing"
+
+
+def _get_secret(key: str, default: str | None = None) -> str | None:
+    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+    val, _ = _get_secret_with_source(key, default=default)
+    return val
+
+
+def _redact_api_error(text: str, secret: str) -> str:
+    redacted = text or ""
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted[:240]
 
 
 def _safe_float(value: Any, default: float) -> float:
@@ -869,16 +881,101 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
-@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
+def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]:
+    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+    eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
+    cleaned_key = (eia_key or "").strip()
+    info: dict[str, Any] = {
+        "respondent": respondent,
+        "key_source": key_source,
+        "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
+        "key_len": len(cleaned_key),
+        "http_status": None,
+        "row_count": 0,
+        "paired_periods": 0,
+        "latest_period": None,
+        "computed_load_pct": None,
+        "error": None,
+    }
+    if not info["key_present"]:
+        info["error"] = "EIA_API_KEY missing or placeholder"
+        return info
+
+    url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
+    params = [
+        ("api_key", cleaned_key),
+        ("frequency", "hourly"),
+        ("data[0]", "value"),
+        ("facets[respondent][]", respondent),
+        ("facets[type][]", "D"),
+        ("facets[type][]", "DF"),
+        ("sort[0][column]", "period"),
+        ("sort[0][direction]", "desc"),
+        ("length", "48"),
+    ]
+    try:
+        resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
+        info["http_status"] = resp.status_code
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        detail = getattr(exc, "response", None)
+        if detail is not None:
+            info["http_status"] = getattr(detail, "status_code", info["http_status"])
+            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+        else:
+            info["error"] = _redact_api_error(str(exc), cleaned_key)
+        return info
+
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        info["error"] = _redact_api_error(str(msg), cleaned_key)
+        return info
+
+    rows = payload.get("response", {}).get("data", []) if isinstance(payload, dict) else []
+    info["row_count"] = len(rows)
+
+    by_period: dict[str, dict[str, float]] = {}
+    for row in rows:
+        period = row.get("period")
+        series_type = row.get("type")
+        val = row.get("value")
+        if period is None or series_type not in ("D", "DF") or val is None:
+            continue
+        try:
+            by_period.setdefault(str(period), {})[str(series_type)] = float(val)
+        except (TypeError, ValueError):
+            continue
+
+    paired = [p for p, pair in by_period.items() if "D" in pair and "DF" in pair and pair["DF"] > 0]
+    info["paired_periods"] = len(paired)
+    if not paired:
+        info["error"] = "No paired D/DF records in response"
+        return info
+
+    latest_period = max(paired)
+    pair = by_period[latest_period]
+    info["latest_period"] = latest_period
+    info["computed_load_pct"] = round((pair["D"] / pair["DF"]) * 100.0, 1)
+    return info
+
+
+@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    eia_key = _get_secret("EIA_API_KEY")
-    if eia_key == "YOUR_EIA_API_KEY_HERE":
-        eia_key = None
-    return fetch_eia_region_load(
-        respondent=respondent,
-        api_key=eia_key,
-        session=_get_eia_http_session(),
-    )
+    """Fetch live EIA-930 demand/forecast load ratio directly from EIA v2."""
+    probe = probe_eia_endpoint(respondent)
+    if probe["computed_load_pct"] is not None and not probe["error"]:
+        return (
+            float(probe["computed_load_pct"]),
+            True,
+            f"EIA-930 {respondent} ({probe['latest_period']})",
+        )
+    status = probe["http_status"]
+    err = probe["error"] or "EIA-930 response unavailable"
+    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
+    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
+    return BASELINE_REGION_LOAD_PCT, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
@@ -1545,7 +1642,7 @@ def render_app() -> None:
             [
                 "**Per-Site Balancing Authority Resolution**",
                 "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
-                f"* Live EIA-930 load is fetched once per unique balancing authority and cached for 1 hour. Unmapped or offline regions fall back to a documented {BASELINE_REGION_LOAD_PCT:.1f}% baseline load.",
+                f"* Live EIA-930 load is fetched directly from EIA Open Data v2 (paired D/DF hours) and cached for 1 hour. Unmapped or failing regions report the exact error and fall back to {BASELINE_REGION_LOAD_PCT:.1f}%.",
                 "**Justice40 & IRS Section 30C Tract Verification**",
                 f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
             ]
@@ -1600,7 +1697,7 @@ def render_app() -> None:
         st.stop()
 
     # ---------------------------------------------------------
-    # Primary Balancing Authority EIA-930 Status Badge
+    # Primary Balancing Authority EIA-930 Status & Diagnostics
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -1608,25 +1705,43 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
+    with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+        if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
+            fetch_real_time_grid_load.clear()
+            st.rerun()
+        probe_res = probe_eia_endpoint(primary_iso_code)
+        st.json(
+            {
+                "respondent": probe_res["respondent"],
+                "key_source": probe_res["key_source"],
+                "key_present": probe_res["key_present"],
+                "key_len": probe_res["key_len"],
+                "http_status": probe_res["http_status"],
+                "row_count": probe_res["row_count"],
+                "paired_periods": probe_res["paired_periods"],
+                "latest_period": probe_res["latest_period"],
+                "computed_load_pct": probe_res["computed_load_pct"],
+                "error": probe_res["error"],
+            }
+        )
+
     primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
     if not primary_is_live:
         st.sidebar.markdown(
-            f"<span class='fallback-badge'>FALLBACK LOAD ESTIMATE: {primary_load:.1f}%</span>",
+            f"<span class='fallback-badge'>FALLBACK LOAD: {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
-        st.sidebar.caption(
-            f"Using baseline {BASELINE_REGION_LOAD_PCT:.1f}% regional load ({primary_load_source}). "
-            "Add `EIA_API_KEY` to `.streamlit/secrets.toml` for live EIA-930 telemetry."
-        )
+        st.sidebar.caption(primary_load_source)
         st.warning(
-            f"**EIA-930 Live Telemetry Fallback Active ({primary_load:.1f}% baseline load estimate):** "
-            f"{primary_load_source}. Configure `EIA_API_KEY` in `.streamlit/secrets.toml` to enable live demand/forecast load."
+            f"**EIA-930 Live Fetch Failed ({primary_load_source}):** "
+            f"using {primary_load:.1f}% planning fallback. Open **EIA-930 Diagnostics** in the sidebar to inspect HTTP status and key source."
         )
     else:
         st.sidebar.markdown(
             f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(primary_load_source)
 
     # ---------------------------------------------------------
     # PostGIS Spatial Queries
