@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import sys
+import time
 from typing import Any, Callable, Generic, TypeVar
 import warnings
 
@@ -192,6 +193,15 @@ DEFAULT_MAP_ZOOM = 4
 CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)
 MAX_CUSTOM_POLYGON_VERTICES = 500
 
+ISOLATION_MODES = [
+    "All Layers",
+    "Basemap Only (No Layers)",
+    "Candidate Columns Only",
+    "Chargers Only",
+    "Arcs Only",
+    "Transmission Only",
+]
+
 
 def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
     if "bounds" in info and info["bounds"] is not None:
@@ -207,15 +217,15 @@ MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
 )
 
 STYLE_MAP = {
-    "Voyager": "voyager",
     "Positron": "positron",
+    "Voyager": "voyager",
     "Dark Matter": "darkmatter",
 }
 
-PDK_STYLE_MAP = {
-    "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
-    "Positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-    "Dark Matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+PDK_STYLE_MAP: dict[str, str] = {
+    "Positron": "light",
+    "Voyager": "road",
+    "Dark Matter": "dark",
 }
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -890,8 +900,8 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
-def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]:
-    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+def probe_eia_endpoint(respondent: str, timeout: tuple[float, float] = (5.0, 25.0)) -> dict[str, Any]:
+    """Run a non-cached diagnostic probe against EIA v2 with bounded retries."""
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     cleaned_key = (eia_key or "").strip()
     info: dict[str, Any] = {
@@ -900,6 +910,7 @@ def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]
         "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
         "key_len": len(cleaned_key),
         "http_status": None,
+        "attempts": 0,
         "row_count": 0,
         "paired_periods": 0,
         "latest_period": None,
@@ -922,19 +933,32 @@ def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]
         ("sort[0][direction]", "desc"),
         ("length", "48"),
     ]
-    try:
-        resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
-        info["http_status"] = resp.status_code
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as exc:
-        detail = getattr(exc, "response", None)
-        if detail is not None:
-            info["http_status"] = getattr(detail, "status_code", info["http_status"])
-            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
-        else:
-            info["error"] = _redact_api_error(str(exc), cleaned_key)
-        return info
+
+    payload: Any = None
+    backoffs = (0.75, 1.5)
+    for attempt in range(len(backoffs) + 1):
+        info["attempts"] = attempt + 1
+        try:
+            resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
+            info["http_status"] = resp.status_code
+            resp.raise_for_status()
+            payload = resp.json()
+            info["error"] = None
+            break
+        except Exception as exc:
+            detail = getattr(exc, "response", None)
+            status = getattr(detail, "status_code", None) if detail is not None else None
+            if status is not None:
+                info["http_status"] = status
+                info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+            else:
+                info["error"] = _redact_api_error(str(exc), cleaned_key)
+
+            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or status in (429, 500, 502, 503, 504)
+            if retryable and attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            return info
 
     if isinstance(payload, dict) and payload.get("error"):
         err = payload["error"]
@@ -971,8 +995,8 @@ def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]
 
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
-def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch live EIA-930 demand/forecast load ratio directly from EIA v2."""
+def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
+    """Cached EIA-930 v2 fetch without session_state side effects."""
     probe = probe_eia_endpoint(respondent)
     if probe["computed_load_pct"] is not None and not probe["error"]:
         return (
@@ -985,6 +1009,26 @@ def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
     logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
     return BASELINE_REGION_LOAD_PCT, False, source
+
+
+def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
+    """Fetch live EIA-930 load with last-known-good session fallback before 70.0% baseline."""
+    load_pct, is_live, source = _fetch_eia_cached(respondent)
+    try:
+        last_good = st.session_state.setdefault("eia_last_good", {})
+    except Exception:
+        return load_pct, is_live, source
+
+    if is_live:
+        last_good[respondent] = (load_pct, source)
+        return load_pct, True, source
+
+    cached_good = last_good.get(respondent)
+    if cached_good:
+        stale_pct, stale_source = cached_good
+        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
+
+    return load_pct, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
@@ -1260,19 +1304,25 @@ def create_folium_map(
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "darkmatter")
+    style_slug = STYLE_MAP.get(style_key, "positron")
+    folium_builtin_tiles = {
+        "positron": "CartoDB positron",
+        "voyager": "CartoDB positron",
+        "darkmatter": "CartoDB dark_matter",
+    }
+
     if tile_proxy_url:
-        tile_url = tile_proxy_url.replace("{style}", style_slug)
+        tiles_arg: Any = tile_proxy_url.replace("{style}", style_slug)
+        attr_arg = "&copy; CARTO"
     else:
-        carto_key = _get_secret("CARTO_API_KEY")
-        base_url = f"https://basemaps.cartocdn.com/rastertiles/{style_slug}/{{z}}/{{x}}/{{y}}.png"
-        tile_url = f"{base_url}?key={carto_key}" if carto_key else base_url
+        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB positron")
+        attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
 
     m = folium.Map(
         location=center,
         zoom_start=int(round(zoom)),
-        tiles=tile_url,
-        attr="&copy; CARTO",
+        tiles=tiles_arg,
+        attr=attr_arg,
     )
     Draw(
         export=False,
@@ -1410,6 +1460,20 @@ def build_pydeck_layers(
     return layers
 
 
+def filter_layers_for_isolation(layers: list[pdk.Layer], isolation_mode: str) -> list[pdk.Layer]:
+    if isolation_mode == "Basemap Only (No Layers)":
+        return []
+    if isolation_mode == "Candidate Columns Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "candidate_sites"]
+    if isolation_mode == "Chargers Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") in {"charger_halo", "charger_core"}]
+    if isolation_mode == "Arcs Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "charger_distance_arcs"]
+    if isolation_mode == "Transmission Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "transmission_lines_layer"]
+    return layers
+
+
 def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str | None]:
     if not map_selection or not getattr(map_selection, "selection", None):
         return None, None
@@ -1436,9 +1500,14 @@ def render_app() -> None:
             }
             .stApp { background-color: #0d1117; color: #c9d1d9; }
             [data-testid="stDeckGlJsonChart"],
-            [data-testid="stDeckGlJsonChart"] iframe {
-                color-scheme: normal;
-                background-color: #0d1117;
+            [data-testid="stDeckGlJsonChart"] iframe,
+            iframe[title="streamlit_folium.st_folium"],
+            .leaflet-container,
+            .leaflet-tile-pane {
+                color-scheme: light;
+                filter: none !important;
+                mix-blend-mode: normal !important;
+                background-color: #ffffff !important;
             }
             div[data-testid="stMetricValue"],
             div[data-testid="stMetricValue"] > div {
@@ -1610,6 +1679,16 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
+    render_heading("Layer Isolation Test", level=2, emoji="🧪", sidebar=True)
+    isolation_mode = st.sidebar.radio(
+        "Isolate One Layer (map_style=None)",
+        ISOLATION_MODES,
+        index=0,
+        key="layer_isolation_mode",
+        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
+    )
+
+    st.sidebar.markdown("---")
     render_heading("Map Overlays", level=2, emoji="🗺️", sidebar=True)
     show_transmission = st.sidebar.checkbox(
         CONTROL_SHOW_TRANSMISSION,
@@ -1618,8 +1697,8 @@ def render_app() -> None:
     )
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Voyager", "Positron", "Dark Matter"],
-        index=2,
+        ["Positron", "Voyager", "Dark Matter"],
+        index=0,
         key="basemap_style_selector",
     )
 
@@ -1691,7 +1770,7 @@ def render_app() -> None:
             [
                 "**Per-Site Balancing Authority Resolution**",
                 "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
-                f"* Live EIA-930 load is fetched directly from EIA Open Data v2 (paired D/DF hours) and cached for 1 hour. Unmapped or failing regions report the exact error and fall back to {BASELINE_REGION_LOAD_PCT:.1f}%.",
+                f"* Live EIA-930 load is fetched directly from EIA Open Data v2 (paired D/DF hours) with retries and cached for 1 hour. Unmapped or failing regions reuse the last live reading if available, otherwise reporting the error and falling back to {BASELINE_REGION_LOAD_PCT:.1f}%.",
                 "**Justice40 & IRS Section 30C Tract Verification**",
                 f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
             ]
@@ -1770,7 +1849,7 @@ def render_app() -> None:
     if show_eia_debug:
         with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
             if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
-                fetch_real_time_grid_load.clear()
+                _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
             st.json(
@@ -1780,6 +1859,7 @@ def render_app() -> None:
                     "key_present": probe_res["key_present"],
                     "key_len": probe_res["key_len"],
                     "http_status": probe_res["http_status"],
+                    "attempts": probe_res["attempts"],
                     "row_count": probe_res["row_count"],
                     "paired_periods": probe_res["paired_periods"],
                     "latest_period": probe_res["latest_period"],
@@ -2002,7 +2082,7 @@ def render_app() -> None:
     else:
         filter_actions.append("**Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"**Basemap:** {basemap_style}")
+    filter_actions.append(f"**Basemap:** {basemap_style} | **Isolation:** {isolation_mode}")
     render_semantic_list(filter_actions, intro="**Active Evaluation Settings:**")
     briefing_live_region.announce(
         f"Active evaluation settings updated for {iso_names_str}: {layer_focus}, "
@@ -2017,7 +2097,7 @@ def render_app() -> None:
     show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
 
-    layers = build_pydeck_layers(
+    all_layers = build_pydeck_layers(
         trans_df=trans_df,
         candidates_df=df,
         chargers_df=chargers_df,
@@ -2026,6 +2106,7 @@ def render_app() -> None:
         show_candidates=show_candidates,
         show_chargers=show_chargers,
     )
+    active_layers = filter_layers_for_isolation(all_layers, isolation_mode)
 
     centroid = active_polygon.centroid
     dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
@@ -2056,12 +2137,24 @@ def render_app() -> None:
         },
     }
 
-    r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
-        layers=layers,
-        initial_view_state=view_state,
-        tooltip=tooltip,
-    )
+    if isolation_mode == "All Layers":
+        deck_kwargs: dict[str, Any] = {
+            "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+            "layers": active_layers,
+            "initial_view_state": view_state,
+            "tooltip": tooltip,
+        }
+        try:
+            r = pdk.Deck(map_provider="carto", **deck_kwargs)
+        except TypeError:
+            r = pdk.Deck(**deck_kwargs)
+    else:
+        r = pdk.Deck(
+            map_style=None,
+            layers=active_layers,
+            initial_view_state=view_state,
+            tooltip=tooltip,
+        )
 
     st.markdown(
         build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
@@ -2080,7 +2173,8 @@ def render_app() -> None:
     _safe_render_viz_summary(
         "3D National Grid Telemetry Map Summary",
         (
-            f"Balancing authorities: {iso_names_str}. Layer focus: {layer_focus}. Mode: {visual_mode}. "
+            f"Balancing authorities: {iso_names_str}. Layer focus: {layer_focus}. "
+            f"Isolation: {isolation_mode}. Mode: {visual_mode}. "
             f"Displaying {len(df):,} candidate sites ({metric_label}: {metric_val:,}), "
             f"{len(chargers_df):,} active EV hubs, and {len(trans_df):,} transmission corridor segments."
         ),
