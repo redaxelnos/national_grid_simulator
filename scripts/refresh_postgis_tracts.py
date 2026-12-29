@@ -14,16 +14,20 @@ import argparse
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-import geopandas as gpd
+try:
+    import geopandas as gpd
+except ImportError:  # pragma: no cover - geopandas is only installed in ETL jobs
+    gpd = None  # type: ignore[assignment]
 import pandas as pd
 import psycopg2
-from psycopg2.extras import execute_values
 import requests
+from psycopg2.extras import execute_values
 from shapely.geometry import MultiPolygon, Polygon
 
 CENSUS_2020_US_TRACTS_URL = (
@@ -80,6 +84,53 @@ REQUIRED_COLUMNS = [
 ]
 
 
+STATE_FIPS_PATTERN = re.compile(r"[0-9]{2}", re.ASCII)
+COUNTY_FIPS_PATTERN = re.compile(r"[0-9]{5}", re.ASCII)
+FIPS_PREFIX_PATTERN = re.compile(r"[0-9]{2}|[0-9]{5}", re.ASCII)
+
+
+def validate_state_fips(states: list[str] | None) -> list[str] | None:
+    """Validate that every state FIPS code is strictly 2 ASCII digits."""
+    if states is None:
+        return None
+    validated: list[str] = []
+    for code in states:
+        if not isinstance(code, str) or not STATE_FIPS_PATTERN.fullmatch(code):
+            raise ValueError(
+                f"Invalid state FIPS code {code!r}: expected exactly 2 ASCII digits (e.g. '42')."
+            )
+        validated.append(code)
+    return validated
+
+
+def validate_county_fips(counties: list[str] | None) -> list[str] | None:
+    """Validate that every county FIPS code is strictly 5 ASCII digits."""
+    if counties is None:
+        return None
+    validated: list[str] = []
+    for code in counties:
+        if not isinstance(code, str) or not COUNTY_FIPS_PATTERN.fullmatch(code):
+            raise ValueError(
+                f"Invalid county FIPS code {code!r}: expected exactly 5 ASCII digits (e.g. '42003')."
+            )
+        validated.append(code)
+    return validated
+
+
+def validate_fips_prefixes(prefixes: list[str] | None) -> list[str] | None:
+    """Validate that every ArcGIS LIKE prefix is a 2-digit state or 5-digit county FIPS code."""
+    if prefixes is None:
+        return None
+    validated: list[str] = []
+    for prefix in prefixes:
+        if not isinstance(prefix, str) or not FIPS_PREFIX_PATTERN.fullmatch(prefix):
+            raise ValueError(
+                f"Invalid FIPS prefix {prefix!r}: expected a 2-digit state or 5-digit county FIPS code."
+            )
+        validated.append(prefix)
+    return validated
+
+
 def query_arcgis_all(url: str, where: str, out_fields: str, timeout: int = 45) -> list[dict]:
     """Fetch all rows from an ArcGIS FeatureServer query endpoint using pagination."""
     all_rows: list[dict] = []
@@ -120,8 +171,12 @@ def fetch_census_tracts(
     states: list[str] | None = None, counties: list[str] | None = None
 ) -> gpd.GeoDataFrame:
     """Download 2020 Census Tract polygons (state-scoped if states provided, else national)."""
+    states = validate_state_fips(states)
+    counties = validate_county_fips(counties)
+    if gpd is None:
+        raise ImportError("geopandas is required to run fetch_census_tracts")
     urls = (
-        [CENSUS_2020_STATE_TRACTS_URL_TMPL.format(state=s.zfill(2)) for s in states]
+        [CENSUS_2020_STATE_TRACTS_URL_TMPL.format(state=s) for s in states]
         if states
         else [CENSUS_2020_US_TRACTS_URL]
     )
@@ -145,7 +200,7 @@ def fetch_census_tracts(
     gdf["tract_name"] = gdf["NAMELSAD"].astype(str)
 
     if counties:
-        county_set = {c.zfill(5) for c in counties}
+        county_set = set(counties)
         gdf = gdf[gdf["county_fips"].isin(county_set)].copy()
 
     gdf["geometry"] = gdf.geometry.make_valid().apply(_to_multipolygon)
@@ -154,8 +209,10 @@ def fetch_census_tracts(
 
 def fetch_crosswalk(states: list[str] | None = None, counties: list[str] | None = None) -> pd.DataFrame:
     """Fetch official 2020-to-2010 Census Tract relationship file and pick primary 2010 tract."""
+    states = validate_state_fips(states)
+    counties = validate_county_fips(counties)
     urls = (
-        [CENSUS_2020_2010_REL_STATE_URL_TMPL.format(state=s.zfill(2)) for s in states]
+        [CENSUS_2020_2010_REL_STATE_URL_TMPL.format(state=s) for s in states]
         if states
         else [CENSUS_2020_2010_REL_NATL_URL]
     )
@@ -175,7 +232,7 @@ def fetch_crosswalk(states: list[str] | None = None, counties: list[str] | None 
     df["GEOID_TRACT_20"] = df["GEOID_TRACT_20"].str.zfill(11)
     df["GEOID_TRACT_10"] = df["GEOID_TRACT_10"].str.zfill(11)
     if counties:
-        county_set = {c.zfill(5) for c in counties}
+        county_set = set(counties)
         df = df[df["GEOID_TRACT_20"].str.slice(0, 5).isin(county_set)].copy()
     df["AREALAND_PART"] = pd.to_numeric(df["AREALAND_PART"], errors="coerce").fillna(0)
     primary = (
@@ -205,7 +262,8 @@ def _format_cejst_basis(row: dict) -> str:
 def _build_prefix_where(field: str, prefixes: list[str] | None) -> str:
     if not prefixes:
         return "1=1"
-    return " OR ".join(f"{field} LIKE '{p}%'" for p in prefixes)
+    validated = validate_fips_prefixes(prefixes)
+    return " OR ".join(f"{field} LIKE '{p}%'" for p in validated)
 
 
 def fetch_cejst_attributes(prefixes: list[str] | None = None) -> pd.DataFrame:
@@ -279,7 +337,7 @@ def validate_tracts(gdf: gpd.GeoDataFrame, min_rows: int = 1) -> dict:
         raise ValueError(f"Unexpected zero counts: j40={j40_count}, 30c={c30_count}")
 
     return {
-        "total_tracts": int(len(gdf)),
+        "total_tracts": len(gdf),
         "j40_dac_tracts": j40_count,
         "section_30c_eligible_tracts": c30_count,
         "both_j40_and_30c_tracts": int((gdf["is_j40_dac"] & gdf["is_30c_eligible"]).sum()),
@@ -291,6 +349,8 @@ def build_tracts_dataframe(
     counties: list[str] | None = None,
     min_rows: int = 1,
 ) -> tuple[gpd.GeoDataFrame, dict]:
+    states = validate_state_fips(states)
+    counties = validate_county_fips(counties)
     prefixes = counties if counties else states
     tracts_gdf = fetch_census_tracts(states=states, counties=counties)
     crosswalk_df = fetch_crosswalk(states=states, counties=counties)
@@ -414,8 +474,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    try:
+        validated_states = validate_state_fips(args.states)
+        validated_counties = validate_county_fips(args.counties)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     gdf, metadata = build_tracts_dataframe(
-        states=args.states, counties=args.counties, min_rows=args.min_rows
+        states=validated_states, counties=validated_counties, min_rows=args.min_rows
     )
 
     if args.dry_run:
