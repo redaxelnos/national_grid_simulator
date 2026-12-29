@@ -1,22 +1,22 @@
-"""Shared Streamlit accessibility helpers for semantic headings, lists, and live regions.
+"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and visualizations.
 
-Implements WCAG 2.2 SC 1.3.1 (Info and Relationships) and SC 4.1.3 (Status Messages)
-using Techniques G115, G140, G141, C22, ARIA22, and ARIA19, as well as
-SC 1.1.1 (G95, G74, G92, Situation F), SC 1.4.13 (SCR39), and SC 4.1.2 (ARIA14, G108).
+Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22),
+SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19).
 """
 
 from __future__ import annotations
 
 import html
+import math
 import re
-from typing import Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+import pandas as pd
 import streamlit as st
 
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
 
-_A11Y_CSS = """
-<style>
+_BASE_A11Y_CSS = """
     .a11y-heading {
         margin-top: 0.5rem;
         margin-bottom: 0.5rem;
@@ -48,20 +48,163 @@ _A11Y_CSS = """
         white-space: nowrap !important;
         border: 0 !important;
     }
-</style>
 """
 
 
-def inject_a11y_styles() -> None:
-    """Inject CSS utility classes that decouple visual heading size from semantic level."""
-    st.markdown(_A11Y_CSS, unsafe_allow_html=True)
+def decorative_icon(emoji: str) -> str:
+    """Wrap a decorative emoji so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
+    return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
+
+
+def get_a11y_css(theme: str = "dark") -> str:
+    """Return CSS for semantic headings, live regions, visualization summaries, and companion tables."""
+    if theme == "light":
+        theme_css = """
+            .a11y-viz-summary {
+                background-color: #f8f9fa;
+                color: #1f2937;
+                border-left: 4px solid #0d6efd;
+                border-radius: 6px;
+                padding: 12px 16px;
+                margin: 10px 0 14px 0;
+                font-size: 0.95rem;
+                line-height: 1.5;
+            }
+            .a11y-viz-summary-title {
+                font-weight: 700;
+                margin-bottom: 4px;
+                color: #111827;
+            }
+            .a11y-table-region {
+                overflow-x: auto;
+                max-height: 420px;
+                border: 1px solid #6c757d;
+                border-radius: 6px;
+                background-color: #ffffff;
+                margin-bottom: 12px;
+            }
+            .a11y-table-region:focus,
+            .a11y-table-region:focus-visible {
+                outline: 2px solid #1f6feb;
+                outline-offset: 2px;
+                box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #1f6feb;
+            }
+            table.a11y-data-table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 0.88rem;
+                color: #1f2937;
+            }
+            table.a11y-data-table caption {
+                caption-side: top;
+                text-align: left;
+                font-weight: 700;
+                padding: 10px 12px;
+                color: #111827;
+                background-color: #f3f4f6;
+                border-bottom: 1px solid #6c757d;
+            }
+            table.a11y-data-table th {
+                position: sticky;
+                top: 0;
+                background-color: #f9fafb;
+                color: #111827;
+                text-align: left;
+                padding: 8px 12px;
+                border-bottom: 2px solid #6c757d;
+                font-weight: 600;
+                white-space: nowrap;
+            }
+            table.a11y-data-table td {
+                padding: 8px 12px;
+                border-bottom: 1px solid #e5e7eb;
+                vertical-align: top;
+            }
+            table.a11y-data-table tbody tr:nth-child(even) {
+                background-color: #f9fafb;
+            }
+        """
+    else:
+        theme_css = """
+            .a11y-viz-summary {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #6e7681;
+                border-left: 4px solid #58a6ff;
+                border-radius: 6px;
+                padding: 12px 16px;
+                margin: 10px 0 14px 0;
+                font-size: 0.94rem;
+                line-height: 1.5;
+            }
+            .a11y-viz-summary-title {
+                font-weight: 700;
+                margin-bottom: 4px;
+                color: #58a6ff;
+            }
+            .a11y-table-region {
+                overflow-x: auto;
+                max-height: 420px;
+                border: 1px solid #6e7681;
+                border-radius: 6px;
+                background-color: #0d1117;
+                margin-bottom: 12px;
+            }
+            .a11y-table-region:focus,
+            .a11y-table-region:focus-visible {
+                outline: 2px solid #58a6ff;
+                outline-offset: 2px;
+                box-shadow: 0 0 0 2px #0d1117, 0 0 0 4px #58a6ff;
+            }
+            table.a11y-data-table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 0.87rem;
+                color: #e6edf3;
+            }
+            table.a11y-data-table caption {
+                caption-side: top;
+                text-align: left;
+                font-weight: 700;
+                padding: 10px 12px;
+                color: #f0f6fc;
+                background-color: #161b22;
+                border-bottom: 1px solid #6e7681;
+            }
+            table.a11y-data-table th {
+                position: sticky;
+                top: 0;
+                background-color: #161b22;
+                color: #f0f6fc;
+                text-align: left;
+                padding: 8px 12px;
+                border-bottom: 2px solid #6e7681;
+                font-weight: 600;
+                white-space: nowrap;
+            }
+            table.a11y-data-table td {
+                padding: 8px 12px;
+                border-bottom: 1px solid #21262d;
+                vertical-align: top;
+            }
+            table.a11y-data-table tbody tr:nth-child(even) {
+                background-color: #161b22;
+            }
+        """
+    return f"<style>{_BASE_A11Y_CSS}{theme_css}</style>"
+
+
+def inject_a11y_styles(theme: str = "dark") -> None:
+    """Inject accessible heading, summary, and table CSS into the Streamlit page."""
+    st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
 def build_heading_html(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: Optional[Union[int, str]] = None,
     extra_class: str = "",
+    emoji: Optional[str] = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
     if not isinstance(level, int) or level < 1 or level > 6:
@@ -83,20 +226,29 @@ def build_heading_html(
         classes.append(extra_class.strip())
     class_attr = html.escape(" ".join(classes), quote=True)
     escaped_text = html.escape(str(text))
-    return f'<h{level} class="{class_attr}">{escaped_text}</h{level}>'
+    prefix = f"{decorative_icon(emoji)} " if emoji else ""
+    return f'<h{level} class="{class_attr}">{prefix}{escaped_text}</h{level}>'
 
 
 def render_heading(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: Optional[Union[int, str]] = None,
     container=None,
     extra_class: str = "",
+    emoji: Optional[str] = None,
+    sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = st if container is None else container
+    target = st.sidebar if (sidebar and container is None) else (st if container is None else container)
     target.markdown(
-        build_heading_html(text, level=level, visual_level=visual_level, extra_class=extra_class),
+        build_heading_html(
+            text,
+            level=level,
+            visual_level=visual_level,
+            extra_class=extra_class,
+            emoji=emoji,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -221,193 +373,10 @@ def mount_live_region(
     )
 
 
-import math
-from typing import Any, Callable, Mapping, Sequence
-
-import pandas as pd
-import streamlit as st
-
-
-def decorative_icon(emoji: str) -> str:
-    """Wrap a decorative emoji so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
-    return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
-
-
-def render_heading(
-    text: str,
-    level: int = 2,
-    emoji: str | None = None,
-    sidebar: bool = False,
-) -> None:
-    """Render a semantic HTML heading with an optional aria-hidden decorative emoji."""
-    clamped_level = max(1, min(6, int(level)))
-    escaped_text = html.escape(text)
-    prefix = f"{decorative_icon(emoji)} " if emoji else ""
-    markup = f'<h{clamped_level} class="a11y-heading a11y-h{clamped_level}">{prefix}{escaped_text}</h{clamped_level}>'
-    target = st.sidebar if sidebar else st
-    target.markdown(markup, unsafe_allow_html=True)
-
-
-def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible visualization summaries and semantic companion tables."""
-    if theme == "light":
-        return """
-        <style>
-            .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; }
-            .a11y-h1 { font-size: 2.1rem; }
-            .a11y-h2 { font-size: 1.5rem; }
-            .a11y-h3 { font-size: 1.25rem; }
-            .a11y-h4 { font-size: 1.05rem; }
-            .a11y-viz-summary {
-                background-color: #f8f9fa;
-                color: #1f2937;
-                border-left: 4px solid #0d6efd;
-                border-radius: 6px;
-                padding: 12px 16px;
-                margin: 10px 0 14px 0;
-                font-size: 0.95rem;
-                line-height: 1.5;
-            }
-            .a11y-viz-summary-title {
-                font-weight: 700;
-                margin-bottom: 4px;
-                color: #111827;
-            }
-            .a11y-table-region {
-                overflow-x: auto;
-                max-height: 420px;
-                border: 1px solid #6c757d;
-                border-radius: 6px;
-                background-color: #ffffff;
-                margin-bottom: 12px;
-            }
-            .a11y-table-region:focus,
-            .a11y-table-region:focus-visible {
-                outline: 2px solid #1f6feb;
-                outline-offset: 2px;
-                box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #1f6feb;
-            }
-            table.a11y-data-table {
-                width: 100%;
-                border-collapse: collapse;
-                font-size: 0.88rem;
-                color: #1f2937;
-            }
-            table.a11y-data-table caption {
-                caption-side: top;
-                text-align: left;
-                font-weight: 700;
-                padding: 10px 12px;
-                color: #111827;
-                background-color: #f3f4f6;
-                border-bottom: 1px solid #6c757d;
-            }
-            table.a11y-data-table th {
-                position: sticky;
-                top: 0;
-                background-color: #f9fafb;
-                color: #111827;
-                text-align: left;
-                padding: 8px 12px;
-                border-bottom: 2px solid #6c757d;
-                font-weight: 600;
-                white-space: nowrap;
-            }
-            table.a11y-data-table td {
-                padding: 8px 12px;
-                border-bottom: 1px solid #e5e7eb;
-                vertical-align: top;
-            }
-            table.a11y-data-table tbody tr:nth-child(even) {
-                background-color: #f9fafb;
-            }
-        </style>
-        """
-
-    return """
-    <style>
-        .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; color: #f0f6fc; }
-        .a11y-h1 { font-size: 2.1rem; }
-        .a11y-h2 { font-size: 1.45rem; }
-        .a11y-h3 { font-size: 1.2rem; }
-        .a11y-h4 { font-size: 1.02rem; }
-        .a11y-viz-summary {
-            background-color: #161b22;
-            color: #e6edf3;
-            border: 1px solid #6e7681;
-            border-left: 4px solid #58a6ff;
-            border-radius: 6px;
-            padding: 12px 16px;
-            margin: 10px 0 14px 0;
-            font-size: 0.94rem;
-            line-height: 1.5;
-        }
-        .a11y-viz-summary-title {
-            font-weight: 700;
-            margin-bottom: 4px;
-            color: #58a6ff;
-        }
-        .a11y-table-region {
-            overflow-x: auto;
-            max-height: 420px;
-            border: 1px solid #6e7681;
-            border-radius: 6px;
-            background-color: #0d1117;
-            margin-bottom: 12px;
-        }
-        .a11y-table-region:focus,
-        .a11y-table-region:focus-visible {
-            outline: 2px solid #58a6ff;
-            outline-offset: 2px;
-            box-shadow: 0 0 0 2px #0d1117, 0 0 0 4px #58a6ff;
-        }
-        table.a11y-data-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.87rem;
-            color: #e6edf3;
-        }
-        table.a11y-data-table caption {
-            caption-side: top;
-            text-align: left;
-            font-weight: 700;
-            padding: 10px 12px;
-            color: #f0f6fc;
-            background-color: #161b22;
-            border-bottom: 1px solid #6e7681;
-        }
-        table.a11y-data-table th {
-            position: sticky;
-            top: 0;
-            background-color: #161b22;
-            color: #f0f6fc;
-            text-align: left;
-            padding: 8px 12px;
-            border-bottom: 2px solid #6e7681;
-            font-weight: 600;
-            white-space: nowrap;
-        }
-        table.a11y-data-table td {
-            padding: 8px 12px;
-            border-bottom: 1px solid #21262d;
-            vertical-align: top;
-        }
-        table.a11y-data-table tbody tr:nth-child(even) {
-            background-color: #161b22;
-        }
-    </style>
-    """
-
-
-def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible summary and table CSS into the Streamlit page."""
-    st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
-
-
 def build_summary_html(
     title: str,
     summary_text: str,
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> str:
     """Build semantic HTML for a visualization text summary (WCAG 1.1.1 G95/G74)."""
     aria_label = html.escape(region_label or title)
@@ -424,7 +393,7 @@ def build_summary_html(
 def render_viz_summary(
     title: str,
     summary_text: str,
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
     st.markdown(build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True)
@@ -433,11 +402,11 @@ def render_viz_summary(
 def build_accessible_table_html(
     df: pd.DataFrame,
     caption: str,
-    columns: Sequence[str] | None = None,
-    column_labels: Mapping[str, str] | None = None,
-    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    columns: Optional[Sequence[str]] = None,
+    column_labels: Optional[Mapping[str, str]] = None,
+    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
     empty_message: str = "No records match the current filters.",
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> str:
     """Build a semantic HTML <table> with caption and <th scope='col'> headers (WCAG 1.1.1 G92)."""
     aria_label = html.escape(region_label or caption)
@@ -488,13 +457,13 @@ def build_accessible_table_html(
 def render_accessible_table(
     df: pd.DataFrame,
     caption: str,
-    columns: Sequence[str] | None = None,
-    column_labels: Mapping[str, str] | None = None,
-    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    columns: Optional[Sequence[str]] = None,
+    column_labels: Optional[Mapping[str, str]] = None,
+    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
     page_size: int = 15,
     key_prefix: str = "a11y_table",
     empty_message: str = "No records match the current filters.",
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> None:
     """Render a paginated semantic HTML data table beneath a visualization."""
     total_rows = 0 if df is None else len(df)
