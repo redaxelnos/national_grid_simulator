@@ -204,13 +204,13 @@ MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
 STYLE_MAP = {
     "Positron": "positron",
     "Voyager": "voyager",
-    "Dark Matter": "positron",
+    "Dark Matter": "darkmatter",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
     "Positron": "light",
     "Voyager": "road",
-    "Dark Matter": "light",
+    "Dark Matter": "dark",
 }
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -1307,7 +1307,7 @@ def create_folium_map(
     folium_builtin_tiles = {
         "positron": "CartoDB positron",
         "voyager": "CartoDB positron",
-        "darkmatter": "CartoDB positron",
+        "darkmatter": "CartoDB dark_matter",
     }
 
     if tile_proxy_url:
@@ -2033,25 +2033,17 @@ def render_app() -> None:
         },
     }
 
-    deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, "light"),
-        "layers": layers,
-        "initial_view_state": view_state,
-        "tooltip": tooltip,
-    }
-    try:
-        r = pdk.Deck(map_provider="carto", **deck_kwargs)
-    except TypeError:
-        r = pdk.Deck(**deck_kwargs)
+    r = pdk.Deck(
+        map_style=PDK_STYLE_MAP.get(basemap_style, "dark"),
+        layers=layers,
+        initial_view_state=view_state,
+        tooltip=tooltip,
+    )
 
     st.markdown(
         build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
         unsafe_allow_html=True,
     )
-
-    # Temporary 3-line sanity check to isolate canvas tinting vs. Deck/layer rendering
-    r_test = pdk.Deck(map_style=None, layers=[], initial_view_state=view_state)
-    st.pydeck_chart(r_test, height=300, key="deck_sanity_test")
 
     map_selection = st.pydeck_chart(
         r,
