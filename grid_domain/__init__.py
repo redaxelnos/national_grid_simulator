@@ -40,6 +40,8 @@ from grid_domain.iso import (
     get_iso_for_point,
     get_or_fetch_iso_load,
     is_unmapped_iso,
+    probe_eia_region_load,
+    redact_eia_secret,
     resolve_site_iso,
     resolve_site_isos,
 )
@@ -171,6 +173,8 @@ __all__ = [
     "get_voltage_color",
     "get_voltage_width",
     "is_unmapped_iso",
+    "probe_eia_region_load",
+    "redact_eia_secret",
     "render_site_dossier",
     "resolve_site_iso",
     "resolve_site_isos",

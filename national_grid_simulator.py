@@ -7,7 +7,6 @@ import logging
 import math
 import os
 import sys
-import time
 import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -79,6 +78,8 @@ from grid_domain import (
     get_iso_for_point,
     get_or_fetch_iso_load,
     is_unmapped_iso,
+    probe_eia_region_load,
+    redact_eia_secret,
     render_site_dossier,
     resolve_site_iso,
     resolve_site_isos,
@@ -415,10 +416,7 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
 
 
 def _redact_api_error(text: str, secret: str) -> str:
-    redacted = text or ""
-    if secret:
-        redacted = redacted.replace(secret, "[REDACTED]")
-    return redacted[:240]
+    return redact_eia_secret(text, secret)[:240]
 
 
 def _safe_float(value: Any, default: float) -> float:
@@ -1318,101 +1316,13 @@ def probe_eia_endpoint(
     respondent: str, timeout: tuple[float, float] = (5.0, 25.0)
 ) -> dict[str, Any]:
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
-    cleaned_key = (eia_key or "").strip()
-    info: dict[str, Any] = {
-        "respondent": respondent,
-        "key_source": key_source,
-        "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
-        "key_len": len(cleaned_key),
-        "http_status": None,
-        "attempts": 0,
-        "row_count": 0,
-        "paired_periods": 0,
-        "latest_period": None,
-        "computed_load_pct": None,
-        "error": None,
-    }
-    if not info["key_present"]:
-        info["error"] = "EIA_API_KEY missing or placeholder"
-        return info
-
-    url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
-    params = [
-        ("api_key", cleaned_key),
-        ("frequency", "hourly"),
-        ("data[0]", "value"),
-        ("facets[respondent][]", respondent),
-        ("facets[type][]", "D"),
-        ("facets[type][]", "DF"),
-        ("sort[0][column]", "period"),
-        ("sort[0][direction]", "desc"),
-        ("length", "48"),
-    ]
-
-    payload: Any = None
-    backoffs = (0.75, 1.5)
-    for attempt in range(len(backoffs) + 1):
-        info["attempts"] = attempt + 1
-        try:
-            resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
-            info["http_status"] = resp.status_code
-            resp.raise_for_status()
-            payload = resp.json()
-            info["error"] = None
-            break
-        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-            detail = getattr(exc, "response", None)
-            status = getattr(detail, "status_code", None) if detail is not None else None
-            if status is not None:
-                info["http_status"] = status
-                info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
-            else:
-                info["error"] = _redact_api_error(str(exc), cleaned_key)
-
-            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or status in (
-                429,
-                500,
-                502,
-                503,
-                504,
-            )
-            if retryable and attempt < len(backoffs):
-                time.sleep(backoffs[attempt])
-                continue
-            return info
-
-    if isinstance(payload, dict) and payload.get("error"):
-        err = payload["error"]
-        msg = err.get("message", err) if isinstance(err, dict) else err
-        info["error"] = _redact_api_error(str(msg), cleaned_key)
-        return info
-
-    rows = payload.get("response", {}).get("data", []) if isinstance(payload, dict) else []
-    info["row_count"] = len(rows)
-
-    by_period: dict[str, dict[str, float]] = {}
-    for row in rows:
-        period = row.get("period")
-        series_type = row.get("type")
-        val = row.get("value")
-        if period is None or series_type not in ("D", "DF") or val is None:
-            continue
-        try:
-            by_period.setdefault(str(period), {})[str(series_type)] = float(val)
-        except (TypeError, ValueError):
-            continue
-
-    paired = [p for p, pair in by_period.items() if "D" in pair and "DF" in pair and pair["DF"] > 0]
-    info["paired_periods"] = len(paired)
-    if not paired:
-        info["error"] = "No paired D/DF records in response"
-        return info
-
-    latest_period = max(paired)
-    pair = by_period[latest_period]
-    info["latest_period"] = latest_period
-    info["computed_load_pct"] = round((pair["D"] / pair["DF"]) * 100.0, 1)
-    return info
+    return probe_eia_region_load(
+        respondent,
+        eia_key,
+        key_source=key_source,
+        session=_get_eia_http_session(),
+        timeout=timeout,
+    )
 
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
