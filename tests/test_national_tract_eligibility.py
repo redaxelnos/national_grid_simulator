@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 
 import pandas as pd
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 from tract_eligibility import (
     DEFAULT_VINTAGE,
@@ -17,6 +12,8 @@ from tract_eligibility import (
     load_tract_metadata,
     normalize_tract_eligibility,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_no_synthetic_latitude_hash_in_national_simulator() -> None:
@@ -39,7 +36,14 @@ def test_postgis_ddl_has_gist_spatial_index_and_required_columns() -> None:
     ddl = (REPO_ROOT / "sql" / "census_tracts_eligibility.sql").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS census_tracts_eligibility" in ddl
     assert "USING GIST (geom)" in ddl
-    for col in ("tract_geoid", "is_j40_dac", "j40_basis", "is_30c_eligible", "section_30c_basis", "dataset_vintage"):
+    for col in (
+        "tract_geoid",
+        "is_j40_dac",
+        "j40_basis",
+        "is_30c_eligible",
+        "section_30c_basis",
+        "dataset_vintage",
+    ):
         assert col in ddl
 
 
@@ -133,7 +137,9 @@ def test_multi_iso_verified_tract_results_and_j40_filter() -> None:
         ]
     )
 
-    normalized, warnings = normalize_tract_eligibility(postgis_rows, table_available=True, metadata=metadata)
+    normalized, warnings = normalize_tract_eligibility(
+        postgis_rows, table_available=True, metadata=metadata
+    )
     assert warnings == []
     assert normalized["tract_verified"].all()
 
