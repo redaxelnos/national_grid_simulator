@@ -176,6 +176,7 @@ def _render_header_actions(
                 type="primary",
             ):
                 st.session_state["lod_focus_point"] = (target_lat, target_lon)
+                st.session_state["lod_focus_render_mode"] = "Bucketed LOD Columns (Fastest)"
                 if callable(on_zoom_to_point):
                     on_zoom_to_point(target_lat, target_lon)
                 st.rerun()
@@ -187,6 +188,7 @@ def _render_header_actions(
                 type="primary",
             ):
                 st.session_state["lod_focus_point"] = (target_lat, target_lon)
+                st.session_state.pop("lod_focus_render_mode", None)
                 if callable(on_zoom_to_point):
                     on_zoom_to_point(target_lat, target_lon)
                 st.rerun()
@@ -197,6 +199,7 @@ def _render_header_actions(
             width="stretch",
         ):
             st.session_state.pop("lod_focus_point", None)
+            st.session_state.pop("lod_focus_render_mode", None)
             if callable(on_reset_view):
                 on_reset_view()
             st.rerun()
