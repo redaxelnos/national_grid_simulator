@@ -1,8 +1,8 @@
 """Tests for keyboard boundary forms, charger_core ID fix, and map controls."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -41,13 +41,15 @@ def test_build_bounding_box_polygon_valid_and_invalid():
 def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     polygon_dict = {
         "type": "Polygon",
-        "coordinates": [[
-            [-80.3, 40.2],
-            [-79.7, 40.2],
-            [-79.7, 40.6],
-            [-80.3, 40.6],
-            [-80.3, 40.2],
-        ]],
+        "coordinates": [
+            [
+                [-80.3, 40.2],
+                [-79.7, 40.2],
+                [-79.7, 40.6],
+                [-80.3, 40.6],
+                [-80.3, 40.2],
+            ]
+        ],
     }
     geom, err = a11y_controls.parse_geojson_polygon(json.dumps(polygon_dict))
     assert err is None and geom is not None and geom.is_valid
@@ -64,6 +66,102 @@ def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     point_str = json.dumps({"type": "Point", "coordinates": [-80.0, 40.4]})
     geom_pt, err_pt = a11y_controls.parse_geojson_polygon(point_str)
     assert geom_pt is None and "Polygon" in err_pt
+
+
+def test_parse_geojson_polygon_enforces_size_finiteness_vertices_validity_and_bounds():
+    import math
+
+    # Oversized raw payload (> 64 KiB) rejected BEFORE json.loads
+    oversized = "{" + (" " * (a11y_controls.MAX_GEOJSON_TEXT_BYTES + 16)) + "}"
+    with patch.object(a11y_controls.json, "loads") as mock_loads:
+        geom, err = a11y_controls.parse_geojson_polygon(oversized)
+    assert geom is None and err is not None and "size" in err.lower()
+    mock_loads.assert_not_called()
+
+    # Non-finite JSON constants (NaN / Infinity) rejected
+    nan_text = (
+        '{"type":"Polygon","coordinates":[[[-80.3,40.2],[NaN,40.2],[-79.7,40.6],[-80.3,40.2]]]}'
+    )
+    assert a11y_controls.parse_geojson_polygon(nan_text)[0] is None
+    inf_text = '{"type":"Polygon","coordinates":[[[-80.3,40.2],[Infinity,40.2],[-79.7,40.6],[-80.3,40.2]]]}'
+    assert a11y_controls.parse_geojson_polygon(inf_text)[0] is None
+
+    # World-spanning polygon rejected
+    world_poly = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-180.0, -85.0], [180.0, -85.0], [180.0, 85.0], [-180.0, 85.0], [-180.0, -85.0]]
+        ],
+    }
+    assert a11y_controls.parse_geojson_polygon(json.dumps(world_poly))[0] is None
+
+    # > 500 vertices rejected
+    ring = [
+        [
+            -80.0 + 0.1 * math.cos(2 * math.pi * i / 600),
+            40.4 + 0.1 * math.sin(2 * math.pi * i / 600),
+        ]
+        for i in range(600)
+    ]
+    ring.append(ring[0])
+    geom_hv, err_hv = a11y_controls.parse_geojson_polygon(
+        json.dumps({"type": "Polygon", "coordinates": [ring]})
+    )
+    assert geom_hv is None and err_hv is not None and "vertices" in err_hv.lower()
+
+    # Self-intersecting bowtie rejected cleanly without buffer(0)
+    bowtie = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-80.3, 40.2], [-79.7, 40.6], [-79.7, 40.2], [-80.3, 40.6], [-80.3, 40.2]]
+        ],
+    }
+    geom_bt, err_bt = a11y_controls.parse_geojson_polygon(json.dumps(bowtie))
+    assert geom_bt is None and err_bt is not None and "self-intersecting" in err_bt.lower()
+
+    # Oversized polygon inside CONUS rejected
+    huge_conus = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-124.0, 25.0], [-67.0, 25.0], [-67.0, 49.0], [-124.0, 49.0], [-124.0, 25.0]]
+        ],
+    }
+    geom_area, err_area = a11y_controls.parse_geojson_polygon(json.dumps(huge_conus))
+    assert geom_area is None and err_area is not None and "area" in err_area.lower()
+
+
+def test_build_bounding_box_polygon_enforces_conus_bounds_and_area_and_preserves_presets():
+    # World-spanning box rejected
+    poly_world, err_world = a11y_controls.build_bounding_box_polygon(
+        north=85.0, south=-85.0, east=180.0, west=-180.0
+    )
+    assert poly_world is None and err_world is not None
+
+    # Out-of-CONUS box rejected
+    poly_eu, err_eu = a11y_controls.build_bounding_box_polygon(
+        north=49.0, south=48.0, east=3.0, west=2.0
+    )
+    assert poly_eu is None and err_eu is not None and "continental u.s." in err_eu.lower()
+
+    # Oversized CONUS box rejected
+    poly_huge, err_huge = a11y_controls.build_bounding_box_polygon(
+        north=49.0, south=25.0, east=-67.0, west=-124.0
+    )
+    assert poly_huge is None and err_huge is not None and "area" in err_huge.lower()
+
+    # Non-finite coordinates rejected
+    poly_nan, err_nan = a11y_controls.build_bounding_box_polygon(
+        north=float("nan"), south=40.2, east=-79.7, west=-80.3
+    )
+    assert poly_nan is None and err_nan is not None
+
+    # All preset corridors remain valid
+    for name, bounds in a11y_controls.PRESET_CORRIDORS.items():
+        if bounds is None:
+            continue
+        poly, err = a11y_controls.build_bounding_box_polygon(**bounds)
+        assert err is None, f"Preset corridor {name!r} failed validation: {err}"
+        assert poly is not None and poly.is_valid
 
 
 def test_navigation_and_selection_sync_state():

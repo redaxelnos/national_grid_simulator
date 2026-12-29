@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import io
+import logging
+import socket
 import threading
 import time
 from pathlib import Path
@@ -26,8 +30,11 @@ from grid_domain import (
     build_tooltip_html,
     calculate_capex,
     classify_distance_tier,
+    classify_distance_tiers,
     classify_stress_tier,
+    classify_stress_tiers,
     compute_grid_stress,
+    compute_grid_stresses,
     create_eia_http_session,
     fetch_eia_region_load,
     fetch_loads_for_iso_codes,
@@ -37,6 +44,8 @@ from grid_domain import (
     get_or_fetch_iso_load,
     get_voltage_color,
     get_voltage_width,
+    probe_eia_region_load,
+    redact_eia_secret,
     resolve_site_iso,
     resolve_site_isos,
     round_distance,
@@ -317,8 +326,9 @@ def test_fetch_loads_partial_outage_falls_back_cleanly():
     """A failing balancing authority falls back to baseline while healthy regions stay live."""
     mock_session = MagicMock()
 
-    def _side_effect(url: str, timeout: int = 10):
-        if "facets[respondent][][]=ERCO" in url:
+    def _side_effect(url: str, params=None, headers=None, timeout: int = 10):
+        param_pairs = list(params.items()) if isinstance(params, dict) else list(params or [])
+        if ("facets[respondent][]", "ERCO") in param_pairs or "ERCO" in url:
             raise requests.Timeout("timed out")
         resp = MagicMock()
         resp.status_code = 200
@@ -341,6 +351,106 @@ def test_fetch_loads_partial_outage_falls_back_cleanly():
         False,
         "Baseline Fallback (ERCO, EIA-930 offline)",
     )
+
+
+def test_fetch_eia_region_load_uses_header_auth_and_redacts_debug_logs():
+    """EIA_API_KEY must be sent via X-Api-Key header and never leak into URLs or DEBUG logs."""
+    marker = "DUMMY_EIA_KEY_MARKER_7F3A9B"
+    buf = io.StringIO()
+    iso_logger = logging.getLogger("grid_domain.iso")
+    prev_level = iso_logger.level
+    iso_logger.setLevel(logging.DEBUG)
+    handler = logging.StreamHandler(buf)
+    iso_logger.addHandler(handler)
+
+    try:
+        # 1. Mocked RequestException containing a URL with api_key=<marker>
+        observed: dict[str, object] = {}
+        mock_session = MagicMock()
+
+        def _failing_get(url: str, *, params=None, headers=None, timeout=10):
+            prepared = requests.Request("GET", url, params=params, headers=headers).prepare()
+            observed["url"] = prepared.url
+            observed["headers"] = dict(prepared.headers)
+            observed["params"] = params
+            raise requests.RequestException(
+                f"Connection failed for https://api.eia.gov/v2/electricity/rto/region-data/data/?api_key={marker}&facets[respondent][]=PJM"
+            )
+
+        mock_session.get.side_effect = _failing_get
+        result = fetch_eia_region_load("PJM", api_key=marker, session=mock_session, timeout=2)
+        assert result == (
+            BASELINE_REGION_LOAD_PCT,
+            False,
+            "Baseline Fallback (PJM, EIA-930 offline)",
+        )
+        assert marker not in str(observed["url"])
+        assert "api_key" not in str(observed["url"]).lower()
+        assert observed["headers"]["X-Api-Key"] == marker
+        assert marker not in buf.getvalue(), "EIA_API_KEY leaked into DEBUG logs"
+        assert "PJM" in buf.getvalue()
+        assert "RequestException" in buf.getvalue()
+
+        # 2. Offline ProxyError via real requests.Session against a closed local port
+        buf.truncate(0)
+        buf.seek(0)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        sess = create_eia_http_session()
+        try:
+            sess.proxies = {"https": f"http://127.0.0.1:{port}"}
+            proxy_result = fetch_eia_region_load("PJM", api_key=marker, session=sess, timeout=2)
+            assert proxy_result == (
+                BASELINE_REGION_LOAD_PCT,
+                False,
+                "Baseline Fallback (PJM, EIA-930 offline)",
+            )
+            assert marker not in buf.getvalue(), "EIA_API_KEY leaked into DEBUG logs"
+        finally:
+            sess.close()
+
+        # 3. probe_eia_region_load redacts marker in returned error diagnostics
+        probe = probe_eia_region_load("PJM", api_key=marker, session=mock_session, retries=0)
+        assert probe["error"] is not None
+        assert marker not in probe["error"]
+        assert "api_key=[REDACTED]" in probe["error"]
+    finally:
+        iso_logger.removeHandler(handler)
+        iso_logger.setLevel(prev_level)
+
+
+def test_fetch_eia_region_load_rejects_unknown_respondent_without_network():
+    """Unknown or injected respondent codes must fall back without issuing HTTP requests."""
+    mock_session = MagicMock()
+    for bad_respondent in ("PJM&api_key=evil", "INVALID_ISO", "", "   "):
+        load_pct, is_live, label = fetch_eia_region_load(
+            bad_respondent, api_key="TEST_KEY", session=mock_session
+        )
+        assert load_pct == BASELINE_REGION_LOAD_PCT
+        assert is_live is False
+        assert UNMAPPED_ISO_NAME in label
+    mock_session.get.assert_not_called()
+
+
+def test_redact_eia_secret_scrubs_query_param_and_exact_secret():
+    marker = "SECRET+KEY/123"
+    text = f"GET https://api.eia.gov/v2/?api_key=other_key&foo=1 error with {marker} and SECRET%2BKEY%2F123"
+    redacted = redact_eia_secret(text, marker)
+    assert "other_key" not in redacted
+    assert marker not in redacted
+    assert "SECRET%2BKEY%2F123" not in redacted
+    assert "api_key=[REDACTED]" in redacted
+
+
+def test_simulator_centralizes_eia_requests_in_grid_domain():
+    """national_grid_simulator.py must have one fetch_real_time_grid_load and no direct EIA HTTP URLs."""
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    assert source.count("def fetch_real_time_grid_load(") == 1
+    assert "api.eia.gov" not in source
+    assert "probe_eia_region_load(" in source
 
 
 def test_create_eia_http_session_configures_pooled_adapters():
@@ -546,3 +656,339 @@ def test_simulator_enrichment_uses_vectorized_resolve_site_isos():
     assert 'resolve_site_isos(enriched["source_lon"], enriched["source_lat"])' in source
     assert 'resolve_site_isos(out["lon"], out["lat"])' in source
     assert "resolve_site_iso(lon, lat)" not in source
+
+
+def test_compute_grid_stresses_matches_scalar_across_random_boundaries_and_edge_cases():
+    """Vectorized compute_grid_stresses matches scalar compute_grid_stress with zero mismatches."""
+    rng = np.random.default_rng(12345)
+    random_dists = rng.uniform(-1.0, 8.0, size=200).tolist()
+    random_loads = rng.uniform(30.0, 125.0, size=200).tolist()
+
+    edge_dists = [
+        0.0,
+        0.99,
+        1.0,
+        1.99,
+        2.0,
+        -0.5,
+        -2.345,
+        10.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        "invalid",
+    ]
+    edge_loads = [
+        0.0,
+        65.0,
+        70.0,
+        80.0,
+        95.0,
+        70.0,
+        85.0,
+        120.0,
+        75.0,
+        82.0,
+        60.0,
+        None,
+        70.0,
+    ]
+
+    all_dists = edge_dists + random_dists
+    all_loads = edge_loads + random_loads
+
+    expected = [compute_grid_stress(d, load) for d, load in zip(all_dists, all_loads, strict=True)]
+    actual = compute_grid_stresses(all_dists, all_loads)
+    assert list(actual) == expected
+
+    # Scalar and None load broadcasts
+    assert list(compute_grid_stresses(edge_dists, None)) == [
+        compute_grid_stress(d, None) for d in edge_dists
+    ]
+    assert list(compute_grid_stresses(edge_dists, 82.5)) == [
+        compute_grid_stress(d, 82.5) for d in edge_dists
+    ]
+
+    # Empty input and mismatched length handling
+    empty = compute_grid_stresses([], [])
+    assert len(empty) == 0
+    assert empty.dtype == np.float64
+
+    with pytest.raises(ValueError, match="same length"):
+        compute_grid_stresses([1.0, 2.0], [70.0])
+
+
+def test_classify_stress_tiers_matches_scalar_across_random_boundaries_and_edge_cases():
+    """Vectorized classify_stress_tiers matches scalar classify_stress_tier across all columns."""
+    rng = np.random.default_rng(54321)
+    boundary_scores = [0.0, 64.9, 64.94, 64.96, 65.0, 79.9, 79.94, 79.96, 80.0, 100.0, float("nan")]
+    boundary_dists = [
+        0.0,
+        0.99,
+        1.0,
+        1.99,
+        2.0,
+        -0.5,
+        -2.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+    ]
+
+    rand_scores = np.round(rng.uniform(0.0, 100.0, size=200), 1).tolist()
+    rand_dists = np.round(rng.uniform(-1.0, 6.0, size=200), 2).tolist()
+
+    scores = boundary_scores + rand_scores
+    dists = boundary_dists + rand_dists
+
+    batch = classify_stress_tiers(scores, dists)
+    assert list(batch.columns) == ["status", "insight", "pillar_color", "arc_color"]
+
+    for idx, (s, d) in enumerate(zip(scores, dists, strict=True)):
+        scalar = classify_stress_tier(s, d)
+        row = batch.iloc[idx]
+        assert row["status"] == scalar.status
+        assert row["insight"] == scalar.insight
+        assert row["pillar_color"] == scalar.pillar_color
+        assert row["arc_color"] == scalar.arc_color
+
+    # Empty input returns empty DataFrame with expected columns
+    empty = classify_stress_tiers([], [])
+    assert empty.empty
+    assert list(empty.columns) == ["status", "insight", "pillar_color", "arc_color"]
+
+    with pytest.raises(ValueError, match="same length"):
+        classify_stress_tiers([65.0, 80.0], [1.0])
+
+
+def test_classify_distance_tiers_matches_scalar_across_random_boundaries_and_edge_cases():
+    """Vectorized classify_distance_tiers matches scalar classify_distance_tier across all columns."""
+    rng = np.random.default_rng(98765)
+    edge_dists = [
+        0.0,
+        0.99,
+        0.999,
+        1.0,
+        1.99,
+        1.999,
+        2.0,
+        2.5,
+        -0.5,
+        -2.34,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        "invalid",
+    ]
+    rand_dists = np.round(rng.uniform(-0.5, 5.0, size=200), 2).tolist()
+    all_dists = edge_dists + rand_dists
+
+    batch = classify_distance_tiers(all_dists)
+    assert list(batch.columns) == ["status", "insight", "pillar_color", "arc_color"]
+
+    for idx, d in enumerate(all_dists):
+        scalar = classify_distance_tier(d)
+        row = batch.iloc[idx]
+        assert row["status"] == scalar.status
+        assert row["insight"] == scalar.insight
+        assert row["pillar_color"] == scalar.pillar_color
+        assert row["arc_color"] == scalar.arc_color
+
+    # Explicit NaN check: insight uses 0.00 to match scalar classify_distance_tier
+    nan_row = classify_distance_tiers([float("nan")]).iloc[0]
+    assert nan_row["status"] == "Well-Served (< 1.00 mi)"
+    assert "0.00 mi" in nan_row["insight"]
+
+    # Empty input returns empty DataFrame with expected columns
+    empty = classify_distance_tiers([])
+    assert empty.empty
+    assert list(empty.columns) == ["status", "insight", "pillar_color", "arc_color"]
+
+
+def test_enrich_candidate_sites_and_chargers_match_scalar_helpers_and_edge_cases():
+    """End-to-end enrichment matches scalar helpers across boundaries, NaN, inf, negatives, and filtering."""
+    import national_grid_simulator as ngs
+
+    raw_df = pd.DataFrame(
+        [
+            {
+                "site_name": "Boundary Low",
+                "source_lon": -79.9959,
+                "source_lat": 40.4406,
+                "nearest_charger": "Hub A",
+                "target_lon": -79.99,
+                "target_lat": 40.44,
+                "dist_miles": 0.99,
+                "trans_dist_miles": 1.61,
+                "is_j40_dac": False,
+            },
+            {
+                "site_name": "Boundary Mid",
+                "source_lon": -86.1581,
+                "source_lat": 39.7684,
+                "nearest_charger": "Hub B",
+                "target_lon": -86.15,
+                "target_lat": 39.77,
+                "dist_miles": 1.0,
+                "trans_dist_miles": 1.625,
+                "is_j40_dac": True,
+            },
+            {
+                "site_name": "Boundary Desert",
+                "source_lon": -104.9903,
+                "source_lat": 39.7392,
+                "nearest_charger": "Hub C",
+                "target_lon": -104.99,
+                "target_lat": 39.74,
+                "dist_miles": 2.0,
+                "trans_dist_miles": 2.88,
+                "is_j40_dac": True,
+            },
+            {
+                "site_name": "NaN Distance",
+                "source_lon": -79.9959,
+                "source_lat": 40.4406,
+                "nearest_charger": "Hub D",
+                "target_lon": -79.99,
+                "target_lat": 40.44,
+                "dist_miles": float("nan"),
+                "trans_dist_miles": float("nan"),
+                "is_j40_dac": True,
+            },
+            {
+                "site_name": "Inf And Negative",
+                "source_lon": -86.1581,
+                "source_lat": 39.7684,
+                "nearest_charger": "Hub E",
+                "target_lon": -86.15,
+                "target_lat": 39.77,
+                "dist_miles": -0.5,
+                "trans_dist_miles": float("inf"),
+                "is_j40_dac": False,
+            },
+        ]
+    )
+
+    def _fake_load(code: str) -> tuple[float, bool, str]:
+        if code == "PJM":
+            return (90.0, True, "Live EIA-930 (PJM)")
+        if code == "MISO":
+            return (70.0, True, "Live EIA-930 (MISO)")
+        return (BASELINE_REGION_LOAD_PCT, False, f"Baseline Fallback ({code})")
+
+    for is_stress in (True, False):
+        enriched, iso_loads, _label, metric_val, _warnings = ngs.enrich_candidate_sites(
+            raw_df,
+            is_stress_mode=is_stress,
+            load_fetcher=_fake_load,
+        )
+        assert len(enriched) == len(raw_df)
+
+        for _, row in enriched.iterrows():
+            expected_stress = compute_grid_stress(row["trans_dist_miles"], row["site_region_load"])
+            assert row["real_grid_stress"] == expected_stress
+            tier = (
+                classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
+                if is_stress
+                else classify_distance_tier(row["dist_miles"])
+            )
+            assert row["status"] == tier.status
+            assert row["insight"] == tier.insight
+            assert row["pillar_color"] == tier.pillar_color
+            assert row["arc_color"] == tier.arc_color
+
+        # NaN row preserves dist_miles_str == "N/A" while distance insight uses "0.00 mi"
+        nan_row = enriched.loc[enriched["site_name"] == "NaN Distance"].iloc[0]
+        assert nan_row["dist_miles_str"] == "N/A"
+        assert nan_row["trans_dist_miles_str"] == "N/A"
+        if not is_stress:
+            assert "0.00 mi" in nan_row["insight"]
+            assert metric_val == 1
+
+    # Filtering with non-contiguous index preserves alignment without NaNs
+    filtered_df = raw_df.iloc[[1, 3]].copy()
+    filtered_enriched, _, _, _, _ = ngs.enrich_candidate_sites(
+        filtered_df,
+        is_stress_mode=True,
+        load_fetcher=_fake_load,
+    )
+    assert list(filtered_enriched.index) == [1, 3]
+    assert filtered_enriched["status"].notna().all()
+    assert filtered_enriched["insight"].notna().all()
+
+    # Empty DataFrame returns cleanly
+    empty_out, empty_loads, _, empty_val, _ = ngs.enrich_candidate_sites(
+        pd.DataFrame(),
+        is_stress_mode=True,
+        load_fetcher=_fake_load,
+    )
+    assert empty_out.empty
+    assert empty_loads == {}
+    assert empty_val == 0
+
+    # enrich_active_chargers maps ISO loads via dictionary lookups
+    chargers_df = pd.DataFrame(
+        [
+            {"station_name": "Pgh Hub", "lon": -79.9959, "lat": 40.4406, "ports": 8},
+            {"station_name": "Indy Hub", "lon": -86.1581, "lat": 39.7684, "ports": 4},
+        ]
+    )
+    enriched_chargers = ngs.enrich_active_chargers(chargers_df, iso_loads.copy(), _fake_load)
+    assert list(enriched_chargers["site_iso_code"]) == ["PJM", "MISO"]
+    assert list(enriched_chargers["site_region_load"]) == [90.0, 70.0]
+    assert list(enriched_chargers["site_load_is_live"]) == [True, True]
+    assert list(enriched_chargers["site_load_display"]) == [
+        "90.0% (Live EIA-930)",
+        "70.0% (Live EIA-930)",
+    ]
+
+
+def test_enrich_candidate_sites_structural_regression_no_axis1_apply_or_duplicate_format():
+    """Verify enrichment avoids axis=1 apply, duplicate format_distance, and ISO .apply lambdas."""
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    funcs = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"enrich_candidate_sites", "enrich_active_chargers"}
+    }
+    assert set(funcs.keys()) == {"enrich_candidate_sites", "enrich_active_chargers"}
+
+    cand_fn = funcs["enrich_candidate_sites"]
+    cand_src = ast.get_source_segment(source, cand_fn) or ""
+
+    # No axis=1 apply calls in enrich_candidate_sites
+    for node in ast.walk(cand_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "apply"
+        ):
+            for kw in node.keywords:
+                assert not (
+                    kw.arg == "axis" and isinstance(kw.value, ast.Constant) and kw.value.value == 1
+                ), "enrich_candidate_sites must not use DataFrame.apply(..., axis=1)"
+
+    # No duplicate format_distance calls on dist_miles / trans_dist_miles
+    assert "format_distance" not in cand_src
+    assert "round_distance_columns(" in cand_src
+
+    # Batch domain helpers are used for stress scoring and tier classification
+    assert "compute_grid_stresses(" in cand_src
+    assert "classify_stress_tiers(" in cand_src
+    assert "classify_distance_tiers(" in cand_src
+
+    # Both enrichment functions use .map for ISO load columns rather than site_iso_code.apply
+    for fn_name, fn_node in funcs.items():
+        fn_src = ast.get_source_segment(source, fn_node) or ""
+        assert '["site_iso_code"].apply(' not in fn_src, (
+            f"{fn_name} must not use site_iso_code.apply(lambda ...)"
+        )
+        assert fn_src.count('["site_iso_code"].map(') >= 4, (
+            f"{fn_name} must map all 4 ISO load columns via .map(...)"
+        )
