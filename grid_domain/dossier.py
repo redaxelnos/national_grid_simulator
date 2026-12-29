@@ -171,7 +171,7 @@ def _render_header_actions(
             if st.button(
                 "🔎 Zoom to Bin",
                 key="dossier_zoom_to_bin_btn",
-                use_container_width=True,
+                width="stretch",
                 type="primary",
             ):
                 st.session_state["lod_focus_point"] = (target_lat, target_lon)
@@ -182,7 +182,7 @@ def _render_header_actions(
             if st.button(
                 "🔎 Zoom to Detail",
                 key="dossier_zoom_to_detail_btn",
-                use_container_width=True,
+                width="stretch",
                 type="primary",
             ):
                 st.session_state["lod_focus_point"] = (target_lat, target_lon)
@@ -193,7 +193,7 @@ def _render_header_actions(
         if focus_point and st.button(
             "🌐 Reset ISO View",
             key="dossier_reset_iso_view_btn",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state.pop("lod_focus_point", None)
             if callable(on_reset_view):

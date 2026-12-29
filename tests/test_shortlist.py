@@ -519,14 +519,14 @@ def test_render_app_defers_shortlist_exports_until_clicked(monkeypatch: pytest.M
     assert csv_btn["mime"] == "text/csv"
     assert csv_btn["on_click"] == "ignore"
     assert csv_btn["disabled"] is False
-    assert csv_btn["use_container_width"] is True
+    assert csv_btn["width"] == "stretch"
     assert callable(csv_btn["data"])
 
     assert geo_btn["label"] == "🗺️ Export GeoJSON"
     assert geo_btn["mime"] == "application/geo+json"
     assert geo_btn["on_click"] == "ignore"
     assert geo_btn["disabled"] is False
-    assert geo_btn["use_container_width"] is True
+    assert geo_btn["width"] == "stretch"
     assert callable(geo_btn["data"])
 
     # Trigger deferred callables on demand

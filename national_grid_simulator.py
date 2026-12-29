@@ -2230,7 +2230,7 @@ def render_app() -> None:
                 "Search Address, City, or ZIP",
                 placeholder="e.g., Pittsburgh, PA or 15206",
             )
-            search_submitted = st.form_submit_button("🔍 Go to Location", use_container_width=True)
+            search_submitted = st.form_submit_button("🔍 Go to Location", width="stretch")
 
         if search_submitted:
             if not location_query.strip():
@@ -2255,7 +2255,7 @@ def render_app() -> None:
         map_center = list(st.session_state["draw_map_center"])
         map_zoom = st.session_state["draw_map_zoom"]
 
-        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
+        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
             reset_drawn_boundary_state(st.session_state)
             st.rerun()
     else:
@@ -2274,7 +2274,7 @@ def render_app() -> None:
             file_name="sample_custom_sites.csv",
             mime="text/csv",
             key="download_sample_custom_sites_csv",
-            use_container_width=True,
+            width="stretch",
         )
 
         if uploaded_file is not None:
@@ -2383,7 +2383,7 @@ def render_app() -> None:
                         st.dataframe(
                             custom_validation_result.issues_df,
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                         st.download_button(
                             "⬇️ Download Validation Report (CSV)",
@@ -2391,7 +2391,7 @@ def render_app() -> None:
                             file_name="custom_sites_validation_issues.csv",
                             mime="text/csv",
                             key=f"download_custom_issues_{upload_fp}",
-                            use_container_width=True,
+                            width="stretch",
                         )
 
     full_iso_mode = st.sidebar.checkbox(
@@ -2592,9 +2592,7 @@ def render_app() -> None:
     }
     if show_eia_debug:
         with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if st.button(
-                "🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True
-            ):
+            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
@@ -2914,7 +2912,7 @@ def render_app() -> None:
             mime="text/csv",
             on_click="ignore",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_csv",
         )
     with geojson_col:
@@ -2925,7 +2923,7 @@ def render_app() -> None:
             mime="application/geo+json",
             on_click="ignore",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_geojson",
         )
 
