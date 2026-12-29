@@ -204,6 +204,15 @@ DEFAULT_MAP_ZOOM = 4
 CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)
 MAX_CUSTOM_POLYGON_VERTICES = 500
 
+ISOLATION_MODES = [
+    "All Layers",
+    "Basemap Only (No Layers)",
+    "Candidate Columns Only",
+    "Chargers Only",
+    "Arcs Only",
+    "Transmission Only",
+]
+
 
 def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
     if "bounds" in info and info["bounds"] is not None:
@@ -219,14 +228,14 @@ MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
 )
 
 STYLE_MAP = {
-    "Voyager": "voyager",
     "Positron": "positron",
+    "Voyager": "voyager",
     "Dark Matter": "darkmatter",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
-    "Voyager": "road",
     "Positron": "light",
+    "Voyager": "road",
     "Dark Matter": "dark",
 }
 
@@ -1343,10 +1352,10 @@ def create_folium_map(
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "darkmatter")
+    style_slug = STYLE_MAP.get(style_key, "positron")
     folium_builtin_tiles = {
-        "voyager": "CartoDB positron",
         "positron": "CartoDB positron",
+        "voyager": "CartoDB positron",
         "darkmatter": "CartoDB dark_matter",
     }
 
@@ -1354,7 +1363,7 @@ def create_folium_map(
         tiles_arg: Any = tile_proxy_url.replace("{style}", style_slug)
         attr_arg = "&copy; CARTO"
     else:
-        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB dark_matter")
+        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB positron")
         attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
 
     m = folium.Map(
@@ -1499,6 +1508,20 @@ def build_pydeck_layers(
     return layers
 
 
+def filter_layers_for_isolation(layers: list[pdk.Layer], isolation_mode: str) -> list[pdk.Layer]:
+    if isolation_mode == "Basemap Only (No Layers)":
+        return []
+    if isolation_mode == "Candidate Columns Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "candidate_sites"]
+    if isolation_mode == "Chargers Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") in {"charger_halo", "charger_core"}]
+    if isolation_mode == "Arcs Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "charger_distance_arcs"]
+    if isolation_mode == "Transmission Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "transmission_lines_layer"]
+    return layers
+
+
 def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str | None]:
     if not map_selection or not getattr(map_selection, "selection", None):
         return None, None
@@ -1525,10 +1548,10 @@ def render_app() -> None:
             iframe[title="streamlit_folium.st_folium"],
             .leaflet-container,
             .leaflet-tile-pane {
-                color-scheme: normal;
+                color-scheme: light;
                 filter: none !important;
                 mix-blend-mode: normal !important;
-                background-color: #0d1117 !important;
+                background-color: #ffffff !important;
             }
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
@@ -1634,6 +1657,16 @@ def render_app() -> None:
             "Existing EV Charging Hubs Only",
         ],
         help="Compare candidate gas station retrofits against existing active EV fast-charging stations.",
+    )
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("🧪 Layer Isolation Test")
+    isolation_mode = st.sidebar.radio(
+        "Isolate One Layer (map_style=None)",
+        ISOLATION_MODES,
+        index=0,
+        key="layer_isolation_mode",
+        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
     )
 
     st.sidebar.markdown("---")
@@ -1987,7 +2020,7 @@ def render_app() -> None:
     else:
         filter_actions.append("- **Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"- **Basemap:** {basemap_style}")
+    filter_actions.append(f"- **Basemap:** {basemap_style} | **Isolation:** {isolation_mode}")
     st.info("**Active Evaluation Settings:**\n\n" + "\n".join(filter_actions))
     st.markdown("---")
 
@@ -1997,7 +2030,7 @@ def render_app() -> None:
     show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
 
-    layers = build_pydeck_layers(
+    all_layers = build_pydeck_layers(
         trans_df=trans_df,
         candidates_df=df,
         chargers_df=chargers_df,
@@ -2006,6 +2039,7 @@ def render_app() -> None:
         show_candidates=show_candidates,
         show_chargers=show_chargers,
     )
+    active_layers = filter_layers_for_isolation(all_layers, isolation_mode)
 
     centroid = active_polygon.centroid
     dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
@@ -2017,15 +2051,23 @@ def render_app() -> None:
         bearing=camera_bearing,
     )
 
-    deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP[DEFAULT_BASEMAP_STYLE]),
-        "layers": layers,
-        "initial_view_state": view_state,
-    }
-    try:
-        r = pdk.Deck(map_provider="carto", tooltip=False, **deck_kwargs)
-    except TypeError:
-        r = pdk.Deck(tooltip=False, **deck_kwargs)
+    if isolation_mode == "All Layers":
+        deck_kwargs: dict[str, Any] = {
+            "map_style": PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP[DEFAULT_BASEMAP_STYLE]),
+            "layers": active_layers,
+            "initial_view_state": view_state,
+        }
+        try:
+            r = pdk.Deck(map_provider="carto", tooltip=False, **deck_kwargs)
+        except TypeError:
+            r = pdk.Deck(tooltip=False, **deck_kwargs)
+    else:
+        r = pdk.Deck(
+            map_style=None,
+            layers=active_layers,
+            initial_view_state=view_state,
+            tooltip=False,
+        )
 
     st.markdown(
         build_map_legend_html(
@@ -2048,7 +2090,8 @@ def render_app() -> None:
     _safe_render_viz_summary(
         "3D National Grid Telemetry Map Summary",
         (
-            f"Balancing authorities: {iso_names_str}. Layer focus: {layer_focus}. Mode: {visual_mode}. "
+            f"Balancing authorities: {iso_names_str}. Layer focus: {layer_focus}. "
+            f"Isolation: {isolation_mode}. Mode: {visual_mode}. "
             f"Displaying {len(df):,} candidate sites ({metric_label}: {metric_val:,}), "
             f"{len(chargers_df):,} active EV hubs, and {len(trans_df):,} transmission corridor segments."
         ),
