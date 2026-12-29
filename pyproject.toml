@@ -33,6 +33,7 @@ select = [
     "RUF",
     "S110",
     "S112",
+    "UP",
 ]
 
 [tool.ruff.format]

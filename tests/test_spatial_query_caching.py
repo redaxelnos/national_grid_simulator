@@ -420,7 +420,7 @@ def test_transmission_transient_error_reuses_cached_sites_on_retry():
 
 
 def test_spatial_cache_has_bounded_ttl_and_max_entries():
-    with open(APP_PATH, "r", encoding="utf-8") as f:
+    with open(APP_PATH, encoding="utf-8") as f:
         source = f.read()
 
     assert "SPATIAL_CACHE_TTL = 3600" in source
