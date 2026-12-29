@@ -2896,18 +2896,23 @@ def render_app() -> None:
     with header_col:
         st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
 
-    csv_payload = export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
-    geojson_payload = (
-        export_shortlist_geojson(ranked_df)
-        if not ranked_df.empty
-        else b'{"type":"FeatureCollection","features":[]}'
-    )
+    def _build_csv_payload() -> bytes:
+        return export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
+
+    def _build_geojson_payload() -> bytes:
+        return (
+            export_shortlist_geojson(ranked_df)
+            if not ranked_df.empty
+            else b'{"type":"FeatureCollection","features":[]}'
+        )
+
     with csv_col:
         st.download_button(
             "⬇️ Export Ranked CSV",
-            data=csv_payload,
+            data=_build_csv_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
+            on_click="ignore",
             disabled=ranked_df.empty,
             use_container_width=True,
             key="national_download_csv",
@@ -2915,9 +2920,10 @@ def render_app() -> None:
     with geojson_col:
         st.download_button(
             "🗺️ Export GeoJSON",
-            data=geojson_payload,
+            data=_build_geojson_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
+            on_click="ignore",
             disabled=ranked_df.empty,
             use_container_width=True,
             key="national_download_geojson",
