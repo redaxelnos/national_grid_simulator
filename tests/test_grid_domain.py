@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import logging
+import socket
 import threading
 import time
 from pathlib import Path
@@ -37,6 +40,8 @@ from grid_domain import (
     get_or_fetch_iso_load,
     get_voltage_color,
     get_voltage_width,
+    probe_eia_region_load,
+    redact_eia_secret,
     resolve_site_iso,
     resolve_site_isos,
     round_distance,
@@ -317,8 +322,9 @@ def test_fetch_loads_partial_outage_falls_back_cleanly():
     """A failing balancing authority falls back to baseline while healthy regions stay live."""
     mock_session = MagicMock()
 
-    def _side_effect(url: str, timeout: int = 10):
-        if "facets[respondent][][]=ERCO" in url:
+    def _side_effect(url: str, params=None, headers=None, timeout: int = 10):
+        param_pairs = list(params.items()) if isinstance(params, dict) else list(params or [])
+        if ("facets[respondent][]", "ERCO") in param_pairs or "ERCO" in url:
             raise requests.Timeout("timed out")
         resp = MagicMock()
         resp.status_code = 200
@@ -341,6 +347,106 @@ def test_fetch_loads_partial_outage_falls_back_cleanly():
         False,
         "Baseline Fallback (ERCO, EIA-930 offline)",
     )
+
+
+def test_fetch_eia_region_load_uses_header_auth_and_redacts_debug_logs():
+    """EIA_API_KEY must be sent via X-Api-Key header and never leak into URLs or DEBUG logs."""
+    marker = "DUMMY_EIA_KEY_MARKER_7F3A9B"
+    buf = io.StringIO()
+    iso_logger = logging.getLogger("grid_domain.iso")
+    prev_level = iso_logger.level
+    iso_logger.setLevel(logging.DEBUG)
+    handler = logging.StreamHandler(buf)
+    iso_logger.addHandler(handler)
+
+    try:
+        # 1. Mocked RequestException containing a URL with api_key=<marker>
+        observed: dict[str, object] = {}
+        mock_session = MagicMock()
+
+        def _failing_get(url: str, *, params=None, headers=None, timeout=10):
+            prepared = requests.Request("GET", url, params=params, headers=headers).prepare()
+            observed["url"] = prepared.url
+            observed["headers"] = dict(prepared.headers)
+            observed["params"] = params
+            raise requests.RequestException(
+                f"Connection failed for https://api.eia.gov/v2/electricity/rto/region-data/data/?api_key={marker}&facets[respondent][]=PJM"
+            )
+
+        mock_session.get.side_effect = _failing_get
+        result = fetch_eia_region_load("PJM", api_key=marker, session=mock_session, timeout=2)
+        assert result == (
+            BASELINE_REGION_LOAD_PCT,
+            False,
+            "Baseline Fallback (PJM, EIA-930 offline)",
+        )
+        assert marker not in str(observed["url"])
+        assert "api_key" not in str(observed["url"]).lower()
+        assert observed["headers"]["X-Api-Key"] == marker
+        assert marker not in buf.getvalue(), "EIA_API_KEY leaked into DEBUG logs"
+        assert "PJM" in buf.getvalue()
+        assert "RequestException" in buf.getvalue()
+
+        # 2. Offline ProxyError via real requests.Session against a closed local port
+        buf.truncate(0)
+        buf.seek(0)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        sess = create_eia_http_session()
+        try:
+            sess.proxies = {"https": f"http://127.0.0.1:{port}"}
+            proxy_result = fetch_eia_region_load("PJM", api_key=marker, session=sess, timeout=2)
+            assert proxy_result == (
+                BASELINE_REGION_LOAD_PCT,
+                False,
+                "Baseline Fallback (PJM, EIA-930 offline)",
+            )
+            assert marker not in buf.getvalue(), "EIA_API_KEY leaked into DEBUG logs"
+        finally:
+            sess.close()
+
+        # 3. probe_eia_region_load redacts marker in returned error diagnostics
+        probe = probe_eia_region_load("PJM", api_key=marker, session=mock_session, retries=0)
+        assert probe["error"] is not None
+        assert marker not in probe["error"]
+        assert "api_key=[REDACTED]" in probe["error"]
+    finally:
+        iso_logger.removeHandler(handler)
+        iso_logger.setLevel(prev_level)
+
+
+def test_fetch_eia_region_load_rejects_unknown_respondent_without_network():
+    """Unknown or injected respondent codes must fall back without issuing HTTP requests."""
+    mock_session = MagicMock()
+    for bad_respondent in ("PJM&api_key=evil", "INVALID_ISO", "", "   "):
+        load_pct, is_live, label = fetch_eia_region_load(
+            bad_respondent, api_key="TEST_KEY", session=mock_session
+        )
+        assert load_pct == BASELINE_REGION_LOAD_PCT
+        assert is_live is False
+        assert UNMAPPED_ISO_NAME in label
+    mock_session.get.assert_not_called()
+
+
+def test_redact_eia_secret_scrubs_query_param_and_exact_secret():
+    marker = "SECRET+KEY/123"
+    text = f"GET https://api.eia.gov/v2/?api_key=other_key&foo=1 error with {marker} and SECRET%2BKEY%2F123"
+    redacted = redact_eia_secret(text, marker)
+    assert "other_key" not in redacted
+    assert marker not in redacted
+    assert "SECRET%2BKEY%2F123" not in redacted
+    assert "api_key=[REDACTED]" in redacted
+
+
+def test_simulator_centralizes_eia_requests_in_grid_domain():
+    """national_grid_simulator.py must have one fetch_real_time_grid_load and no direct EIA HTTP URLs."""
+    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    assert source.count("def fetch_real_time_grid_load(") == 1
+    assert "api.eia.gov" not in source
+    assert "probe_eia_region_load(" in source
 
 
 def test_create_eia_http_session_configures_pooled_adapters():
