@@ -410,7 +410,7 @@ def inject_a11y_styles(theme: str = "dark") -> None:
 def build_summary_html(
     title: str,
     summary_text: str,
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> str:
     """Build semantic HTML for a visualization text summary (WCAG 1.1.1 G95/G74)."""
     aria_label = html.escape(region_label or title)
@@ -427,7 +427,7 @@ def build_summary_html(
 def render_viz_summary(
     title: str,
     summary_text: str,
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
     st.markdown(
@@ -438,11 +438,11 @@ def render_viz_summary(
 def build_accessible_table_html(
     df: pd.DataFrame,
     caption: str,
-    columns: Sequence[str] | None = None,
-    column_labels: Mapping[str, str] | None = None,
-    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    columns: Optional[Sequence[str]] = None,
+    column_labels: Optional[Mapping[str, str]] = None,
+    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
     empty_message: str = "No records match the current filters.",
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> str:
     """Build a semantic HTML <table> with caption and <th scope='col'> headers (WCAG 1.1.1 G92)."""
     aria_label = html.escape(region_label or caption)
@@ -492,13 +492,13 @@ def build_accessible_table_html(
 def render_accessible_table(
     df: pd.DataFrame,
     caption: str,
-    columns: Sequence[str] | None = None,
-    column_labels: Mapping[str, str] | None = None,
-    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    columns: Optional[Sequence[str]] = None,
+    column_labels: Optional[Mapping[str, str]] = None,
+    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
     page_size: int = 15,
     key_prefix: str = "a11y_table",
     empty_message: str = "No records match the current filters.",
-    region_label: str | None = None,
+    region_label: Optional[str] = None,
 ) -> None:
     """Render a paginated semantic HTML data table beneath a visualization."""
     total_rows = 0 if df is None else len(df)
