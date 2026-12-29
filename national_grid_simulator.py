@@ -225,8 +225,27 @@ except ImportError:
 
 try:
     import ui_theme as _ui_theme
+    from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 except ImportError:
     _ui_theme = None
+    DEFAULT_BASEMAP_STYLE = "Dark Matter"
+
+    def get_basemap_palette(_basemap_style: str = DEFAULT_BASEMAP_STYLE) -> dict[str, Any]:
+        return {
+            "critical_rgba": [255, 107, 158, 255],
+            "moderate_rgba": [245, 166, 35, 245],
+            "prime_rgba": [86, 180, 233, 235],
+            "hub_rgba": list(HUB_CORE_RGBA),
+            "hub_halo_rgba": list(HUB_HALO_RGBA),
+            "arc_critical_rgba": [255, 107, 158, 210],
+            "arc_moderate_rgba": [245, 166, 35, 205],
+            "arc_prime_rgba": [86, 180, 233, 200],
+            "arc_target_rgba": list(ARC_TARGET_RGBA),
+            "voltage_high_rgba": [255, 107, 158, 240],
+            "voltage_mid_rgba": [245, 166, 35, 235],
+            "voltage_low_rgba": [86, 180, 233, 230],
+        }
+
 
 warnings.filterwarnings(
     "ignore",
@@ -664,7 +683,7 @@ def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any]:
     style = {
         "backgroundColor": "rgba(13, 17, 23, 0.96)",
         "color": "#f0f6fc",
-        "border": "1px solid #30363d",
+        "border": "1px solid #6e7681",
         "borderRadius": "6px",
         "fontSize": "0.8125rem",
     }
@@ -836,12 +855,13 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
     )
 
 
-def get_voltage_color(v: float) -> list[int]:
+def get_voltage_color(v: float, basemap_style: str = DEFAULT_BASEMAP_STYLE) -> list[int]:
+    palette = get_basemap_palette(basemap_style)
     if v >= 500:
-        return [255, 107, 158, 195]
+        return list(palette["voltage_high_rgba"])
     if v >= 230:
-        return [245, 166, 35, 185]
-    return [86, 180, 233, 175]
+        return list(palette["voltage_mid_rgba"])
+    return list(palette["voltage_low_rgba"])
 
 
 def get_voltage_width(v: float) -> float:
@@ -1271,6 +1291,7 @@ def enrich_candidate_sites(
     j40_filter: bool = False,
     tract_table_available: bool = False,
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
     metric_label = KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES
     tract_warnings: list[str] = []
@@ -1328,6 +1349,7 @@ def enrich_candidate_sites(
     if enriched.empty:
         return enriched, iso_loads, metric_label, 0, tract_warnings
 
+    palette = get_basemap_palette(basemap_style)
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
         stress_tiers = classify_stress_tiers(
@@ -1336,19 +1358,53 @@ def enrich_candidate_sites(
         )
         enriched["status"] = stress_tiers["status"].to_numpy()
         enriched["insight"] = stress_tiers["insight"].to_numpy()
-        enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
-        enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
+        if basemap_style == DEFAULT_BASEMAP_STYLE:
+            enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
+            enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
+        else:
+            stress_vals = enriched["real_grid_stress"].to_numpy()
+            crit_mask = stress_vals >= STRESS_CRITICAL_THRESHOLD
+            mod_mask = (stress_vals >= STRESS_MODERATE_THRESHOLD) & ~crit_mask
+            enriched["pillar_color"] = [
+                list(palette["critical_rgba"])
+                if c
+                else (list(palette["moderate_rgba"]) if m else list(palette["prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
+            enriched["arc_color"] = [
+                list(palette["arc_critical_rgba"])
+                if c
+                else (list(palette["arc_moderate_rgba"]) if m else list(palette["arc_prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
         enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
         distance_tiers = classify_distance_tiers(enriched["dist_miles"])
         enriched["status"] = distance_tiers["status"].to_numpy()
         enriched["insight"] = distance_tiers["insight"].to_numpy()
-        enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
-        enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        if basemap_style == DEFAULT_BASEMAP_STYLE:
+            enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
+            enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        else:
+            dist_vals = enriched["dist_miles"].to_numpy()
+            crit_mask = dist_vals >= DISTANCE_DESERT_THRESHOLD
+            mod_mask = (dist_vals >= 1.0) & ~crit_mask
+            enriched["pillar_color"] = [
+                list(palette["critical_rgba"])
+                if c
+                else (list(palette["moderate_rgba"]) if m else list(palette["prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
+            enriched["arc_color"] = [
+                list(palette["arc_critical_rgba"])
+                if c
+                else (list(palette["arc_moderate_rgba"]) if m else list(palette["arc_prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
         metric_val = int((enriched["dist_miles"] >= DISTANCE_DESERT_THRESHOLD).sum())
 
-    enriched["arc_target_color"] = [list(ARC_TARGET_RGBA)] * len(enriched)
+    enriched["arc_target_color"] = [list(palette["arc_target_rgba"])] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
     return enriched, iso_loads, metric_label, metric_val, tract_warnings
 
@@ -1357,6 +1413,7 @@ def enrich_active_chargers(
     chargers_df: pd.DataFrame,
     iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> pd.DataFrame:
     if chargers_df is None or chargers_df.empty:
         return pd.DataFrame()
@@ -1403,8 +1460,9 @@ def enrich_active_chargers(
     out["trans_dist_miles_str"] = format_distance(0.0)
     out["stress_display"] = "Active Hub"
     out["insight"] = "Active fast-charging hub serving as a regional anchor station."
-    out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
-    out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
+    palette = get_basemap_palette(basemap_style)
+    out["color_core"] = [list(palette["hub_rgba"])] * len(out)
+    out["color_halo"] = [list(palette["hub_halo_rgba"])] * len(out)
     return out
 
 
@@ -1506,6 +1564,7 @@ def _enrich_candidate_sites_cached(
     tract_table_available: bool,
     iso_loads_key: tuple[tuple[str, float, bool, str], ...],
     _df: pd.DataFrame,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
     preloaded = _iso_loads_from_key(iso_loads_key)
 
@@ -1520,6 +1579,7 @@ def _enrich_candidate_sites_cached(
         j40_filter=j40_filter,
         tract_table_available=tract_table_available,
         load_fetcher=_snapshot_fetcher,
+        basemap_style=basemap_style,
     )
 
 
@@ -1534,6 +1594,7 @@ def _enrich_active_chargers_cached(
     chg_cap: int,
     iso_loads_key: tuple[tuple[str, float, bool, str], ...],
     _chargers_df: pd.DataFrame,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> pd.DataFrame:
     preloaded = _iso_loads_from_key(iso_loads_key)
 
@@ -1546,6 +1607,7 @@ def _enrich_active_chargers_cached(
         chargers_df=_chargers_df,
         iso_loads=preloaded,
         load_fetcher=_snapshot_fetcher,
+        basemap_style=basemap_style,
     )
 
 
@@ -2453,10 +2515,6 @@ def render_app() -> None:
     st.markdown(
         """
         <style>
-            :root, .stApp, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
-                color-scheme: dark;
-            }
-            .stApp { background-color: #0d1117; color: #c9d1d9; }
             [data-testid="stDeckGlJsonChart"],
             [data-testid="stDeckGlJsonChart"] iframe,
             iframe[title="streamlit_folium.st_folium"],
@@ -2467,19 +2525,6 @@ def render_app() -> None:
                 mix-blend-mode: normal !important;
                 background-color: #ffffff !important;
             }
-            div[data-testid="stMetricValue"],
-            div[data-testid="stMetricValue"] > div {
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-                font-variant-numeric: tabular-nums;
-                font-size: 1.75rem;
-                color: #f0f6fc;
-            }
-            div[data-testid="stMetricLabel"] {
-                font-size: 0.875rem;
-                text-transform: uppercase;
-                letter-spacing: 0.05rem;
-                color: #8b949e;
-            }
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
                 color: #ff7b72;
@@ -2488,18 +2533,6 @@ def render_app() -> None:
                 border-left: 3px solid #f5a623;
                 padding-left: 0.75rem;
             }
-            hr { border-color: #30363d; margin: 0.5rem 0; }
-            .iso-badge {
-                background-color: #1f2937;
-                color: #c9d1d9;
-                padding: 0.25rem 0.625rem;
-                border-radius: 0.25rem;
-                font-size: 0.875rem;
-                line-height: 1.4;
-                border: 1px solid #30363d;
-                display: inline-block;
-                margin: 0.125rem;
-            }
             .iso-badge code {
                 font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
                 font-size: 0.8125rem;
@@ -2507,28 +2540,6 @@ def render_app() -> None:
                 background-color: rgba(88, 166, 255, 0.14);
                 padding: 0.0625rem 0.3125rem;
                 border-radius: 0.1875rem;
-            }
-            .fallback-badge {
-                background-color: #3b2e13;
-                color: #f5c542;
-                padding: 0.25rem 0.6rem;
-                border-radius: 0.25rem;
-                font-size: 0.8125rem;
-                border: 1px solid #d29922;
-                display: inline-block;
-                margin: 0.2rem 0;
-                font-weight: 600;
-            }
-            .live-badge {
-                background-color: #133124;
-                color: #3fb950;
-                padding: 0.25rem 0.6rem;
-                border-radius: 0.25rem;
-                font-size: 0.8125rem;
-                border: 1px solid #2ea043;
-                display: inline-block;
-                margin: 0.2rem 0;
-                font-weight: 600;
             }
         </style>
         """,
@@ -2833,7 +2844,7 @@ def render_app() -> None:
     )
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Positron", "Voyager", "Dark Matter"],
+        ["Dark Matter", "Voyager", "Positron"],
         index=0,
         key="basemap_style_selector",
     )
@@ -3087,7 +3098,18 @@ def render_app() -> None:
                 cached_trans_df, trans_trunc = fetch_transmission_lines(
                     polygon_str, transmission_cap=trans_cap
                 )
-                trans_df = cached_trans_df
+                if (
+                    not cached_trans_df.empty
+                    and "voltage" in cached_trans_df.columns
+                    and basemap_style != DEFAULT_BASEMAP_STYLE
+                ):
+                    trans_df = cached_trans_df.assign(
+                        color=cached_trans_df["voltage"].apply(
+                            lambda v: get_voltage_color(v, basemap_style)
+                        )
+                    )
+                else:
+                    trans_df = cached_trans_df
                 truncated_layers.extend(trans_trunc)
             else:
                 trans_df = pd.DataFrame()
@@ -3177,6 +3199,7 @@ def render_app() -> None:
         j40_filter,
         tract_table_available,
         iso_loads_key,
+        basemap_style,
     )
 
     df, _iso_loads, metric_label, metric_val, tract_warnings = _enrich_candidate_sites_cached(
@@ -3188,6 +3211,7 @@ def render_app() -> None:
         tract_table_available,
         iso_loads_key,
         df,
+        basemap_style=basemap_style,
     )
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
@@ -3214,6 +3238,7 @@ def render_app() -> None:
         chg_cap,
         iso_loads_key,
         chargers_df,
+        basemap_style=basemap_style,
     )
 
     if not df.empty:
@@ -3443,13 +3468,11 @@ def render_app() -> None:
         bearing=camera_bearing,
     )
 
-    tooltip = build_deck_tooltip(effective_render_mode)
-
     r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, "light"),
+        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP[DEFAULT_BASEMAP_STYLE]),
         layers=layers,
         initial_view_state=view_state,
-        tooltip=tooltip,
+        tooltip=False,
     )
 
     st.markdown(
@@ -3460,6 +3483,7 @@ def render_app() -> None:
             show_chargers=show_chargers,
             show_transmission=show_transmission,
             render_mode=effective_render_mode,
+            basemap_style=basemap_style,
             pinned_count=len(comparison_basket),
         ),
         unsafe_allow_html=True,

@@ -6,9 +6,14 @@ import re
 import tomllib
 from pathlib import Path
 
+from a11y_helpers import get_a11y_css
+from grid_domain.legends import build_map_legend_html, get_voltage_color
 from ui_theme import (
+    BASEMAP_PALETTES,
+    DEFAULT_BASEMAP_STYLE,
     THEME_TOKENS,
     get_accessible_css,
+    get_basemap_palette,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -43,7 +48,10 @@ def test_streamlit_config_preserves_server_and_declares_dark_theme() -> None:
     assert theme.get("backgroundColor") == "#0d1117"
     assert theme.get("secondaryBackgroundColor") == "#161b22"
     assert theme.get("textColor") == "#c9d1d9"
-    assert theme.get("primaryColor") == "#58a6ff"
+    assert theme.get("primaryColor") == "#1f6feb"
+    assert _contrast_ratio(theme["primaryColor"], "#ffffff") >= 3.0
+    assert _contrast_ratio(theme["primaryColor"], theme["backgroundColor"]) >= 3.0
+    assert _contrast_ratio(theme["primaryColor"], theme["secondaryBackgroundColor"]) >= 3.0
 
 
 def test_theme_tokens_meet_wcag_aa_contrast() -> None:
@@ -67,6 +75,52 @@ def test_theme_tokens_meet_wcag_aa_contrast() -> None:
         ratio = _contrast_ratio(fg, bg)
         assert ratio >= 4.5, f"Contrast {fg} on {bg} is {ratio:.2f}:1 (< 4.5:1 WCAG AA)"
 
+    non_text_pairs = [
+        (THEME_TOKENS["border_subtle"], THEME_TOKENS["bg_primary"]),
+        (THEME_TOKENS["border_subtle"], THEME_TOKENS["bg_secondary"]),
+        (THEME_TOKENS["focus_ring_light"], "#ffffff"),
+        ("#6c757d", "#f8f9fa"),
+        ("#6c757d", "#ffffff"),
+    ]
+    for fg, bg in non_text_pairs:
+        ratio = _contrast_ratio(fg, bg)
+        assert ratio >= 3.0, f"Non-text contrast {fg} on {bg} is {ratio:.2f}:1 (< 3.0:1 SC 1.4.11)"
+
+
+def test_basemap_palettes_switch_and_meet_non_text_contrast() -> None:
+    assert DEFAULT_BASEMAP_STYLE == "Dark Matter"
+    dark = get_basemap_palette("Dark Matter")
+    voyager = get_basemap_palette("Voyager")
+    positron = get_basemap_palette("Positron")
+
+    assert dark["critical_hex"] == "#FF6B9E"
+    assert voyager["critical_hex"] == "#B0003A"
+    assert positron["critical_hex"] == "#B0003A"
+    assert get_voltage_color(500, "Dark Matter") != get_voltage_color(500, "Voyager")
+
+    for style_name, palette in BASEMAP_PALETTES.items():
+        surface = str(palette["surface_hex"])
+        for key in ("critical_hex", "moderate_hex", "prime_hex", "hub_hex", "warn_hex", "cyan_hex"):
+            ratio = _contrast_ratio(str(palette[key]), surface)
+            assert ratio >= 3.0, (
+                f"{style_name} {key}={palette[key]} on {surface} is {ratio:.2f}:1 (< 3.0:1)"
+            )
+
+    legend_voyager = build_map_legend_html(is_stress_mode=True, basemap_style="Voyager")
+    assert "#B0003A" in legend_voyager
+    assert "#6e7681" in legend_voyager
+
+
+def test_a11y_css_borders_and_focus_rings_meet_sc_1411() -> None:
+    dark_css = get_a11y_css(theme="dark")
+    light_css = get_a11y_css(theme="light")
+    assert "#30363d" not in dark_css
+    assert "#6e7681" in dark_css
+    assert "box-shadow: 0 0 0 2px #0d1117, 0 0 0 4px #58a6ff" in dark_css
+    assert "#d1d5db" not in light_css
+    assert "#6c757d" in light_css
+    assert "#1f6feb" in light_css
+
 
 def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
     css = get_accessible_css(include_iso_badge=True)
@@ -82,11 +136,16 @@ def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
     assert ":focus-visible" in css
     assert "--grid-focus-ring" in css
     assert "--grid-focus-offset" in css
+    assert "--grid-focus-ring-light" in css
 
 
 def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> None:
     src = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
     assert ".stApp" not in src
+    assert "#30363d" not in src
     assert not re.search(r"font-size\s*:\s*\d+(?:\.\d+)?px", src, re.IGNORECASE)
     assert not re.search(r"fontSize[\"']\s*:\s*[\"']\d+(?:\.\d+)?px", src, re.IGNORECASE)
     assert "inject_accessible_theme" in src
+    assert '["Dark Matter", "Voyager", "Positron"]' in src
+    assert "tooltip=False" in src
+    assert 'tooltip={"html"' not in src
