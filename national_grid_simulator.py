@@ -189,7 +189,10 @@ FULL_ISO_CANDIDATE_CAP = 50000
 FULL_ISO_CHARGER_CAP = 50000
 FULL_ISO_TRANSMISSION_CAP = 25000
 MAX_HALO_CHARGERS = 1500
-MAX_SAFE_ARCS = 5000
+MAX_SAFE_ARCS = 12000
+MAX_FORCED_ARCS = 5000
+DEFAULT_TOP_N_ARCS = 1000
+MAX_ARC_SPAN_MILES = 150.0
 LOD_CANDIDATE_RENDER_CAP = 4500
 LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
@@ -197,10 +200,10 @@ SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
 
 RENDER_MODES = [
+    "Bucketed LOD Columns (Fastest)",
+    "Uncapped Scatter / Columns (All Points)",
     "HexagonLayer (All Points)",
     "HeatmapLayer (All Points)",
-    "Uncapped Scatter / Columns (All Points)",
-    "Bucketed LOD Columns (Fastest)",
 ]
 
 DEFAULT_MAP_CENTER = [39.8283, -98.5795]
@@ -1404,7 +1407,11 @@ def _build_all_points_density_df(
 ) -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
     if show_candidates and candidates_df is not None and not candidates_df.empty:
-        weight_col = "real_grid_stress" if (is_stress_mode and "real_grid_stress" in candidates_df.columns) else "dist_miles"
+        weight_col = (
+            "real_grid_stress"
+            if (is_stress_mode and "real_grid_stress" in candidates_df.columns)
+            else "dist_miles"
+        )
         c_df = pd.DataFrame(
             {
                 "lon": candidates_df["source_lon"].astype(float),
@@ -1429,6 +1436,100 @@ def _build_all_points_density_df(
     return pd.concat(frames, ignore_index=True)
 
 
+def _filter_valid_arc_endpoints(df: pd.DataFrame, max_span_miles: float = MAX_ARC_SPAN_MILES) -> pd.DataFrame:
+    required = {"source_lon", "source_lat", "target_lon", "target_lat"}
+    if df is None or df.empty or not required.issubset(df.columns):
+        return pd.DataFrame()
+
+    s_lon = pd.to_numeric(df["source_lon"], errors="coerce")
+    s_lat = pd.to_numeric(df["source_lat"], errors="coerce")
+    t_lon = pd.to_numeric(df["target_lon"], errors="coerce")
+    t_lat = pd.to_numeric(df["target_lat"], errors="coerce")
+
+    valid_mask = (
+        np.isfinite(s_lon)
+        & np.isfinite(s_lat)
+        & np.isfinite(t_lon)
+        & np.isfinite(t_lat)
+        & ((s_lon != 0.0) | (s_lat != 0.0))
+        & ((t_lon != 0.0) | (t_lat != 0.0))
+        & ((s_lon - t_lon).abs() + (s_lat - t_lat).abs() > 1e-4)
+    )
+    if "dist_miles" in df.columns:
+        dist = pd.to_numeric(df["dist_miles"], errors="coerce")
+        valid_mask = valid_mask & dist.notna() & (dist <= max_span_miles)
+
+    return df.loc[valid_mask].copy()
+
+
+def _append_guarded_arc_layer(
+    layers: list[pdk.Layer],
+    candidates_df: pd.DataFrame,
+    show_arcs: bool,
+    show_candidates: bool,
+    force_arcs: bool,
+    lod_notes: dict[str, Any],
+    top_n_arcs: int = DEFAULT_TOP_N_ARCS,
+    is_stress_mode: bool = True,
+) -> None:
+    if not (show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty):
+        return
+    required = {"source_lon", "source_lat", "target_lon", "target_lat", "arc_color", "arc_target_color"}
+    if not required.issubset(candidates_df.columns):
+        return
+
+    if len(candidates_df) > MAX_SAFE_ARCS and not force_arcs:
+        lod_notes["arcs_guarded"] = True
+        return
+
+    arc_df = _filter_valid_arc_endpoints(candidates_df)
+    if arc_df.empty:
+        return
+
+    sort_col = (
+        "suitability_score"
+        if "suitability_score" in arc_df.columns
+        else ("real_grid_stress" if is_stress_mode else "dist_miles")
+    )
+
+    arc_df = arc_df.sort_values(sort_col, ascending=False).copy()
+    cap = min(max(1, int(top_n_arcs)), MAX_FORCED_ARCS) if force_arcs else max(1, int(top_n_arcs))
+    if len(arc_df) > cap:
+        arc_df = arc_df.iloc[:cap].copy()
+        lod_notes["arcs_sampled"] = len(arc_df)
+
+    scores = pd.to_numeric(arc_df[sort_col], errors="coerce").fillna(0.0)
+    s_min, s_max = float(scores.min()), float(scores.max())
+    norm = (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
+
+    arc_df["arc_width"] = (1.1 + norm * 3.9).round(2)
+    arc_df["arc_height"] = (0.35 + norm * 0.90).round(2)
+    arc_df["arc_color"] = [
+        [c[0], c[1], c[2], int(70 + n * 145)] if isinstance(c, (list, tuple)) and len(c) >= 3 else [255, 107, 158, 180]
+        for c, n in zip(arc_df["arc_color"], norm, strict=True)
+    ]
+
+    layers.append(
+        pdk.Layer(
+            "ArcLayer",
+            id="charger_distance_arcs",
+            data=arc_df,
+            get_source_position=["source_lon", "source_lat"],
+            get_target_position=["target_lon", "target_lat"],
+            get_source_color="arc_color",
+            get_target_color="arc_target_color",
+            get_width="arc_width",
+            width_min_pixels=1,
+            width_max_pixels=5,
+            get_height="arc_height",
+            get_tilt=12,
+            pickable=False,
+            auto_highlight=False,
+        )
+    )
+    lod_notes["arcs_rendered"] = len(arc_df)
+
+
 def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -1440,6 +1541,9 @@ def build_viewport_deck_layers(
     zoom: float,
     render_mode: str,
     is_stress_mode: bool,
+    hex_radius_m: int = 1800,
+    hex_elevation_scale: float = 8.0,
+    top_n_arcs: int = DEFAULT_TOP_N_ARCS,
     uncapped_all_points: bool = False,
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
@@ -1449,6 +1553,8 @@ def build_viewport_deck_layers(
         "candidates_rendered": 0,
         "chargers_rendered": 0,
         "transmission_rendered": 0,
+        "arcs_rendered": 0,
+        "arcs_sampled": 0,
         "bucketed": False,
         "arcs_guarded": False,
         "halos_guarded": False,
@@ -1494,6 +1600,7 @@ def build_viewport_deck_layers(
 
         if not density_df.empty:
             if render_mode == "HexagonLayer (All Points)":
+                zoom_radius = hex_radius_m if zoom < 7 else max(350, int(hex_radius_m * 0.45))
                 layers.append(
                     pdk.Layer(
                         "HexagonLayer",
@@ -1502,11 +1609,11 @@ def build_viewport_deck_layers(
                         get_position=["lon", "lat"],
                         get_elevation_weight="weight",
                         get_color_weight="weight",
-                        elevation_scale=25,
-                        elevation_range=[0, 3000],
+                        elevation_scale=hex_elevation_scale,
+                        elevation_range=[0, 1200],
                         extruded=True,
-                        radius=6000 if zoom < 7 else 2000,
-                        coverage=0.88,
+                        radius=zoom_radius,
+                        coverage=0.78,
                         pickable=True,
                         auto_highlight=True,
                     )
@@ -1519,15 +1626,26 @@ def build_viewport_deck_layers(
                         data=density_df,
                         get_position=["lon", "lat"],
                         get_weight="weight",
-                        radius_pixels=28,
-                        intensity=1.2,
+                        radius_pixels=22,
+                        intensity=1.1,
                         threshold=0.05,
-                        opacity=0.85,
+                        opacity=0.82,
                     )
                 )
+
+        _append_guarded_arc_layer(
+            layers=layers,
+            candidates_df=candidates_df,
+            show_arcs=show_arcs,
+            show_candidates=show_candidates,
+            force_arcs=force_arcs,
+            lod_notes=lod_notes,
+            top_n_arcs=top_n_arcs,
+            is_stress_mode=is_stress_mode,
+        )
         return layers, lod_notes
 
-    # Point/Column views (either uncapped all points or bucketed LOD)
+    # Point/Column views (bucketed LOD default or uncapped all points)
     if uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)":
         cand_render = candidates_df
         charger_render = chargers_df
@@ -1550,30 +1668,16 @@ def build_viewport_deck_layers(
         )
         lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
 
-    # Safe ArcLayer guard above MAX_SAFE_ARCS unless explicitly overridden
-    if show_arcs and show_candidates and cand_render is not None and not cand_render.empty:
-        if len(cand_render) > MAX_SAFE_ARCS and not force_arcs:
-            lod_notes["arcs_guarded"] = True
-        else:
-            arc_df = cand_render.copy()
-            if "arc_color" in arc_df.columns:
-                arc_df["arc_color"] = arc_df["arc_color"].apply(
-                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                )
-            layers.append(
-                pdk.Layer(
-                    "ArcLayer",
-                    id="charger_distance_arcs",
-                    data=arc_df,
-                    get_source_position=["source_lon", "source_lat"],
-                    get_target_position=["target_lon", "target_lat"],
-                    get_source_color="arc_color",
-                    get_target_color="arc_target_color",
-                    get_width=1.5,
-                    get_tilt=10,
-                    pickable=False,
-                )
-            )
+    _append_guarded_arc_layer(
+        layers=layers,
+        candidates_df=cand_render,
+        show_arcs=show_arcs,
+        show_candidates=show_candidates,
+        force_arcs=force_arcs,
+        lod_notes=lod_notes,
+        top_n_arcs=top_n_arcs,
+        is_stress_mode=is_stress_mode,
+    )
 
     if show_candidates and cand_render is not None and not cand_render.empty:
         lod_notes["candidates_rendered"] = len(cand_render)
@@ -1588,8 +1692,8 @@ def build_viewport_deck_layers(
                     get_fill_color="pillar_color",
                     radius_units="meters",
                     get_radius=180,
-                    radius_min_pixels=2,
-                    radius_max_pixels=5,
+                    radius_min_pixels=4,
+                    radius_max_pixels=9,
                     pickable=True,
                     auto_highlight=False,
                 )
@@ -1605,8 +1709,8 @@ def build_viewport_deck_layers(
                     elevation_scale=1,
                     radius=45,
                     radius_scale=1,
-                    radius_min_pixels=3,
-                    radius_max_pixels=10,
+                    radius_min_pixels=4,
+                    radius_max_pixels=12,
                     disk_resolution=12,
                     get_fill_color="pillar_color",
                     extruded=True,
@@ -1619,16 +1723,18 @@ def build_viewport_deck_layers(
         lod_notes["chargers_rendered"] = len(charger_render)
         core_df = charger_render.copy()
         if "color_core" in core_df.columns:
-            core_df["color_core"] = core_df["color_core"].apply(
-                lambda c: [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-            )
+            core_df["color_core"] = [
+                [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                for c in core_df["color_core"]
+            ]
 
         if len(core_df) <= MAX_HALO_CHARGERS:
             halo_df = charger_render.copy()
             if "color_halo" in halo_df.columns:
-                halo_df["color_halo"] = halo_df["color_halo"].apply(
-                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                )
+                halo_df["color_halo"] = [
+                    [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                    for c in halo_df["color_halo"]
+                ]
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
@@ -1642,8 +1748,8 @@ def build_viewport_deck_layers(
                     line_width_units="pixels",
                     radius_units="meters",
                     get_radius=350,
-                    radius_min_pixels=4,
-                    radius_max_pixels=6,
+                    radius_min_pixels=5,
+                    radius_max_pixels=11,
                     pickable=False,
                 )
             )
@@ -1660,8 +1766,8 @@ def build_viewport_deck_layers(
                 get_fill_color="color_core",
                 radius_units="meters",
                 get_radius=140,
-                radius_min_pixels=2,
-                radius_max_pixels=4,
+                radius_min_pixels=5,
+                radius_max_pixels=10,
                 pickable=True,
                 auto_highlight=False,
             )
@@ -1678,6 +1784,8 @@ def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str 
         return sel_objects["candidate_sites"][0], "candidate"
     if sel_objects.get("charger_core"):
         return sel_objects["charger_core"][0], "charger"
+    if sel_objects.get("all_points_hexagon"):
+        return sel_objects["all_points_hexagon"][0], "hexagon"
     return None, None
 
 
@@ -1869,12 +1977,34 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
-    render_heading("Full-Dataset Map Rendering", level=2, emoji="🌐", sidebar=True)
+    render_heading("Map Rendering Mode", level=2, emoji="🌐", sidebar=True)
     render_mode = st.sidebar.radio(
-        "Density / Point Mode",
+        "Layer Mode",
         RENDER_MODES,
         index=0,
-        help="HexagonLayer and HeatmapLayer display all 22,710+ points with zero rows dropped.",
+        help="Bucketed LOD Columns preserves 3D gas station pillars, active hub markers, and impact arcs on load.",
+    )
+    hex_radius_m = st.sidebar.slider(
+        "Hexagon Bin Radius (m)",
+        min_value=350,
+        max_value=5000,
+        value=1800,
+        step=150,
+    )
+    hex_elevation_scale = st.sidebar.slider(
+        "Hexagon Elevation Scale",
+        min_value=1.0,
+        max_value=25.0,
+        value=8.0,
+        step=1.0,
+    )
+    top_n_arcs = st.sidebar.slider(
+        "Top-N Impact Arcs",
+        min_value=50,
+        max_value=MAX_FORCED_ARCS,
+        value=DEFAULT_TOP_N_ARCS,
+        step=100,
+        help="Draws the highest-priority corridors first (up to feasible WebGL cap of 5,000).",
     )
     uncapped_all_points = st.sidebar.checkbox(
         "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
@@ -1882,9 +2012,9 @@ def render_app() -> None:
         help="Pass every candidate site and hub directly to WebGL without bucketing.",
     )
     force_arcs = st.sidebar.checkbox(
-        "Force Arcs Above 5,000 Candidates",
+        f"Force Arcs Above {MAX_SAFE_ARCS:,} Candidates",
         value=False,
-        help="Overrides the safe ArcLayer guard when rendering uncapped ISO views.",
+        help=f"Overrides the safe ArcLayer guard up to {MAX_FORCED_ARCS:,} top-impact arcs.",
     )
 
     st.sidebar.markdown("---")
@@ -1965,9 +2095,9 @@ def render_app() -> None:
             methodology_blocks.extend(f"* {b}" for b in bullets)
         methodology_blocks.extend(
             [
-                "**Full-Dataset WebGL Modes**",
-                "* `HexagonLayer (All Points)` and `HeatmapLayer (All Points)` aggregate every fetched candidate site and EV hub without dropping rows.",
-                "* Safe guards automatically disable `ArcLayer` above 5,000 candidates and `charger_halo` above 1,500 hubs unless overridden.",
+                "**EV Desert Pillars, Hubs & Impact Arcs**",
+                "* Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
+                f"* Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
             ]
         )
         st.markdown("\n\n".join(methodology_blocks))
@@ -2261,7 +2391,7 @@ def render_app() -> None:
     )
     st.markdown("---")
     # ---------------------------------------------------------
-    # PyDeck 3D Visualization Layer (All-Points Density or Uncapped/LOD)
+    # PyDeck 3D Visualization Layer (Bucketed LOD Default)
     # ---------------------------------------------------------
     show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
@@ -2269,6 +2399,8 @@ def render_app() -> None:
     centroid = active_polygon.centroid
     dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
     focus_point = st.session_state.get("lod_focus_point")
+    effective_zoom = 10.5 if focus_point else dynamic_zoom
+    effective_render_mode = render_mode
 
     layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
@@ -2278,9 +2410,12 @@ def render_app() -> None:
         show_arcs=show_arcs,
         show_candidates=show_candidates,
         show_chargers=show_chargers,
-        zoom=dynamic_zoom,
-        render_mode=render_mode,
+        zoom=effective_zoom,
+        render_mode=effective_render_mode,
         is_stress_mode=is_stress_mode,
+        hex_radius_m=hex_radius_m,
+        hex_elevation_scale=hex_elevation_scale,
+        top_n_arcs=top_n_arcs,
         uncapped_all_points=uncapped_all_points,
         force_arcs=force_arcs,
         focus_point=focus_point,
@@ -2289,14 +2424,16 @@ def render_app() -> None:
     guard_bits: list[str] = []
     if lod_notes["arcs_guarded"]:
         guard_bits.append(f"ArcLayer auto-guarded above {MAX_SAFE_ARCS:,} candidates")
+    elif lod_notes["arcs_sampled"]:
+        guard_bits.append(f"ArcLayer showing top {lod_notes['arcs_sampled']:,} impact arcs")
     if lod_notes["halos_guarded"]:
         guard_bits.append(f"halos auto-guarded above {MAX_HALO_CHARGERS:,} hubs")
     guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
 
-    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+    if effective_render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
         st.caption(
-            f"{render_mode}: aggregating all {lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
-            f"({lod_notes['candidates_rendered']:,} candidates + {lod_notes['chargers_rendered']:,} hubs) with zero rows dropped."
+            f"{effective_render_mode}: aggregating all {lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
+            f"({lod_notes['candidates_rendered']:,} candidates + {lod_notes['chargers_rendered']:,} hubs) with zero rows dropped{guard_suffix}."
         )
     elif lod_notes["bucketed"]:
         st.caption(
@@ -2313,7 +2450,7 @@ def render_app() -> None:
         key_prefix="national_pydeck_view",
         default_lat=float(focus_point[0] if focus_point else centroid.y),
         default_lon=float(focus_point[1] if focus_point else centroid.x),
-        default_zoom=float(10.5 if focus_point else dynamic_zoom),
+        default_zoom=float(effective_zoom),
         context_key=f"{polygon_str}:{focus_point}",
         label="3D Map Navigation Controls (Keyboard & Single-Pointer)",
     )
@@ -2325,16 +2462,32 @@ def render_app() -> None:
         bearing=camera_bearing,
     )
 
-    tooltip = {
-        "html": build_tooltip_html(include_iso_telemetry=True),
-        "style": {
-            "backgroundColor": "rgba(13, 17, 23, 0.96)",
-            "color": "#f0f6fc",
-            "border": "1px solid #30363d",
-            "borderRadius": "6px",
-            "fontSize": "0.8125rem",
-        },
-    }
+    if effective_render_mode == "HexagonLayer (All Points)" and not lod_notes["arcs_rendered"]:
+        tooltip = {
+            "html": (
+                "<b>Aggregated Density Bin</b><br/>"
+                "Elevation Value: {elevationValue}<br/>"
+                "Color Value: {colorValue}"
+            ),
+            "style": {
+                "backgroundColor": "rgba(13, 17, 23, 0.96)",
+                "color": "#f0f6fc",
+                "border": "1px solid #30363d",
+                "borderRadius": "6px",
+                "fontSize": "0.8125rem",
+            },
+        }
+    else:
+        tooltip = {
+            "html": build_tooltip_html(include_iso_telemetry=True),
+            "style": {
+                "backgroundColor": "rgba(13, 17, 23, 0.96)",
+                "color": "#f0f6fc",
+                "border": "1px solid #30363d",
+                "borderRadius": "6px",
+                "fontSize": "0.8125rem",
+            },
+        }
 
     r = pdk.Deck(
         map_style=PDK_STYLE_MAP.get(basemap_style, "light"),
@@ -2470,7 +2623,7 @@ def render_app() -> None:
             )
 
     # ---------------------------------------------------------
-    # Dossier + One-Click Local Detail Zoom
+    # Dossier + One-Click Local Detail Zoom & Target Sanity Check
     # ---------------------------------------------------------
     st.markdown("---")
     render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
@@ -2545,9 +2698,36 @@ def render_app() -> None:
     if selected_site is None and chosen_key and chosen_key in site_lookup:
         site_type, selected_site = site_lookup[chosen_key]
 
-    if selected_site:
+    if selected_site and site_type == "hexagon":
+        pos = selected_site.get("position") or [0.0, 0.0]
+        h_lon, h_lat = float(pos[0]), float(pos[1])
+        h_count = len(selected_site.get("points") or [])
+        z_col1, z_col2 = st.columns([1, 5])
+        with z_col1:
+            if st.button("Zoom to Bin", use_container_width=True):
+                st.session_state["lod_focus_point"] = (h_lat, h_lon)
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    f"Zoomed to local detail view around hexagon bin with {h_count:,} points.",
+                )
+                st.rerun()
+        with z_col2:
+            if focus_point and st.button("Reset ISO View"):
+                st.session_state.pop("lod_focus_point", None)
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    "Reset map viewport to full ISO view.",
+                )
+                st.rerun()
+        render_heading(f"Aggregated Hexagon Bin ({h_count:,} points)", level=3)
+        st.markdown(
+            f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to individual clickable stations and local arcs."
+        )
+    elif selected_site:
         site_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
         site_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
+        t_lat = selected_site.get("target_lat")
+        t_lon = selected_site.get("target_lon")
         z_col1, z_col2 = st.columns([1, 5])
         with z_col1:
             if st.button("Zoom to Detail", use_container_width=True):
@@ -2565,7 +2745,6 @@ def render_app() -> None:
                     "Reset map viewport to full ISO view.",
                 )
                 st.rerun()
-
         site_iso_code = selected_site.get("site_iso_code")
         site_iso_name = selected_site.get("site_iso_name")
         if not site_iso_code or not site_iso_name:
@@ -2611,6 +2790,8 @@ def render_app() -> None:
                 st.markdown(
                     f"**Distance to Nearest Transmission Line:** `{format_distance(selected_site.get('trans_dist_miles'))} mi`"
                 )
+                if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
+                    st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
                 st.markdown(f"**Executive Insight:** {selected_site.get('insight', 'N/A')}")
             else:
                 st.markdown("**Classification:** Active DC Fast-Charging Hub")
@@ -2800,7 +2981,8 @@ def render_app() -> None:
     else:
         st.info(
             "Click any 3D pillar (candidate gas station), green marker (active EV charger), "
-            "shortlist table row, or select a site from the keyboard selector above to load its Site Due Diligence Dossier and zoom to full local density."
+            "hexagon bin, shortlist table row, or select a site from the keyboard selector above "
+            "to load its Site Due Diligence Dossier and zoom to full local density."
         )
 
 
