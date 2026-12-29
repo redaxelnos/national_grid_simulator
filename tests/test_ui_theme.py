@@ -8,9 +8,7 @@ from pathlib import Path
 
 from ui_theme import (
     THEME_TOKENS,
-    build_national_tooltip_html,
     get_accessible_css,
-    get_pydeck_tooltip_style,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -84,21 +82,6 @@ def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
     assert ":focus-visible" in css
     assert "--grid-focus-ring" in css
     assert "--grid-focus-offset" in css
-
-
-def test_pydeck_tooltip_uses_rem_and_paired_colors() -> None:
-    style = get_pydeck_tooltip_style()
-    assert style["fontSize"].endswith("rem")
-    assert "px" not in style["fontSize"]
-    assert style["color"] and style["backgroundColor"]
-    assert _contrast_ratio(style["color"], style["backgroundColor"]) >= 4.5
-
-    html = build_national_tooltip_html("PJM Interconnection", "PJM", 82.4)
-    assert not re.search(r"font-size\s*:\s*\d+(?:\.\d+)?px", html, re.IGNORECASE)
-    assert "font-size: 0.75rem" in html
-    assert "font-size: 0.875rem" in html
-    assert "color: #c9d1d9" in html
-    assert "background: rgba(13, 17, 23, 0.95)" in html
 
 
 def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> None:

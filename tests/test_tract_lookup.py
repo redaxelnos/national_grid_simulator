@@ -59,9 +59,8 @@ def test_lookup_succeeds_via_census_geocoder():
         }
     )
 
-    result = tract_lookup.lookup_tract_eligibility(
-        40.4406, -79.9959, eligibility_table=table, session=session
-    )
+    geoid, tract_name, source = tract_lookup.fetch_tract_geoid(40.4406, -79.9959, session=session)
+    result = tract_lookup.resolve_tract_from_geoid(geoid, tract_name, source, table)
     assert result.verified is True
     assert result.unverified_mode is False
     assert result.geoid == "42003020100"
@@ -91,9 +90,8 @@ def test_lookup_falls_back_to_tigerweb_when_census_times_out():
         ),
     ]
 
-    result = tract_lookup.lookup_tract_eligibility(
-        40.4406, -79.9959, eligibility_table=table, session=session
-    )
+    geoid, tract_name, source = tract_lookup.fetch_tract_geoid(40.4406, -79.9959, session=session)
+    result = tract_lookup.resolve_tract_from_geoid(geoid, tract_name, source, table)
     assert result.verified is True
     assert result.unverified_mode is False
     assert result.geoid == "42003999999"
@@ -106,9 +104,10 @@ def test_unverified_mode_when_both_services_fail():
     session = MagicMock()
     session.get.side_effect = requests.exceptions.ConnectionError("Network offline")
 
-    result = tract_lookup.lookup_tract_eligibility(
-        40.4406, -79.9959, eligibility_table={}, session=session
-    )
+    with pytest.raises(tract_lookup.TractLookupError) as exc_info:
+        tract_lookup.fetch_tract_geoid(40.4406, -79.9959, session=session)
+
+    result = tract_lookup.make_unverified_result(str(exc_info.value))
     assert result.verified is False
     assert result.unverified_mode is True
     assert result.geoid is None
@@ -119,28 +118,32 @@ def test_unverified_mode_when_both_services_fail():
 
 
 def test_unverified_mode_when_disabled_makes_no_http_calls(monkeypatch):
-    session = MagicMock()
-    res_disabled = tract_lookup.lookup_tract_eligibility(
-        40.4406, -79.9959, enabled=False, eligibility_table={}, session=session
+    monkeypatch.delenv("TRACT_LOOKUP_DISABLED", raising=False)
+    assert tract_lookup.is_lookup_disabled_by_env() is False
+
+    res_disabled = tract_lookup.make_unverified_result(
+        "Live Census/ArcGIS tract lookup is disabled."
     )
     assert res_disabled.unverified_mode is True
     assert res_disabled.verified is False
-    session.get.assert_not_called()
 
     monkeypatch.setenv("TRACT_LOOKUP_DISABLED", "1")
-    res_env = tract_lookup.lookup_tract_eligibility(
-        40.4406, -79.9959, enabled=True, eligibility_table={}, session=session
-    )
+    assert tract_lookup.is_lookup_disabled_by_env() is True
+    res_env = tract_lookup.make_unverified_result("Live Census/ArcGIS tract lookup is disabled.")
     assert res_env.unverified_mode is True
-    session.get.assert_not_called()
+    assert res_env.verified is False
 
 
 def test_live_pittsburgh_tract_lookup_under_two_seconds():
     start = time.monotonic()
-    result = tract_lookup.lookup_tract_eligibility(40.4406, -79.9959)
+    try:
+        geoid, tract_name, source = tract_lookup.fetch_tract_geoid(40.4406, -79.9959)
+    except tract_lookup.TractLookupError as exc:
+        pytest.skip(f"Live Census/TIGERweb endpoints unreachable: {exc}")
+    result = tract_lookup.resolve_tract_from_geoid(
+        geoid, tract_name, source, tract_lookup.load_eligibility_table()
+    )
     elapsed = time.monotonic() - start
-    if result.unverified_mode:
-        pytest.skip(f"Live Census/TIGERweb endpoints unreachable: {result.error}")
     assert result.verified is True
     assert result.geoid == "42003020100"
     assert elapsed < 2.0

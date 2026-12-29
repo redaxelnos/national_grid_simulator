@@ -11,9 +11,7 @@ import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Generic, TypeVar
+from typing import Any
 from urllib.parse import urlparse
 
 import folium
@@ -97,7 +95,6 @@ from grid_domain import (
     get_or_fetch_iso_load,
     is_unmapped_iso,
     probe_eia_region_load,
-    redact_eia_secret,
     render_site_dossier,
     resolve_site_iso,
     resolve_site_isos,
@@ -246,23 +243,6 @@ if not logger.handlers:
     _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
-
-
-class DataStatus(StrEnum):
-    LIVE = "LIVE"
-    DEGRADED = "DEGRADED"
-    UNAVAILABLE = "UNAVAILABLE"
-
-
-T = TypeVar("T")
-
-
-@dataclass(frozen=True)
-class DataEnvelope(Generic[T]):
-    status: DataStatus
-    data: T
-    message: str
-    source: str = ""
 
 
 # ---------------------------------------------------------
@@ -435,10 +415,6 @@ def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str |
 def _get_secret(key: str, default: str | None = None) -> str | None:
     val, _ = _get_secret_with_source(key, default=default)
     return val
-
-
-def _redact_api_error(text: str, secret: str) -> str:
-    return redact_eia_secret(text, secret)[:240]
 
 
 def _safe_float(value: Any, default: float) -> float:
