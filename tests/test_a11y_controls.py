@@ -1,8 +1,8 @@
 """Tests for keyboard boundary forms, charger_core ID fix, and map controls."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -41,13 +41,15 @@ def test_build_bounding_box_polygon_valid_and_invalid():
 def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     polygon_dict = {
         "type": "Polygon",
-        "coordinates": [[
-            [-80.3, 40.2],
-            [-79.7, 40.2],
-            [-79.7, 40.6],
-            [-80.3, 40.6],
-            [-80.3, 40.2],
-        ]],
+        "coordinates": [
+            [
+                [-80.3, 40.2],
+                [-79.7, 40.2],
+                [-79.7, 40.6],
+                [-80.3, 40.6],
+                [-80.3, 40.2],
+            ]
+        ],
     }
     geom, err = a11y_controls.parse_geojson_polygon(json.dumps(polygon_dict))
     assert err is None and geom is not None and geom.is_valid
@@ -77,7 +79,9 @@ def test_parse_geojson_polygon_enforces_size_finiteness_vertices_validity_and_bo
     mock_loads.assert_not_called()
 
     # Non-finite JSON constants (NaN / Infinity) rejected
-    nan_text = '{"type":"Polygon","coordinates":[[[-80.3,40.2],[NaN,40.2],[-79.7,40.6],[-80.3,40.2]]]}'
+    nan_text = (
+        '{"type":"Polygon","coordinates":[[[-80.3,40.2],[NaN,40.2],[-79.7,40.6],[-80.3,40.2]]]}'
+    )
     assert a11y_controls.parse_geojson_polygon(nan_text)[0] is None
     inf_text = '{"type":"Polygon","coordinates":[[[-80.3,40.2],[Infinity,40.2],[-79.7,40.6],[-80.3,40.2]]]}'
     assert a11y_controls.parse_geojson_polygon(inf_text)[0] is None
@@ -85,7 +89,9 @@ def test_parse_geojson_polygon_enforces_size_finiteness_vertices_validity_and_bo
     # World-spanning polygon rejected
     world_poly = {
         "type": "Polygon",
-        "coordinates": [[[-180.0, -85.0], [180.0, -85.0], [180.0, 85.0], [-180.0, 85.0], [-180.0, -85.0]]],
+        "coordinates": [
+            [[-180.0, -85.0], [180.0, -85.0], [180.0, 85.0], [-180.0, 85.0], [-180.0, -85.0]]
+        ],
     }
     assert a11y_controls.parse_geojson_polygon(json.dumps(world_poly))[0] is None
 
@@ -106,7 +112,9 @@ def test_parse_geojson_polygon_enforces_size_finiteness_vertices_validity_and_bo
     # Self-intersecting bowtie rejected cleanly without buffer(0)
     bowtie = {
         "type": "Polygon",
-        "coordinates": [[[-80.3, 40.2], [-79.7, 40.6], [-79.7, 40.2], [-80.3, 40.6], [-80.3, 40.2]]],
+        "coordinates": [
+            [[-80.3, 40.2], [-79.7, 40.6], [-79.7, 40.2], [-80.3, 40.6], [-80.3, 40.2]]
+        ],
     }
     geom_bt, err_bt = a11y_controls.parse_geojson_polygon(json.dumps(bowtie))
     assert geom_bt is None and err_bt is not None and "self-intersecting" in err_bt.lower()
@@ -114,7 +122,9 @@ def test_parse_geojson_polygon_enforces_size_finiteness_vertices_validity_and_bo
     # Oversized polygon inside CONUS rejected
     huge_conus = {
         "type": "Polygon",
-        "coordinates": [[[-124.0, 25.0], [-67.0, 25.0], [-67.0, 49.0], [-124.0, 49.0], [-124.0, 25.0]]],
+        "coordinates": [
+            [[-124.0, 25.0], [-67.0, 25.0], [-67.0, 49.0], [-124.0, 49.0], [-124.0, 25.0]]
+        ],
     }
     geom_area, err_area = a11y_controls.parse_geojson_polygon(json.dumps(huge_conus))
     assert geom_area is None and err_area is not None and "area" in err_area.lower()
