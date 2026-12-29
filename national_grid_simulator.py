@@ -185,22 +185,28 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_CANDIDATE_ROWS = 5000
 MAX_CHARGER_ROWS = 5000
 MAX_TRANSMISSION_ROWS = 2500
+FULL_ISO_CANDIDATE_CAP = 50000
+FULL_ISO_CHARGER_CAP = 50000
+FULL_ISO_TRANSMISSION_CAP = 25000
+MAX_HALO_CHARGERS = 1500
+MAX_SAFE_ARCS = 5000
+LOD_CANDIDATE_RENDER_CAP = 4500
+LOD_CHARGER_RENDER_CAP = 4500
+LOD_TRANSMISSION_RENDER_CAP = 2500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
+
+RENDER_MODES = [
+    "HexagonLayer (All Points)",
+    "HeatmapLayer (All Points)",
+    "Uncapped Scatter / Columns (All Points)",
+    "Bucketed LOD Columns (Fastest)",
+]
 
 DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
 CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)
 MAX_CUSTOM_POLYGON_VERTICES = 500
-
-ISOLATION_MODES = [
-    "All Layers",
-    "Basemap Only (No Layers)",
-    "Candidate Columns Only",
-    "Chargers Only",
-    "Arcs Only",
-    "Transmission Only",
-]
 
 
 def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
@@ -268,7 +274,6 @@ HOURS_PER_YEAR = 8760.0
 # Secret, Formatting & Accessibility Wrappers
 # ---------------------------------------------------------
 def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str | None, str]:
-    """Read Streamlit secrets or environment variables and report where the value came from."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
@@ -283,7 +288,6 @@ def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str |
 
 
 def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
     val, _ = _get_secret_with_source(key, default=default)
     return val
 
@@ -761,8 +765,9 @@ def get_voltage_width(v: float) -> float:
     return 2.0
 
 
-def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
+def extract_transmission_paths(rows: list[tuple[Any, Any]], simplify_step: int = 1) -> pd.DataFrame:
     paths: list[dict[str, Any]] = []
+    step = max(1, int(simplify_step))
     for row in rows:
         voltage = row[0] or 0
         geojson_str = row[1]
@@ -772,10 +777,12 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
         coords = geom_dict.get("coordinates", [])
         geom_type = geom_dict.get("type")
         if geom_type == "LineString":
-            paths.append({"path": coords, "voltage": voltage})
+            trimmed = coords[::step] if step > 1 and len(coords) > 6 else coords
+            paths.append({"path": trimmed, "voltage": voltage})
         elif geom_type == "MultiLineString":
             for line_coords in coords:
-                paths.append({"path": line_coords, "voltage": voltage})
+                trimmed = line_coords[::step] if step > 1 and len(line_coords) > 6 else line_coords
+                paths.append({"path": trimmed, "voltage": voltage})
 
     trans_df = pd.DataFrame(paths)
     if not trans_df.empty:
@@ -785,7 +792,11 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
-def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+def fetch_iso_full_dataset(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
@@ -803,7 +814,7 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
                             tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
                             if tract_sql.count("%s") == 1:
                                 bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
                             else:
                                 df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
                             tract_table_available = True
@@ -811,26 +822,26 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
                             if "census_tracts_eligibility" in str(tract_err).lower():
                                 sa_conn.rollback()
                                 fallback_sql = _build_fallback_candidates_query(charger_cols)
-                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
                                 tract_table_available = False
                             else:
                                 raise
                     else:
                         fallback_sql = _build_fallback_candidates_query(charger_cols)
-                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
 
-                    if len(df) > MAX_CANDIDATE_ROWS:
-                        truncated.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
-                        df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
+                    if len(df) > candidate_cap:
+                        truncated.append(f"candidate sites (capped at {candidate_cap:,})")
+                        df = df.iloc[:candidate_cap].copy()
 
                     chargers_df = pd.read_sql(
                         chargers_sql,
                         sa_conn,
-                        params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
+                        params=(polygon_geojson, charger_cap + 1),
                     )
-                    if len(chargers_df) > MAX_CHARGER_ROWS:
-                        truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
-                        chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
+                    if len(chargers_df) > charger_cap:
+                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                        chargers_df = chargers_df.iloc[:charger_cap].copy()
 
                 if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
                     target_cols = ["nearest_charger", "target_lon", "target_lat"]
@@ -871,18 +882,21 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
-def fetch_transmission_lines(polygon_geojson: str) -> tuple[pd.DataFrame, list[str]]:
+def fetch_transmission_lines(
+    polygon_geojson: str,
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+) -> tuple[pd.DataFrame, list[str]]:
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(TRANSMISSION_QUERY, (polygon_geojson, MAX_TRANSMISSION_ROWS + 1))
+                    cur.execute(TRANSMISSION_QUERY, (polygon_geojson, transmission_cap + 1))
                     rows = cur.fetchall()
             truncated: list[str] = []
-            if len(rows) > MAX_TRANSMISSION_ROWS:
-                truncated.append(f"transmission lines (capped at {MAX_TRANSMISSION_ROWS:,})")
-                rows = rows[:MAX_TRANSMISSION_ROWS]
+            if len(rows) > transmission_cap:
+                truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+                rows = rows[:transmission_cap]
             return extract_transmission_paths(rows), truncated
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             last_exc = exc
@@ -901,7 +915,6 @@ def _get_eia_http_session() -> requests.Session:
 
 
 def probe_eia_endpoint(respondent: str, timeout: tuple[float, float] = (5.0, 25.0)) -> dict[str, Any]:
-    """Run a non-cached diagnostic probe against EIA v2 with bounded retries."""
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     cleaned_key = (eia_key or "").strip()
     info: dict[str, Any] = {
@@ -996,7 +1009,6 @@ def probe_eia_endpoint(respondent: str, timeout: tuple[float, float] = (5.0, 25.
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
 def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
-    """Cached EIA-930 v2 fetch without session_state side effects."""
     probe = probe_eia_endpoint(respondent)
     if probe["computed_load_pct"] is not None and not probe["error"]:
         return (
@@ -1012,7 +1024,6 @@ def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
 
 
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch live EIA-930 load with last-known-good session fallback before 70.0% baseline."""
     load_pct, is_live, source = _fetch_eia_cached(respondent)
     try:
         last_good = st.session_state.setdefault("eia_last_good", {})
@@ -1295,7 +1306,7 @@ def calculate_payback_metrics(
 
 
 # ---------------------------------------------------------
-# Map Rendering & Selection Helpers
+# Map Rendering, Density Aggregation & Selection Helpers
 # ---------------------------------------------------------
 def create_folium_map(
     style_key: str,
@@ -1349,7 +1360,76 @@ def create_folium_map(
     return m
 
 
-def build_pydeck_layers(
+def _bucket_points_for_lod(
+    df: pd.DataFrame,
+    lat_col: str,
+    lon_col: str,
+    max_rows: int,
+    priority_col: str | None = None,
+    focus_point: tuple[float, float] | None = None,
+) -> tuple[pd.DataFrame, bool]:
+    if df is None or df.empty or len(df) <= max_rows:
+        return df, False
+
+    work = df.copy()
+    if focus_point is not None:
+        f_lat, f_lon = focus_point
+        local_mask = (
+            (work[lat_col] - f_lat).abs() <= 0.65
+        ) & ((work[lon_col] - f_lon).abs() <= 0.65)
+        local_df = work[local_mask]
+        if len(local_df) >= 25:
+            return local_df.iloc[:max_rows].copy(), True
+
+    grid_deg = 0.08 if len(work) > 15000 else 0.04
+    work["_b_lat"] = (work[lat_col] / grid_deg).round()
+    work["_b_lon"] = (work[lon_col] / grid_deg).round()
+
+    if priority_col and priority_col in work.columns:
+        work = work.sort_values(priority_col, ascending=False)
+    bucketed = work.drop_duplicates(subset=["_b_lat", "_b_lon"], keep="first").drop(
+        columns=["_b_lat", "_b_lon"]
+    )
+    if len(bucketed) > max_rows:
+        bucketed = bucketed.iloc[:max_rows].copy()
+    return bucketed, True
+
+
+def _build_all_points_density_df(
+    candidates_df: pd.DataFrame,
+    chargers_df: pd.DataFrame,
+    show_candidates: bool,
+    show_chargers: bool,
+    is_stress_mode: bool,
+) -> pd.DataFrame:
+    frames: list[pd.DataFrame] = []
+    if show_candidates and candidates_df is not None and not candidates_df.empty:
+        weight_col = "real_grid_stress" if (is_stress_mode and "real_grid_stress" in candidates_df.columns) else "dist_miles"
+        c_df = pd.DataFrame(
+            {
+                "lon": candidates_df["source_lon"].astype(float),
+                "lat": candidates_df["source_lat"].astype(float),
+                "weight": candidates_df[weight_col].fillna(1.0).astype(float).clip(lower=0.5),
+                "kind": "candidate",
+            }
+        )
+        frames.append(c_df)
+    if show_chargers and chargers_df is not None and not chargers_df.empty:
+        h_df = pd.DataFrame(
+            {
+                "lon": chargers_df["lon"].astype(float),
+                "lat": chargers_df["lat"].astype(float),
+                "weight": 1.0,
+                "kind": "charger",
+            }
+        )
+        frames.append(h_df)
+    if not frames:
+        return pd.DataFrame(columns=["lon", "lat", "weight", "kind"])
+    return pd.concat(frames, ignore_index=True)
+
+
+def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
     chargers_df: pd.DataFrame,
@@ -1357,15 +1437,38 @@ def build_pydeck_layers(
     show_arcs: bool,
     show_candidates: bool,
     show_chargers: bool,
-) -> list[pdk.Layer]:
+    zoom: float,
+    render_mode: str,
+    is_stress_mode: bool,
+    uncapped_all_points: bool = False,
+    force_arcs: bool = False,
+    focus_point: tuple[float, float] | None = None,
+) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
+    lod_notes: dict[str, Any] = {
+        "candidates_rendered": 0,
+        "chargers_rendered": 0,
+        "transmission_rendered": 0,
+        "bucketed": False,
+        "arcs_guarded": False,
+        "halos_guarded": False,
+        "mode": render_mode,
+    }
 
     if show_transmission and not trans_df.empty:
+        trans_render = trans_df.copy()
+        if zoom < 6.5 and not uncapped_all_points and "voltage" in trans_render.columns:
+            backbone = trans_render[trans_render["voltage"] >= 230]
+            if not backbone.empty:
+                trans_render = backbone
+        if not uncapped_all_points and len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
+            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP].copy()
+        lod_notes["transmission_rendered"] = len(trans_render)
         layers.append(
             pdk.Layer(
                 "PathLayer",
                 id="transmission_lines_layer",
-                data=trans_df,
+                data=trans_render,
                 get_path="path",
                 get_color="color",
                 width_units="pixels",
@@ -1377,54 +1480,156 @@ def build_pydeck_layers(
             )
         )
 
-    if show_arcs and show_candidates and not candidates_df.empty:
-        arc_df = candidates_df.copy()
-        if "arc_color" in arc_df.columns:
-            arc_df["arc_color"] = arc_df["arc_color"].apply(
-                lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-            )
-        layers.append(
-            pdk.Layer(
-                "ArcLayer",
-                id="charger_distance_arcs",
-                data=arc_df,
-                get_source_position=["source_lon", "source_lat"],
-                get_target_position=["target_lon", "target_lat"],
-                get_source_color="arc_color",
-                get_target_color="arc_target_color",
-                get_width=1.5,
-                get_tilt=10,
-                pickable=False,
-            )
+    # Full-dataset aggregated density views (ZERO rows dropped)
+    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+        density_df = _build_all_points_density_df(
+            candidates_df=candidates_df,
+            chargers_df=chargers_df,
+            show_candidates=show_candidates,
+            show_chargers=show_chargers,
+            is_stress_mode=is_stress_mode,
         )
+        lod_notes["candidates_rendered"] = len(candidates_df) if show_candidates else 0
+        lod_notes["chargers_rendered"] = len(chargers_df) if show_chargers else 0
 
-    if show_candidates and not candidates_df.empty:
-        layers.append(
-            pdk.Layer(
-                "ColumnLayer",
-                id="candidate_sites",
-                data=candidates_df,
-                get_position=["source_lon", "source_lat"],
-                get_elevation="elevation",
-                elevation_scale=1,
-                radius=450,
-                radius_units="meters",
-                disk_resolution=12,
-                get_fill_color="pillar_color",
-                extruded=True,
-                pickable=True,
-                auto_highlight=True,
-            )
+        if not density_df.empty:
+            if render_mode == "HexagonLayer (All Points)":
+                layers.append(
+                    pdk.Layer(
+                        "HexagonLayer",
+                        id="all_points_hexagon",
+                        data=density_df,
+                        get_position=["lon", "lat"],
+                        get_elevation_weight="weight",
+                        get_color_weight="weight",
+                        elevation_scale=25,
+                        elevation_range=[0, 3000],
+                        extruded=True,
+                        radius=6000 if zoom < 7 else 2000,
+                        coverage=0.88,
+                        pickable=True,
+                        auto_highlight=True,
+                    )
+                )
+            else:
+                layers.append(
+                    pdk.Layer(
+                        "HeatmapLayer",
+                        id="all_points_heatmap",
+                        data=density_df,
+                        get_position=["lon", "lat"],
+                        get_weight="weight",
+                        radius_pixels=28,
+                        intensity=1.2,
+                        threshold=0.05,
+                        opacity=0.85,
+                    )
+                )
+        return layers, lod_notes
+
+    # Point/Column views (either uncapped all points or bucketed LOD)
+    if uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)":
+        cand_render = candidates_df
+        charger_render = chargers_df
+        lod_notes["bucketed"] = False
+    else:
+        cand_render, cand_bucketed = _bucket_points_for_lod(
+            candidates_df,
+            lat_col="source_lat",
+            lon_col="source_lon",
+            max_rows=LOD_CANDIDATE_RENDER_CAP,
+            priority_col="real_grid_stress" if "real_grid_stress" in candidates_df.columns else None,
+            focus_point=focus_point,
         )
+        charger_render, chg_bucketed = _bucket_points_for_lod(
+            chargers_df,
+            lat_col="lat",
+            lon_col="lon",
+            max_rows=LOD_CHARGER_RENDER_CAP,
+            focus_point=focus_point,
+        )
+        lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
 
-    if show_chargers and not chargers_df.empty:
-        halo_df = chargers_df.copy()
-        if "color_halo" in halo_df.columns:
-            halo_df["color_halo"] = halo_df["color_halo"].apply(
-                lambda c: [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+    # Safe ArcLayer guard above MAX_SAFE_ARCS unless explicitly overridden
+    if show_arcs and show_candidates and cand_render is not None and not cand_render.empty:
+        if len(cand_render) > MAX_SAFE_ARCS and not force_arcs:
+            lod_notes["arcs_guarded"] = True
+        else:
+            arc_df = cand_render.copy()
+            if "arc_color" in arc_df.columns:
+                arc_df["arc_color"] = arc_df["arc_color"].apply(
+                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                )
+            layers.append(
+                pdk.Layer(
+                    "ArcLayer",
+                    id="charger_distance_arcs",
+                    data=arc_df,
+                    get_source_position=["source_lon", "source_lat"],
+                    get_target_position=["target_lon", "target_lat"],
+                    get_source_color="arc_color",
+                    get_target_color="arc_target_color",
+                    get_width=1.5,
+                    get_tilt=10,
+                    pickable=False,
+                )
             )
-        layers.extend(
-            [
+
+    if show_candidates and cand_render is not None and not cand_render.empty:
+        lod_notes["candidates_rendered"] = len(cand_render)
+        if len(cand_render) > MAX_SAFE_ARCS:
+            layers.append(
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    id="candidate_sites",
+                    data=cand_render,
+                    get_position=["source_lon", "source_lat"],
+                    filled=True,
+                    get_fill_color="pillar_color",
+                    radius_units="meters",
+                    get_radius=180,
+                    radius_min_pixels=2,
+                    radius_max_pixels=5,
+                    pickable=True,
+                    auto_highlight=False,
+                )
+            )
+        else:
+            layers.append(
+                pdk.Layer(
+                    "ColumnLayer",
+                    id="candidate_sites",
+                    data=cand_render,
+                    get_position=["source_lon", "source_lat"],
+                    get_elevation="elevation",
+                    elevation_scale=1,
+                    radius=45,
+                    radius_scale=1,
+                    radius_min_pixels=3,
+                    radius_max_pixels=10,
+                    disk_resolution=12,
+                    get_fill_color="pillar_color",
+                    extruded=True,
+                    pickable=True,
+                    auto_highlight=False,
+                )
+            )
+
+    if show_chargers and charger_render is not None and not charger_render.empty:
+        lod_notes["chargers_rendered"] = len(charger_render)
+        core_df = charger_render.copy()
+        if "color_core" in core_df.columns:
+            core_df["color_core"] = core_df["color_core"].apply(
+                lambda c: [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
+
+        if len(core_df) <= MAX_HALO_CHARGERS:
+            halo_df = charger_render.copy()
+            if "color_halo" in halo_df.columns:
+                halo_df["color_halo"] = halo_df["color_halo"].apply(
+                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                )
+            layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="charger_halo",
@@ -1435,43 +1640,34 @@ def build_pydeck_layers(
                     get_line_color="color_halo",
                     get_line_width=1.5,
                     line_width_units="pixels",
-                    get_radius=1200,
                     radius_units="meters",
+                    get_radius=350,
+                    radius_min_pixels=4,
+                    radius_max_pixels=6,
                     pickable=False,
-                ),
-                pdk.Layer(
-                    "ColumnLayer",
-                    id="charger_core",
-                    data=chargers_df,
-                    get_position=["lon", "lat"],
-                    get_elevation=20,
-                    elevation_scale=1,
-                    radius=600,
-                    radius_units="meters",
-                    disk_resolution=12,
-                    get_fill_color="color_core",
-                    extruded=True,
-                    pickable=True,
-                    auto_highlight=True,
-                ),
-            ]
+                )
+            )
+        else:
+            lod_notes["halos_guarded"] = True
+
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                id="charger_core",
+                data=core_df,
+                get_position=["lon", "lat"],
+                filled=True,
+                get_fill_color="color_core",
+                radius_units="meters",
+                get_radius=140,
+                radius_min_pixels=2,
+                radius_max_pixels=4,
+                pickable=True,
+                auto_highlight=False,
+            )
         )
 
-    return layers
-
-
-def filter_layers_for_isolation(layers: list[pdk.Layer], isolation_mode: str) -> list[pdk.Layer]:
-    if isolation_mode == "Basemap Only (No Layers)":
-        return []
-    if isolation_mode == "Candidate Columns Only":
-        return [lyr for lyr in layers if getattr(lyr, "id", "") == "candidate_sites"]
-    if isolation_mode == "Chargers Only":
-        return [lyr for lyr in layers if getattr(lyr, "id", "") in {"charger_halo", "charger_core"}]
-    if isolation_mode == "Arcs Only":
-        return [lyr for lyr in layers if getattr(lyr, "id", "") == "charger_distance_arcs"]
-    if isolation_mode == "Transmission Only":
-        return [lyr for lyr in layers if getattr(lyr, "id", "") == "transmission_lines_layer"]
-    return layers
+    return layers, lod_notes
 
 
 def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -1666,6 +1862,31 @@ def render_app() -> None:
             )
             st.rerun()
 
+    full_iso_mode = st.sidebar.checkbox(
+        "Full ISO / Power-Pool Dataset (Ranking & Export)",
+        value=True,
+        help="Fetch all regional ISO records for ranking, filtering, and export.",
+    )
+
+    st.sidebar.markdown("---")
+    render_heading("Full-Dataset Map Rendering", level=2, emoji="🌐", sidebar=True)
+    render_mode = st.sidebar.radio(
+        "Density / Point Mode",
+        RENDER_MODES,
+        index=0,
+        help="HexagonLayer and HeatmapLayer display all 22,710+ points with zero rows dropped.",
+    )
+    uncapped_all_points = st.sidebar.checkbox(
+        "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
+        value=False,
+        help="Pass every candidate site and hub directly to WebGL without bucketing.",
+    )
+    force_arcs = st.sidebar.checkbox(
+        "Force Arcs Above 5,000 Candidates",
+        value=False,
+        help="Overrides the safe ArcLayer guard when rendering uncapped ISO views.",
+    )
+
     st.sidebar.markdown("---")
     render_heading("Infrastructure Layer Focus", level=2, emoji="📊", sidebar=True)
     layer_focus = st.sidebar.radio(
@@ -1676,16 +1897,6 @@ def render_app() -> None:
             "Existing EV Charging Hubs Only",
         ],
         help="Compare candidate gas station retrofits against existing active EV fast-charging stations.",
-    )
-
-    st.sidebar.markdown("---")
-    render_heading("Layer Isolation Test", level=2, emoji="🧪", sidebar=True)
-    isolation_mode = st.sidebar.radio(
-        "Isolate One Layer (map_style=None)",
-        ISOLATION_MODES,
-        index=0,
-        key="layer_isolation_mode",
-        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
     )
 
     st.sidebar.markdown("---")
@@ -1717,37 +1928,23 @@ def render_app() -> None:
         "Enable On-Demand Census/ArcGIS Tract Lookup",
         value=not env_lookup_disabled,
         disabled=env_lookup_disabled,
-        help="Verify clicked candidate site coordinates against CEJST v1.0 & IRS 30C federal tract tables.",
     )
     j40_filter = st.sidebar.checkbox(
         "Isolate Justice40 Disadvantaged Community Sites",
         value=False,
         key="j40_filter",
-        help="Filter candidate sites using verified PostGIS census-tract joins when available.",
     )
 
     st.sidebar.markdown("---")
     render_heading("Suitability Ranking Weights", level=2, emoji="🏆", sidebar=True)
     w_ev_desert = st.sidebar.slider(
-        "EV Desert Distance Weight",
-        min_value=0,
-        max_value=100,
-        value=int(DEFAULT_WEIGHTS["ev_desert"]),
-        step=5,
+        "EV Desert Distance Weight", 0, 100, int(DEFAULT_WEIGHTS["ev_desert"]), step=5
     )
     w_grid_proximity = st.sidebar.slider(
-        "Grid Proximity & Low Stress Weight",
-        min_value=0,
-        max_value=100,
-        value=int(DEFAULT_WEIGHTS["grid_proximity"]),
-        step=5,
+        "Grid Proximity & Low Stress Weight", 0, 100, int(DEFAULT_WEIGHTS["grid_proximity"]), step=5
     )
     w_justice40 = st.sidebar.slider(
-        "Justice40 DAC Equity Weight",
-        min_value=0,
-        max_value=100,
-        value=int(DEFAULT_WEIGHTS["justice40"]),
-        step=5,
+        "Justice40 DAC Equity Weight", 0, 100, int(DEFAULT_WEIGHTS["justice40"]), step=5
     )
     shortlist_weights = {
         "ev_desert": float(w_ev_desert),
@@ -1758,8 +1955,8 @@ def render_app() -> None:
     st.sidebar.markdown("---")
     render_heading("Spatial Parameters", level=2, emoji="📐", sidebar=True)
     show_arcs = st.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
-    camera_pitch = st.sidebar.slider("Camera Pitch", min_value=30, max_value=60, value=52, step=1)
-    camera_bearing = st.sidebar.slider("Camera Rotation", min_value=-180, max_value=180, value=-22, step=2)
+    camera_pitch = st.sidebar.slider("Camera Pitch", 30, 60, 52, step=1)
+    camera_bearing = st.sidebar.slider("Camera Rotation", -180, 180, -22, step=2)
 
     with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
         methodology_blocks: list[str] = []
@@ -1768,11 +1965,9 @@ def render_app() -> None:
             methodology_blocks.extend(f"* {b}" for b in bullets)
         methodology_blocks.extend(
             [
-                "**Per-Site Balancing Authority Resolution**",
-                "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
-                f"* Live EIA-930 load is fetched directly from EIA Open Data v2 (paired D/DF hours) with retries and cached for 1 hour. Unmapped or failing regions reuse the last live reading if available, otherwise reporting the error and falling back to {BASELINE_REGION_LOAD_PCT:.1f}%.",
-                "**Justice40 & IRS Section 30C Tract Verification**",
-                f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
+                "**Full-Dataset WebGL Modes**",
+                "* `HexagonLayer (All Points)` and `HeatmapLayer (All Points)` aggregate every fetched candidate site and EV hub without dropping rows.",
+                "* Safe guards automatically disable `ArcLayer` above 5,000 candidates and `charger_halo` above 1,500 hubs unless overridden.",
             ]
         )
         st.markdown("\n\n".join(methodology_blocks))
@@ -1837,7 +2032,7 @@ def render_app() -> None:
         st.stop()
 
     # ---------------------------------------------------------
-    # Primary Balancing Authority EIA-930 Status & Gated Diagnostics
+    # Primary Balancing Authority EIA-930 Status & Diagnostics
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -1852,21 +2047,7 @@ def render_app() -> None:
                 _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
-            st.json(
-                {
-                    "respondent": probe_res["respondent"],
-                    "key_source": probe_res["key_source"],
-                    "key_present": probe_res["key_present"],
-                    "key_len": probe_res["key_len"],
-                    "http_status": probe_res["http_status"],
-                    "attempts": probe_res["attempts"],
-                    "row_count": probe_res["row_count"],
-                    "paired_periods": probe_res["paired_periods"],
-                    "latest_period": probe_res["latest_period"],
-                    "computed_load_pct": probe_res["computed_load_pct"],
-                    "error": probe_res["error"],
-                }
-            )
+            st.json(probe_res)
 
     primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
     if not primary_is_live:
@@ -1875,10 +2056,6 @@ def render_app() -> None:
             unsafe_allow_html=True,
         )
         st.sidebar.caption(primary_load_source)
-        st.warning(
-            f"**EIA-930 Live Fetch Failed ({primary_load_source}):** "
-            f"using {primary_load:.1f}% planning fallback. Set `EIA_DEBUG = \"true\"` in Secrets to inspect diagnostics."
-        )
     else:
         st.sidebar.markdown(
             f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
@@ -1887,33 +2064,34 @@ def render_app() -> None:
         st.sidebar.caption(primary_load_source)
 
     # ---------------------------------------------------------
-    # PostGIS Spatial Queries
+    # PostGIS Spatial Queries (Full ISO Store)
     # ---------------------------------------------------------
     polygon_str = canonicalize_polygon_geojson(active_polygon)
+    cand_cap = FULL_ISO_CANDIDATE_CAP if full_iso_mode else MAX_CANDIDATE_ROWS
+    chg_cap = FULL_ISO_CHARGER_CAP if full_iso_mode else MAX_CHARGER_ROWS
+    trans_cap = FULL_ISO_TRANSMISSION_CAP if full_iso_mode else MAX_TRANSMISSION_ROWS
     truncated_layers: list[str] = []
 
     with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
         try:
-            cached_df, cached_chargers_df, tract_table_available, site_trunc = fetch_regional_sites(polygon_str)
+            cached_df, cached_chargers_df, tract_table_available, site_trunc = fetch_iso_full_dataset(
+                polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap
+            )
             df = cached_df.copy(deep=True)
             chargers_df = cached_chargers_df.copy(deep=True)
             truncated_layers.extend(site_trunc)
 
             if show_transmission:
-                cached_trans_df, trans_trunc = fetch_transmission_lines(polygon_str)
+                cached_trans_df, trans_trunc = fetch_transmission_lines(
+                    polygon_str, transmission_cap=trans_cap
+                )
                 trans_df = cached_trans_df.copy(deep=True)
                 truncated_layers.extend(trans_trunc)
             else:
                 trans_df = pd.DataFrame()
         except Exception as exc:
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
-                st.error(
-                    "**Database Configuration Required**\n\n"
-                    "No `DATABASE_URL` connection string was found in Streamlit secrets or environment variables.\n\n"
-                    "- Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.\n"
-                    "- Set `DATABASE_URL` to your PostgreSQL / Supabase PostGIS connection string.\n"
-                    "- Click **Retry Connection** below once configured."
-                )
+                st.error("Database Configuration Required: set `DATABASE_URL` in Streamlit secrets.")
             else:
                 logger.exception("Regional spatial database query failed")
                 st.error(
@@ -1949,14 +2127,8 @@ def render_app() -> None:
         alert_live_region.announce(empty_sites_msg)
         st.stop()
 
-    if j40_filter and not tract_table_available:
-        st.info(
-            "ℹ️ PostGIS `census_tracts_eligibility` table is unavailable in this environment, so map-wide Justice40 filtering "
-            "is skipped. Click any candidate site to verify its Census tract on-demand."
-        )
-
     # ---------------------------------------------------------
-    # Per-Site ISO Resolution, EIA-930 Telemetry & Unified Scoring
+    # Enrichment & Ranking (Full ISO Dataset)
     # ---------------------------------------------------------
     is_stress_mode = visual_mode == MODE_STRESS_INDEX
     df, iso_loads, metric_label, metric_val, tract_warnings = enrich_candidate_sites(
@@ -1996,9 +2168,8 @@ def render_app() -> None:
             f"<span class='iso-badge'>{name} <code>{code}</code> · {load_tag}</span>",
             unsafe_allow_html=True,
         )
-
     # ---------------------------------------------------------
-    # Executive KPI Metrics
+    # Executive KPIs
     # ---------------------------------------------------------
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Selected Candidate Sites", f"{len(df):,}")
@@ -2033,7 +2204,6 @@ def render_app() -> None:
         visual_level=3,
         emoji="📡",
     )
-
     iso_summary_items = []
     for code, name in active_isos.items():
         load_val, is_live, _ = get_or_fetch_iso_load(iso_loads, code, fetch_real_time_grid_load)
@@ -2082,7 +2252,7 @@ def render_app() -> None:
     else:
         filter_actions.append("**Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"**Basemap:** {basemap_style} | **Isolation:** {isolation_mode}")
+    filter_actions.append(f"**Basemap:** {basemap_style} | **Render Mode:** {render_mode}")
     render_semantic_list(filter_actions, intro="**Active Evaluation Settings:**")
     briefing_live_region.announce(
         f"Active evaluation settings updated for {iso_names_str}: {layer_focus}, "
@@ -2090,14 +2260,17 @@ def render_app() -> None:
         f"Justice40 {'enabled' if j40_filter else 'disabled'}."
     )
     st.markdown("---")
-
     # ---------------------------------------------------------
-    # PyDeck 3D Visualization Layer & Persistent Legend
+    # PyDeck 3D Visualization Layer (All-Points Density or Uncapped/LOD)
     # ---------------------------------------------------------
     show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
 
-    all_layers = build_pydeck_layers(
+    centroid = active_polygon.centroid
+    dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+    focus_point = st.session_state.get("lod_focus_point")
+
+    layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
         candidates_df=df,
         chargers_df=chargers_df,
@@ -2105,17 +2278,43 @@ def render_app() -> None:
         show_arcs=show_arcs,
         show_candidates=show_candidates,
         show_chargers=show_chargers,
+        zoom=dynamic_zoom,
+        render_mode=render_mode,
+        is_stress_mode=is_stress_mode,
+        uncapped_all_points=uncapped_all_points,
+        force_arcs=force_arcs,
+        focus_point=focus_point,
     )
-    active_layers = filter_layers_for_isolation(all_layers, isolation_mode)
 
-    centroid = active_polygon.centroid
-    dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+    guard_bits: list[str] = []
+    if lod_notes["arcs_guarded"]:
+        guard_bits.append(f"ArcLayer auto-guarded above {MAX_SAFE_ARCS:,} candidates")
+    if lod_notes["halos_guarded"]:
+        guard_bits.append(f"halos auto-guarded above {MAX_HALO_CHARGERS:,} hubs")
+    guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
+
+    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+        st.caption(
+            f"{render_mode}: aggregating all {lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
+            f"({lod_notes['candidates_rendered']:,} candidates + {lod_notes['chargers_rendered']:,} hubs) with zero rows dropped."
+        )
+    elif lod_notes["bucketed"]:
+        st.caption(
+            f"LOD view active: rendering {lod_notes['candidates_rendered']:,} of {len(df):,} candidates and "
+            f"{lod_notes['chargers_rendered']:,} of {len(chargers_df):,} hubs{guard_suffix}."
+        )
+    else:
+        st.caption(
+            f"Uncapped view active: rendering {lod_notes['candidates_rendered']:,} candidates and "
+            f"{lod_notes['chargers_rendered']:,} hubs{guard_suffix}."
+        )
+
     pdk_lat, pdk_lon, pdk_zoom = render_map_navigation_controls(
         key_prefix="national_pydeck_view",
-        default_lat=float(centroid.y),
-        default_lon=float(centroid.x),
-        default_zoom=float(dynamic_zoom),
-        context_key=polygon_str,
+        default_lat=float(focus_point[0] if focus_point else centroid.y),
+        default_lon=float(focus_point[1] if focus_point else centroid.x),
+        default_zoom=float(10.5 if focus_point else dynamic_zoom),
+        context_key=f"{polygon_str}:{focus_point}",
         label="3D Map Navigation Controls (Keyboard & Single-Pointer)",
     )
     view_state = pdk.ViewState(
@@ -2137,27 +2336,15 @@ def render_app() -> None:
         },
     }
 
-    if isolation_mode == "All Layers":
-        deck_kwargs: dict[str, Any] = {
-            "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
-            "layers": active_layers,
-            "initial_view_state": view_state,
-            "tooltip": tooltip,
-        }
-        try:
-            r = pdk.Deck(map_provider="carto", **deck_kwargs)
-        except TypeError:
-            r = pdk.Deck(**deck_kwargs)
-    else:
-        r = pdk.Deck(
-            map_style=None,
-            layers=active_layers,
-            initial_view_state=view_state,
-            tooltip=tooltip,
-        )
+    r = pdk.Deck(
+        map_style=PDK_STYLE_MAP.get(basemap_style, "light"),
+        layers=layers,
+        initial_view_state=view_state,
+        tooltip=tooltip,
+    )
 
     st.markdown(
-        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
+        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs and not lod_notes["arcs_guarded"]),
         unsafe_allow_html=True,
     )
 
@@ -2172,16 +2359,11 @@ def render_app() -> None:
 
     _safe_render_viz_summary(
         "3D National Grid Telemetry Map Summary",
-        (
-            f"Balancing authorities: {iso_names_str}. Layer focus: {layer_focus}. "
-            f"Isolation: {isolation_mode}. Mode: {visual_mode}. "
-            f"Displaying {len(df):,} candidate sites ({metric_label}: {metric_val:,}), "
-            f"{len(chargers_df):,} active EV hubs, and {len(trans_df):,} transmission corridor segments."
-        ),
+        f"Balancing authorities: {iso_names_str}. Full dataset rows: {len(df):,} candidates, {len(chargers_df):,} hubs.",
     )
 
     # ---------------------------------------------------------
-    # Ranked Candidate Shortlist Table & CSV / GeoJSON Export
+    # Ranked Candidate Shortlist Table & Exports (Full ISO Store)
     # ---------------------------------------------------------
     st.markdown("---")
     header_col, csv_col, geojson_col = st.columns([3, 1, 1])
@@ -2199,15 +2381,13 @@ def render_app() -> None:
         if not ranked_df.empty
         else b'{"type":"FeatureCollection","features":[]}'
     )
-    export_disabled = ranked_df.empty
-
     with csv_col:
         st.download_button(
             label="Export Ranked CSV",
             data=csv_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
-            disabled=export_disabled,
+            disabled=ranked_df.empty,
             use_container_width=True,
             key="national_download_csv",
         )
@@ -2217,7 +2397,7 @@ def render_app() -> None:
             data=geojson_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
-            disabled=export_disabled,
+            disabled=ranked_df.empty,
             use_container_width=True,
             key="national_download_geojson",
         )
@@ -2243,24 +2423,6 @@ def render_app() -> None:
             on_select="rerun",
             selection_mode="single-row",
             key="national_shortlist_table",
-            column_config={
-                "rank": st.column_config.NumberColumn("Rank", format="%d"),
-                "site_title": st.column_config.TextColumn("Site Name"),
-                "suitability_score": st.column_config.ProgressColumn(
-                    "Suitability Score",
-                    min_value=0.0,
-                    max_value=100.0,
-                    format="%.1f",
-                ),
-                "status": st.column_config.TextColumn("Classification"),
-                "dist_miles": st.column_config.NumberColumn("Nearest DCFC (mi)", format="%.2f"),
-                "trans_dist_miles": st.column_config.NumberColumn("Transmission Gap (mi)", format="%.2f"),
-                "real_grid_stress": st.column_config.NumberColumn("Grid Stress", format="%.1f"),
-                "j40_status": st.column_config.TextColumn("Justice40 DAC"),
-                "source_lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
-                "source_lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
-                "nearest_charger": st.column_config.TextColumn("Nearest Active DCFC"),
-            },
         )
         top_site = ranked_df.iloc[0]
         shortlist_summary = (
@@ -2308,7 +2470,7 @@ def render_app() -> None:
             )
 
     # ---------------------------------------------------------
-    # Keyboard-Accessible Site Selector + Site Due Diligence Dossier
+    # Dossier + One-Click Local Detail Zoom
     # ---------------------------------------------------------
     st.markdown("---")
     render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
@@ -2374,14 +2536,11 @@ def render_app() -> None:
         map_key_prefix="national_pydeck_view",
         focus_min_zoom=11.0,
     )
-
     if selected_site is None and table_selection and getattr(table_selection, "selection", None):
-        selected_rows = table_selection.selection.get("rows", [])
-        if selected_rows:
-            row_idx = selected_rows[0]
-            if 0 <= row_idx < len(ranked_df):
-                selected_site = ranked_df.iloc[row_idx].to_dict()
-                site_type = "candidate"
+        rows = table_selection.selection.get("rows", [])
+        if rows and 0 <= rows[0] < len(ranked_df):
+            selected_site = ranked_df.iloc[rows[0]].to_dict()
+            site_type = "candidate"
 
     if selected_site is None and chosen_key and chosen_key in site_lookup:
         site_type, selected_site = site_lookup[chosen_key]
@@ -2389,6 +2548,24 @@ def render_app() -> None:
     if selected_site:
         site_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
         site_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
+        z_col1, z_col2 = st.columns([1, 5])
+        with z_col1:
+            if st.button("Zoom to Detail", use_container_width=True):
+                st.session_state["lod_focus_point"] = (site_lat, site_lon)
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    f"Zoomed to local detail view around {selected_site.get('site_title', 'selected site')}.",
+                )
+                st.rerun()
+        with z_col2:
+            if focus_point and st.button("Reset ISO View"):
+                st.session_state.pop("lod_focus_point", None)
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    "Reset map viewport to full ISO view.",
+                )
+                st.rerun()
+
         site_iso_code = selected_site.get("site_iso_code")
         site_iso_name = selected_site.get("site_iso_name")
         if not site_iso_code or not site_iso_name:
@@ -2622,8 +2799,8 @@ def render_app() -> None:
                 st.markdown("✅ **Utility Interconnection:** Fully Energized.")
     else:
         st.info(
-            "👆 Click any 3D pillar (candidate gas station), green marker (active EV charger), "
-            "shortlist table row, or select a site from the keyboard selector above to load its Site Due Diligence Dossier."
+            "Click any 3D pillar (candidate gas station), green marker (active EV charger), "
+            "shortlist table row, or select a site from the keyboard selector above to load its Site Due Diligence Dossier and zoom to full local density."
         )
 
 
