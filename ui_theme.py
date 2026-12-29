@@ -133,10 +133,10 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
     iframe[title="streamlit_folium.st_folium"],
     .leaflet-container,
     .leaflet-tile-pane {{
-        color-scheme: normal;
+        color-scheme: light;
         filter: none !important;
         mix-blend-mode: normal !important;
-        background-color: var(--grid-bg-primary) !important;
+        background-color: #ffffff !important;
     }}
 
     [data-testid="stMetricValue"],

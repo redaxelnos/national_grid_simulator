@@ -76,11 +76,13 @@ from simulator.data_access import (
     verify_site_tract,
 )
 from simulator.map_rendering import (
+    ISOLATION_MODES,
     PDK_STYLE_MAP,
     STYLE_MAP,
     build_pydeck_layers,
     compute_zoom_for_bounds,
     create_folium_map,
+    filter_layers_for_isolation,
     get_tile_proxy_url,
     render_3d_telemetry_map,
     render_custom_boundary_selector,
@@ -109,6 +111,7 @@ __all__ = [
     "DEFAULT_RETAIL_PRICE_KWH",
     "GENERIC_DB_ERROR_MESSAGE",
     "HOURS_PER_YEAR",
+    "ISOLATION_MODES",
     "ISO_COMMERCIAL_RATE_PRESETS",
     "ISO_FOOTPRINTS",
     "MAX_CANDIDATE_ROWS",
@@ -147,6 +150,7 @@ __all__ = [
     "fetch_real_time_grid_load",
     "fetch_regional_sites",
     "fetch_transmission_lines",
+    "filter_layers_for_isolation",
     "format_load_display",
     "format_miles",
     "format_ports_display",
@@ -341,6 +345,7 @@ def render_app() -> None:
         chargers_df=chargers_df,
         iso_names_str=iso_names_str,
         context_key=context_key,
+        isolation_mode=sidebar.isolation_mode,
     )
 
     shortlist_selection = render_shortlist_panel(candidates_df)

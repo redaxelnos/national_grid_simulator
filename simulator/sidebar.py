@@ -27,6 +27,7 @@ from simulator.data_access import (
     geocode_location,
     probe_eia_endpoint,
 )
+from simulator.map_rendering import ISOLATION_MODES
 from tract_lookup import is_lookup_disabled_by_env
 
 LAYER_FOCUS_OPTIONS = [
@@ -34,7 +35,7 @@ LAYER_FOCUS_OPTIONS = [
     "Candidate Gas Station Retrofits Only",
     "Existing EV Charging Hubs Only",
 ]
-BASEMAP_STYLES = ["Voyager", "Positron", "Dark Matter"]
+BASEMAP_STYLES = ["Positron", "Voyager", "Dark Matter"]
 
 
 @dataclass
@@ -55,6 +56,7 @@ class SidebarState:
     live_lookup_enabled: bool
     camera_pitch: int = 45
     camera_bearing: int = 0
+    isolation_mode: str = "All Layers"
 
 
 def reset_drawn_boundary(session_state) -> None:
@@ -152,6 +154,16 @@ def render_sidebar() -> SidebarState:
     )
 
     st.sidebar.markdown("---")
+    render_heading("Layer Isolation Test", level=2, emoji="🧪", sidebar=True)
+    isolation_mode = st.sidebar.radio(
+        "Isolate One Layer (map_style=None)",
+        ISOLATION_MODES,
+        index=0,
+        key="layer_isolation_mode",
+        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
+    )
+
+    st.sidebar.markdown("---")
     render_heading("Map Overlays", level=2, emoji="🗺️", sidebar=True)
     show_transmission = st.sidebar.checkbox(
         CONTROL_SHOW_TRANSMISSION,
@@ -162,7 +174,7 @@ def render_sidebar() -> SidebarState:
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
         BASEMAP_STYLES,
-        index=2,
+        index=0,
         key="basemap_style_selector",
     )
 
@@ -235,6 +247,7 @@ def render_sidebar() -> SidebarState:
         live_lookup_enabled=live_lookup_enabled,
         camera_pitch=camera_pitch,
         camera_bearing=camera_bearing,
+        isolation_mode=isolation_mode,
     )
 
 

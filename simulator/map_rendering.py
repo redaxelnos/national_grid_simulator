@@ -23,15 +23,24 @@ from grid_domain import build_map_legend_html, build_tooltip_html
 from simulator.data_access import _get_secret, validate_custom_polygon
 from ui_theme import get_pydeck_tooltip_style
 
+ISOLATION_MODES: list[str] = [
+    "All Layers",
+    "Basemap Only (No Layers)",
+    "Candidate Columns Only",
+    "Chargers Only",
+    "Arcs Only",
+    "Transmission Only",
+]
+
 STYLE_MAP: dict[str, str] = {
-    "Voyager": "voyager",
     "Positron": "positron",
+    "Voyager": "voyager",
     "Dark Matter": "darkmatter",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
-    "Voyager": "road",
     "Positron": "light",
+    "Voyager": "road",
     "Dark Matter": "dark",
 }
 
@@ -50,7 +59,7 @@ def create_folium_map(
     boundary_geojson: dict | None = None,
 ) -> folium.Map:
     """Build a fresh Folium map using keyless CARTO tiles or an explicit tile proxy URL."""
-    style_slug = STYLE_MAP.get(style_key, "darkmatter")
+    style_slug = STYLE_MAP.get(style_key, "positron")
     if tile_proxy_url:
         tile_url = tile_proxy_url.replace("{style}", style_slug)
     else:
@@ -307,6 +316,32 @@ def build_pydeck_layers(
     return layers
 
 
+def filter_layers_for_isolation(
+    layers: list[pdk.Layer],
+    isolation_mode: str,
+) -> list[pdk.Layer]:
+    """Filter PyDeck layers according to the selected layer-isolation diagnostic mode."""
+    if isolation_mode == "Basemap Only (No Layers)":
+        return []
+    if isolation_mode == "Candidate Columns Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "candidate_sites"]
+    if isolation_mode == "Chargers Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") in {"charger_halo", "charger_core"}]
+    if isolation_mode == "Arcs Only":
+        return [
+            lyr
+            for lyr in layers
+            if getattr(lyr, "id", "") in {"deficit_arcs", "charger_distance_arcs"}
+        ]
+    if isolation_mode == "Transmission Only":
+        return [
+            lyr
+            for lyr in layers
+            if getattr(lyr, "id", "") in {"transmission_lines", "transmission_lines_layer"}
+        ]
+    return layers
+
+
 def _build_selectable_site_options(
     candidates_df: pd.DataFrame,
     chargers_df: pd.DataFrame,
@@ -357,6 +392,7 @@ def render_3d_telemetry_map(
     chargers_df: pd.DataFrame,
     iso_names_str: str,
     context_key: str,
+    isolation_mode: str = "All Layers",
 ) -> tuple[Any, tuple[str, dict[str, Any]] | None]:
     """Render 3D PyDeck telemetry map, keyboard navigation, legend, summary, and accessible table."""
     render_heading("3D National Grid Telemetry Map", level=2, emoji="🌐")
@@ -375,7 +411,7 @@ def render_3d_telemetry_map(
         context_key=context_key,
     )
 
-    layers = build_pydeck_layers(
+    all_layers = build_pydeck_layers(
         trans_df=trans_df,
         candidates_df=candidates_df,
         chargers_df=chargers_df,
@@ -383,26 +419,38 @@ def render_3d_telemetry_map(
         show_transmission=show_transmission,
         show_arcs=show_arcs,
     )
+    active_layers = filter_layers_for_isolation(all_layers, isolation_mode)
 
-    deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
-        "initial_view_state": pdk.ViewState(
-            latitude=view_lat,
-            longitude=view_lon,
-            zoom=view_zoom,
-            pitch=45,
-            bearing=0,
-        ),
-        "layers": layers,
-        "tooltip": {
-            "html": build_tooltip_html(include_iso_telemetry=True),
-            "style": get_pydeck_tooltip_style(),
-        },
+    view_state = pdk.ViewState(
+        latitude=view_lat,
+        longitude=view_lon,
+        zoom=view_zoom,
+        pitch=45,
+        bearing=0,
+    )
+    tooltip = {
+        "html": build_tooltip_html(include_iso_telemetry=True),
+        "style": get_pydeck_tooltip_style(),
     }
-    try:
-        deck = pdk.Deck(map_provider="carto", **deck_kwargs)
-    except TypeError:
-        deck = pdk.Deck(**deck_kwargs)
+
+    if isolation_mode == "All Layers":
+        deck_kwargs: dict[str, Any] = {
+            "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+            "initial_view_state": view_state,
+            "layers": active_layers,
+            "tooltip": tooltip,
+        }
+        try:
+            deck = pdk.Deck(map_provider="carto", **deck_kwargs)
+        except TypeError:
+            deck = pdk.Deck(**deck_kwargs)
+    else:
+        deck = pdk.Deck(
+            map_style=None,
+            initial_view_state=view_state,
+            layers=active_layers,
+            tooltip=tooltip,
+        )
 
     selection_event = st.pydeck_chart(
         deck,
@@ -421,6 +469,7 @@ def render_3d_telemetry_map(
     charger_count = 0 if chargers_df is None else len(chargers_df)
     summary_text = (
         f"Governing jurisdiction: {iso_names_str}. "
+        f"Isolation: {isolation_mode}. "
         f"Displaying {cand_count:,} candidate retrofit sites and {charger_count:,} active EV hubs "
         f"in {'Grid Stress Index' if is_stress_mode else 'Distance to Nearest Fast Charger'} mode."
     )
