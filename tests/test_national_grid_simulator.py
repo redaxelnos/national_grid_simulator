@@ -28,8 +28,8 @@ import national_grid_simulator as ngs
 from grid_domain import ISO_FOOTPRINTS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_PATH = str(REPO_ROOT / "national_grid_simulator.py")
-SCRIPT_PATH = APP_PATH
+APP_PATH = REPO_ROOT / "national_grid_simulator.py"
+SCRIPT_PATH = str(APP_PATH)
 CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
 VCS_COMMIT_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*@\s*git\+https://.+@[0-9a-f]{40}(#.*)?$")
 
@@ -406,11 +406,6 @@ def test_custom_draw_preserves_polygon_across_basemap_switch_and_scoped_reset() 
         assert not at.exception
         assert "drawn_polygon_geojson" not in at.session_state
         assert at.session_state["basemap_style_selector"] == "Dark Matter"
-    st.cache_data.clear()
-    st.cache_resource.clear()
-    yield
-    st.cache_data.clear()
-    st.cache_resource.clear()
 
 
 def _make_fake_conn(closed: int = 0):
@@ -816,7 +811,6 @@ def test_missing_secrets_renders_eia_offline_badge_and_db_setup_banner(monkeypat
     monkeypatch.delenv("EIA_API_KEY", raising=False)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=30)
-    at = AppTest.from_file(APP_PATH, default_timeout=30)
     at.run()
 
     assert not at.exception
