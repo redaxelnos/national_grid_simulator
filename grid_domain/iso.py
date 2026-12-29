@@ -6,8 +6,9 @@ import logging
 import math
 import re
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Iterable
+from typing import Any
 from urllib.parse import quote
 
 import numpy as np
