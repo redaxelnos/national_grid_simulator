@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
 import os
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -24,8 +25,7 @@ import requests
 import streamlit as st
 from folium.plugins import Draw
 from psycopg2.pool import ThreadedConnectionPool
-from shapely.errors import GEOSException
-from shapely.geometry import MultiPolygon, Polygon, box, shape
+from shapely.geometry import box
 from streamlit_folium import st_folium
 
 from custom_sites import (
@@ -122,11 +122,41 @@ from grid_domain import (
     estimate_national_site_defaults as estimate_national_site_defaults,
 )
 from shortlist_utils import (
+    COMPARISON_BASKET_STATE_KEY,
+    COMPARISON_WARNING_STATE_KEY,
     DEFAULT_WEIGHTS,
+    MAX_COMPARISON_SITES,
     SHORTLIST_DISPLAY_COLUMNS,
+    basket_to_dataframe,
+    compute_comparison_best_flags,
     compute_suitability_scores,
     export_shortlist_csv,
     export_shortlist_geojson,
+    format_coordinates,
+    is_site_pinned,
+    make_site_key,
+    pin_site_to_basket,
+    pin_sites_to_basket,
+    sync_basket_with_ranked_df,
+    unpin_site_from_basket,
+)
+from spatial_validation import (
+    CONUS_BOUNDS as CONUS_BOUNDS,
+)
+from spatial_validation import (
+    MAX_CUSTOM_POLYGON_AREA_DEG2 as MAX_CUSTOM_POLYGON_AREA_DEG2,
+)
+from spatial_validation import (
+    MAX_CUSTOM_POLYGON_VERTICES as MAX_CUSTOM_POLYGON_VERTICES,
+)
+from spatial_validation import (
+    MAX_GEOJSON_TEXT_BYTES as MAX_GEOJSON_TEXT_BYTES,
+)
+from spatial_validation import (
+    _validate_geojson_coordinates as _validate_geojson_coordinates,
+)
+from spatial_validation import (
+    validate_custom_polygon as validate_custom_polygon,
 )
 
 # Optional / sibling modules loaded defensively across PR revisions
@@ -335,21 +365,6 @@ RENDER_MODES = [
 
 DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
-CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)
-MAX_CUSTOM_POLYGON_VERTICES = 500
-
-
-def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
-    if "bounds" in info and info["bounds"] is not None:
-        return tuple(info["bounds"])
-    if "polygon" in info and info["polygon"] is not None:
-        return tuple(info["polygon"].bounds)
-    return CONUS_BOUNDS
-
-
-MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
-    (b[2] - b[0]) * (b[3] - b[1]) for b in (_iso_bounds(info) for info in ISO_FOOTPRINTS.values())
-)
 
 STYLE_MAP = {
     "Positron": "positron",
@@ -644,115 +659,6 @@ def verify_site_tract(lat: float, lon: float, enabled: bool):
 def canonicalize_polygon_geojson(polygon) -> str:
     normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
     return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
-
-
-def _validate_geojson_coordinates(geom_dict: dict[str, Any], max_vertices: int):
-    geom_type = geom_dict.get("type")
-    coords = geom_dict.get("coordinates")
-    if not isinstance(coords, (list, tuple)):
-        return None, "Drawn polygon coordinates are malformed."
-
-    polygons = [coords] if geom_type == "Polygon" else coords
-    total = 0
-    for poly in polygons:
-        if not isinstance(poly, (list, tuple)):
-            return None, "Drawn polygon coordinates are malformed."
-        for ring in poly:
-            if not isinstance(ring, (list, tuple)):
-                return None, "Drawn polygon coordinates are malformed."
-            total += len(ring)
-            if total > max_vertices:
-                return (
-                    None,
-                    f"Drawn polygon has too many vertices (maximum {max_vertices}). "
-                    "Please simplify your boundary.",
-                )
-            for coord in ring:
-                if not isinstance(coord, (list, tuple)) or len(coord) < 2:
-                    return None, "Drawn polygon coordinates are malformed."
-                x, y = coord[0], coord[1]
-                if (
-                    isinstance(x, bool)
-                    or isinstance(y, bool)
-                    or not isinstance(x, (int, float))
-                    or not isinstance(y, (int, float))
-                    or not (math.isfinite(x) and math.isfinite(y))
-                ):
-                    return None, "Drawn polygon contains non-finite coordinates."
-    return total, None
-
-
-def validate_custom_polygon(geom_dict: Any):
-    if not isinstance(geom_dict, dict):
-        return None, "Drawn geometry is missing or malformed."
-
-    geom_type = geom_dict.get("type")
-    if geom_type not in ("Polygon", "MultiPolygon"):
-        return (
-            None,
-            f"Only Polygon or MultiPolygon boundaries are supported (received '{geom_type}').",
-        )
-
-    _, precheck_err = _validate_geojson_coordinates(geom_dict, MAX_CUSTOM_POLYGON_VERTICES)
-    if precheck_err:
-        return None, precheck_err
-
-    try:
-        geom = shape(geom_dict)
-    except (ValueError, TypeError, AttributeError, KeyError, GEOSException):
-        return None, "Could not parse drawn geometry into a valid polygon."
-
-    if not isinstance(geom, (Polygon, MultiPolygon)):
-        return (
-            None,
-            f"Only Polygon or MultiPolygon boundaries are supported (received '{geom.geom_type}').",
-        )
-
-    if geom.is_empty:
-        return None, "Drawn polygon is empty. Please draw a closed area on the map."
-
-    polygons = [geom] if isinstance(geom, Polygon) else list(geom.geoms)
-    vertex_count = 0
-    for poly in polygons:
-        for ring in [poly.exterior, *poly.interiors]:
-            coords = list(ring.coords)
-            vertex_count += len(coords)
-            if vertex_count > MAX_CUSTOM_POLYGON_VERTICES:
-                return (
-                    None,
-                    f"Drawn polygon has too many vertices (maximum {MAX_CUSTOM_POLYGON_VERTICES}). "
-                    "Please simplify your boundary.",
-                )
-            for coord in coords:
-                if len(coord) < 2 or not (math.isfinite(coord[0]) and math.isfinite(coord[1])):
-                    return None, "Drawn polygon contains non-finite coordinates."
-
-    if not geom.is_valid:
-        return (
-            None,
-            "Drawn polygon is invalid or self-intersecting. Please draw a simple closed boundary.",
-        )
-
-    if geom.area <= 0:
-        return None, "Drawn polygon must enclose a non-zero area."
-
-    minx, miny, maxx, maxy = geom.bounds
-    conus_minx, conus_miny, conus_maxx, conus_maxy = CONUS_BOUNDS
-    if minx < conus_minx or miny < conus_miny or maxx > conus_maxx or maxy > conus_maxy:
-        return (
-            None,
-            "Drawn polygon extends outside the continental U.S. service area "
-            f"(lon {conus_minx} to {conus_maxx}, lat {conus_miny} to {conus_maxy}).",
-        )
-
-    if geom.area > MAX_CUSTOM_POLYGON_AREA_DEG2:
-        return (
-            None,
-            f"Drawn polygon area ({geom.area:.1f} deg²) exceeds the maximum allowed "
-            f"({MAX_CUSTOM_POLYGON_AREA_DEG2:.1f} deg²). Please draw a smaller region or select a preset ISO.",
-        )
-
-    return geom, None
 
 
 def clear_focus_state(session_state) -> None:
@@ -1754,7 +1660,7 @@ def create_folium_map(
             tiles="OpenStreetMap",
         )
     Draw(
-        export=False,
+        export=True,
         draw_options={
             "polyline": False,
             "circle": False,
@@ -1984,6 +1890,61 @@ def _append_guarded_arc_layer(
     lod_notes["arcs_rendered"] = len(arc_layer_df)
 
 
+def _append_pinned_sites_highlight_layer(
+    layers: list[pdk.Layer],
+    pinned_sites: Sequence[Mapping[str, Any]] | None,
+    lod_notes: dict[str, Any],
+) -> None:
+    """Append a distinct high-contrast ring overlay for all pinned comparison finalists."""
+    if not pinned_sites:
+        return
+
+    rows: list[dict[str, Any]] = []
+    for idx, site in enumerate(pinned_sites, start=1):
+        raw_lat = site.get("source_lat", site.get("lat"))
+        raw_lon = site.get("source_lon", site.get("lon"))
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            continue
+        rows.append(
+            {
+                "source_lon": lon,
+                "source_lat": lat,
+                "site_title": str(site.get("site_title", f"Finalist #{idx}")),
+                "pin_order": idx,
+            }
+        )
+
+    if not rows:
+        return
+
+    pinned_df = pd.DataFrame(rows)
+    layers.append(
+        pdk.Layer(
+            "ScatterplotLayer",
+            id="pinned_comparison_sites",
+            data=pinned_df,
+            get_position=["source_lon", "source_lat"],
+            filled=False,
+            stroked=True,
+            get_line_color=[0, 255, 136, 255],
+            get_line_width=3.5,
+            line_width_units="pixels",
+            radius_units="meters",
+            get_radius=450,
+            radius_min_pixels=11,
+            radius_max_pixels=22,
+            pickable=False,
+            auto_highlight=False,
+        )
+    )
+    lod_notes["pinned_rendered"] = len(pinned_df)
+
+
 def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -2001,6 +1962,7 @@ def build_viewport_deck_layers(
     uncapped_all_points: bool = False,
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
+    pinned_sites: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
     lod_notes: dict[str, Any] = {
@@ -2009,6 +1971,7 @@ def build_viewport_deck_layers(
         "transmission_rendered": 0,
         "arcs_rendered": 0,
         "arcs_sampled": 0,
+        "pinned_rendered": 0,
         "bucketed": False,
         "arcs_guarded": False,
         "halos_guarded": False,
@@ -2103,6 +2066,7 @@ def build_viewport_deck_layers(
             top_n_arcs=top_n_arcs,
             is_stress_mode=is_stress_mode,
         )
+        _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
         return layers, lod_notes
 
     # Point/Column views (bucketed LOD default or uncapped all points)
@@ -2257,6 +2221,7 @@ def build_viewport_deck_layers(
             )
         )
 
+    _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
     return layers, lod_notes
 
 
@@ -2271,6 +2236,244 @@ def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str 
     if sel_objects.get("all_points_hexagon"):
         return sel_objects["all_points_hexagon"][0], "hexagon"
     return None, None
+
+
+def _extract_selected_table_rows(selection_obj: Any) -> list[int]:
+    """Extract selected row indices from a Streamlit dataframe selection state."""
+    if selection_obj is None:
+        return []
+    selection = (
+        selection_obj.get("selection")
+        if isinstance(selection_obj, Mapping)
+        else getattr(selection_obj, "selection", None)
+    )
+    if not isinstance(selection, Mapping):
+        return []
+    raw_rows = selection.get("rows", [])
+    rows: list[int] = []
+    for item in raw_rows:
+        try:
+            rows.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def _lookup_ranked_site(
+    site: Mapping[str, Any],
+    ranked_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """Enrich a clicked map candidate site with its current ranked_df metrics if available."""
+    base = dict(site)
+    if ranked_df is None or ranked_df.empty:
+        return base
+    target_key = make_site_key(base)
+    for record in ranked_df.to_dict(orient="records"):
+        if make_site_key(record) == target_key:
+            merged = dict(base)
+            merged.update(record)
+            return merged
+    return base
+
+
+def _format_metric_number(value: Any, decimals: int = 1, suffix: str = "") -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if not math.isfinite(num):
+        return "N/A"
+    return f"{num:.{decimals}f}{suffix}"
+
+
+def _build_comparison_card_html(
+    site: Mapping[str, Any],
+    best_flags: Mapping[str, set[str]],
+    fallback_rank: int,
+) -> str:
+    """Build accessible WCAG 2.2 AA HTML for a single pinned finalist comparison card."""
+    site_key = make_site_key(site)
+    raw_rank = site.get("rank")
+    try:
+        rank_label = (
+            f"#{int(raw_rank)}"
+            if raw_rank is not None and pd.notna(raw_rank)
+            else f"#{fallback_rank}"
+        )
+    except (TypeError, ValueError):
+        rank_label = f"#{fallback_rank}"
+
+    site_title = html.escape(str(site.get("site_title", "Unknown Site")))
+    status_text = html.escape(str(site.get("status", "N/A")))
+    j40_text = html.escape(str(site.get("j40_status", "No")))
+    nearest_hub = html.escape(normalize_text_field(site.get("nearest_charger"), "Unknown Charger"))
+    coords_text = html.escape(
+        format_coordinates(
+            site.get("source_lat", site.get("lat")),
+            site.get("source_lon", site.get("lon")),
+        )
+    )
+
+    suitability_str = _format_metric_number(site.get("suitability_score"), decimals=1)
+    dist_str = _format_metric_number(site.get("dist_miles"), decimals=2, suffix=" mi")
+    trans_str = _format_metric_number(site.get("trans_dist_miles"), decimals=2, suffix=" mi")
+    stress_str = _format_metric_number(site.get("real_grid_stress"), decimals=1)
+
+    rows: list[tuple[str, str, bool]] = [
+        (
+            "Suitability Score",
+            suitability_str,
+            site_key in best_flags.get("suitability_score", set()),
+        ),
+        ("Classification", status_text, False),
+        ("EV Desert / Nearest DCFC", dist_str, site_key in best_flags.get("dist_miles", set())),
+        ("Transmission Gap", trans_str, site_key in best_flags.get("trans_dist_miles", set())),
+        ("Grid Stress Index", stress_str, site_key in best_flags.get("real_grid_stress", set())),
+        ("Justice40 DAC", j40_text, site_key in best_flags.get("is_j40_dac", set())),
+        ("Nearest DCFC Hub", nearest_hub, False),
+        ("Coordinates", coords_text, False),
+    ]
+
+    row_html_parts: list[str] = []
+    for label, value, is_best in rows:
+        value_cls = (
+            "comparison-metric-value comparison-metric-best"
+            if is_best
+            else "comparison-metric-value"
+        )
+        best_marker = " ★" if is_best else ""
+        row_html_parts.append(
+            "<div class='comparison-metric-row'>"
+            f"<span class='comparison-metric-label'>{html.escape(label)}</span>"
+            f"<span class='{value_cls}'>{value}{best_marker}</span>"
+            "</div>"
+        )
+
+    return (
+        "<div class='comparison-card' role='region' "
+        f"aria-label='Comparison card for {site_title}'>"
+        "<div class='comparison-card-header'>"
+        f"<span class='comparison-rank-badge'>{html.escape(rank_label)}</span>"
+        f"<span class='comparison-site-title'>{site_title}</span>"
+        "</div>" + "".join(row_html_parts) + "</div>"
+    )
+
+
+def _render_comparison_panel(
+    basket: list[dict[str, Any]],
+    primary_iso_code: str,
+) -> None:
+    """Render the Side-by-Side Site Comparison matrix and curated export toolbar."""
+    st.markdown("---")
+    count = len(basket)
+    basket_df = basket_to_dataframe(basket)
+
+    def _build_cmp_csv_payload() -> bytes:
+        return export_shortlist_csv(basket_df) if not basket_df.empty else b""
+
+    def _build_cmp_geojson_payload() -> bytes:
+        return (
+            export_shortlist_geojson(basket_df)
+            if not basket_df.empty
+            else b'{"type":"FeatureCollection","features":[]}'
+        )
+
+    title_col, csv_col, geo_col, clear_col = st.columns([3.2, 1.3, 1.4, 0.9])
+    with title_col:
+        st.markdown(
+            f"### ⚖️ Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)"
+            f"<span class='comparison-count-pill'>{count} of {MAX_COMPARISON_SITES} finalists pinned</span>",
+            unsafe_allow_html=True,
+        )
+    with csv_col:
+        st.download_button(
+            "⬇️ Export Comparison CSV",
+            data=_build_cmp_csv_payload,
+            file_name=f"site_comparison_{primary_iso_code.lower()}.csv",
+            mime="text/csv",
+            on_click="ignore",
+            disabled=basket_df.empty,
+            width="stretch",
+            type="primary" if not basket_df.empty else "secondary",
+            key="comparison_download_csv",
+        )
+    with geo_col:
+        st.download_button(
+            "🗺️ Export Comparison GeoJSON",
+            data=_build_cmp_geojson_payload,
+            file_name=f"site_comparison_{primary_iso_code.lower()}.geojson",
+            mime="application/geo+json",
+            on_click="ignore",
+            disabled=basket_df.empty,
+            width="stretch",
+            key="comparison_download_geojson",
+        )
+    with clear_col:
+        if st.button(
+            "Clear All",
+            disabled=count == 0,
+            width="stretch",
+            key="comparison_clear_all",
+        ):
+            st.session_state[COMPARISON_BASKET_STATE_KEY] = []
+            st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+            st.rerun()
+
+    warning_msg = st.session_state.get(COMPARISON_WARNING_STATE_KEY)
+    if warning_msg:
+        st.warning(f"⚠️ {warning_msg}")
+
+    if count == 0:
+        st.info(
+            "Pin 2 to 5 candidate sites using **Pin Selected Rows** above or **Pin to Compare** "
+            "in the Site Due Diligence Dossier to compare finalists side by side and export curated packets."
+        )
+        return
+
+    if count == 1:
+        st.caption(
+            "1 finalist pinned - pin at least 1 more site (2-5 finalists) to highlight best-in-row metrics side by side."
+        )
+    else:
+        st.caption(
+            "Best-performing value in each metric row is highlighted in emerald with ★ "
+            "(highest Suitability Score & EV Desert distance, lowest Transmission Gap & Grid Stress, Justice40 DAC eligible)."
+        )
+
+    best_flags = compute_comparison_best_flags(basket)
+    card_cols = st.columns(count)
+    for idx, (col, site) in enumerate(zip(card_cols, basket, strict=True)):
+        site_key = make_site_key(site)
+        s_lat = site.get("source_lat", site.get("lat"))
+        s_lon = site.get("source_lon", site.get("lon"))
+        with col:
+            st.markdown(
+                _build_comparison_card_html(site, best_flags, fallback_rank=idx + 1),
+                unsafe_allow_html=True,
+            )
+            btn_zoom_col, btn_rm_col = st.columns(2)
+            with btn_zoom_col:
+                if st.button(
+                    "🔎 Zoom",
+                    key=f"cmp_zoom_{idx}",
+                    width="stretch",
+                ):
+                    try:
+                        st.session_state["lod_focus_point"] = (float(s_lat), float(s_lon))
+                    except (TypeError, ValueError):
+                        pass
+                    st.rerun()
+            with btn_rm_col:
+                if st.button(
+                    "Remove",
+                    key=f"cmp_remove_{idx}",
+                    width="stretch",
+                ):
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
+                        basket, site_key
+                    )
+                    st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    st.rerun()
 
 
 # ---------------------------------------------------------
@@ -2374,6 +2577,8 @@ def render_app() -> None:
     st.session_state.setdefault("draw_map_zoom", DEFAULT_MAP_ZOOM)
     st.session_state.setdefault("draw_search_label", None)
     st.session_state.setdefault("draw_reset_nonce", 0)
+    st.session_state.setdefault(COMPARISON_BASKET_STATE_KEY, [])
+    st.session_state.setdefault(COMPARISON_WARNING_STATE_KEY, None)
 
     st.sidebar.header("🎯 Spatial Boundary Tool")
     input_mode = st.sidebar.radio(
@@ -2712,10 +2917,34 @@ def render_app() -> None:
                 map_key_prefix="boundary_map_view",
             )
             if form_polygon is not None:
-                active_polygon = form_polygon
+                form_geojson = (
+                    form_polygon
+                    if isinstance(form_polygon, dict)
+                    else getattr(form_polygon, "__geo_interface__", None)
+                )
+                validated_form_polygon, form_validation_error = validate_custom_polygon(
+                    form_geojson
+                )
+                if form_validation_error or validated_form_polygon is None:
+                    st.warning(
+                        f"⚠️ Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
+                    )
+                    st.session_state.pop("drawn_polygon_geojson", None)
+                    st.stop()
+                active_polygon = validated_form_polygon
 
         saved_geojson = st.session_state.get("drawn_polygon_geojson")
-        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=saved_geojson)
+        validated_saved_polygon = None
+        saved_validation_error = None
+        if saved_geojson:
+            validated_saved_polygon, saved_validation_error = validate_custom_polygon(saved_geojson)
+
+        map_saved_geojson = (
+            validated_saved_polygon.__geo_interface__
+            if validated_saved_polygon is not None and not saved_validation_error
+            else None
+        )
+        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=map_saved_geojson)
         draw_map_key = f"interactive_map_{basemap_style}_{st.session_state['draw_reset_nonce']}"
 
         draw_output = st_folium(
@@ -2730,15 +2959,21 @@ def render_app() -> None:
             geom_dict = draw_output["last_active_drawing"].get("geometry")
             if geom_dict:
                 validated_polygon, validation_error = validate_custom_polygon(geom_dict)
-                if validation_error:
-                    st.warning(f"⚠️ Invalid custom boundary: {validation_error}")
+                if validation_error or validated_polygon is None:
+                    st.warning(
+                        f"⚠️ Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
+                    )
                     st.stop()
-                st.session_state["drawn_polygon_geojson"] = geom_dict
+                st.session_state["drawn_polygon_geojson"] = validated_polygon.__geo_interface__
                 active_polygon = validated_polygon
         elif saved_geojson and active_polygon is None:
-            validated_polygon, validation_error = validate_custom_polygon(saved_geojson)
-            if not validation_error:
-                active_polygon = validated_polygon
+            if saved_validation_error or validated_saved_polygon is None:
+                st.warning(
+                    f"⚠️ Invalid custom boundary: {saved_validation_error or 'Boundary validation failed.'}"
+                )
+                st.session_state.pop("drawn_polygon_geojson", None)
+                st.stop()
+            active_polygon = validated_saved_polygon
 
     scope_polygon_str = canonicalize_polygon_geojson(active_polygon) if active_polygon else "none"
     scope_signature = f"{input_mode}:{selected_iso_key or 'custom'}:{scope_polygon_str}"
@@ -2802,6 +3037,20 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # PostGIS Spatial Queries (Full ISO Store)
     # ---------------------------------------------------------
+    if selected_iso_info is None and input_mode != CONTROL_UPLOAD_CUSTOM_SITES:
+        active_geojson = (
+            active_polygon
+            if isinstance(active_polygon, dict)
+            else getattr(active_polygon, "__geo_interface__", None)
+        )
+        validated_active, active_validation_error = validate_custom_polygon(active_geojson)
+        if active_validation_error or validated_active is None:
+            st.warning(
+                f"⚠️ Invalid custom boundary: {active_validation_error or 'Boundary validation failed.'}"
+            )
+            st.stop()
+        active_polygon = validated_active
+
     polygon_str = canonicalize_polygon_geojson(active_polygon)
     cand_cap = FULL_ISO_CANDIDATE_CAP if full_iso_mode else MAX_CANDIDATE_ROWS
     chg_cap = FULL_ISO_CHARGER_CAP if full_iso_mode else MAX_CHARGER_ROWS
@@ -3022,6 +3271,11 @@ def render_app() -> None:
         if not df.empty
         else pd.DataFrame()
     )
+    comparison_basket = sync_basket_with_ranked_df(
+        st.session_state.get(COMPARISON_BASKET_STATE_KEY, []),
+        ranked_df,
+    )
+    st.session_state[COMPARISON_BASKET_STATE_KEY] = comparison_basket
     chargers_df = _enrich_active_chargers_cached(
         chg_dataset_key,
         effective_cand_cap,
@@ -3128,6 +3382,7 @@ def render_app() -> None:
         uncapped_all_points=uncapped_all_points,
         force_arcs=force_arcs,
         focus_point=focus_point,
+        pinned_sites=comparison_basket,
     )
 
     guard_bits: list[str] = []
@@ -3194,6 +3449,7 @@ def render_app() -> None:
             show_chargers=show_chargers,
             show_transmission=show_transmission,
             render_mode=effective_render_mode,
+            pinned_count=len(comparison_basket),
         ),
         unsafe_allow_html=True,
     )
@@ -3216,9 +3472,38 @@ def render_app() -> None:
     # Ranked Candidate Shortlist Table & Exports (Full ISO Store)
     # ---------------------------------------------------------
     st.markdown("---")
-    header_col, csv_col, geojson_col = st.columns([3, 1, 1])
+    pre_selected_rows = [
+        idx
+        for idx in _extract_selected_table_rows(st.session_state.get("national_shortlist_table"))
+        if 0 <= idx < len(ranked_df)
+    ]
+
+    header_col, pin_col, csv_col, geojson_col = st.columns([2.6, 1.2, 1.1, 1.1])
     with header_col:
         st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
+
+    with pin_col:
+        pin_label = (
+            f"📌 Pin Selected Rows ({len(pre_selected_rows)})"
+            if pre_selected_rows
+            else "📌 Pin Selected Rows"
+        )
+        if st.button(
+            pin_label,
+            disabled=ranked_df.empty or not pre_selected_rows,
+            width="stretch",
+            type="primary" if pre_selected_rows else "secondary",
+            key="pin_selected_rows_btn",
+        ):
+            selected_records = [ranked_df.iloc[idx].to_dict() for idx in pre_selected_rows]
+            updated_basket, _counts, limit_warning = pin_sites_to_basket(
+                comparison_basket,
+                selected_records,
+                max_sites=MAX_COMPARISON_SITES,
+            )
+            st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+            st.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+            st.rerun()
 
     def _build_csv_payload() -> bytes:
         return export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
@@ -3261,9 +3546,14 @@ def render_app() -> None:
             width="stretch",
             hide_index=True,
             on_select="rerun",
-            selection_mode="single-row",
+            selection_mode="multi-row",
             key="national_shortlist_table",
         )
+
+    # ---------------------------------------------------------
+    # Side-by-Side Site Comparison Basket & Curated Exports
+    # ---------------------------------------------------------
+    _render_comparison_panel(comparison_basket, primary_iso_code)
 
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
@@ -3312,10 +3602,14 @@ def render_app() -> None:
                 site_centers[site_id] = (c_lat, c_lon)
 
     selected_site, site_type = parse_map_selection(map_selection)
-    if selected_site is None and table_selection and getattr(table_selection, "selection", None):
-        rows = table_selection.selection.get("rows", [])
-        if rows and 0 <= rows[0] < len(ranked_df):
-            selected_site = ranked_df.iloc[rows[0]].to_dict()
+    if selected_site is None:
+        rows = [
+            idx
+            for idx in _extract_selected_table_rows(table_selection)
+            if 0 <= idx < len(ranked_df)
+        ]
+        if rows:
+            selected_site = ranked_df.iloc[rows[-1]].to_dict()
             site_type = "candidate"
 
     pointer_selected_id: str | None = None
@@ -3378,6 +3672,39 @@ def render_app() -> None:
         st.session_state["national_map_view_lat"] = float(centroid.y)
         st.session_state["national_map_view_lon"] = float(centroid.x)
         st.session_state["national_map_view_zoom"] = float(dynamic_zoom)
+
+    if selected_site is not None and site_type == "candidate":
+        enriched_selected = _lookup_ranked_site(selected_site, ranked_df)
+        active_key = make_site_key(enriched_selected)
+        currently_pinned = is_site_pinned(comparison_basket, enriched_selected)
+        basket_count = len(comparison_basket)
+        toggle_label = (
+            f"📌 Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            if currently_pinned
+            else f"📌 Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+        )
+        pin_toggle_col, _ = st.columns([1.8, 4.2])
+        with pin_toggle_col:
+            if st.button(
+                toggle_label,
+                key="dossier_pin_toggle_btn",
+                width="stretch",
+                type="secondary" if currently_pinned else "primary",
+            ):
+                if currently_pinned:
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
+                        comparison_basket, active_key
+                    )
+                    st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                else:
+                    updated_basket, _status, limit_warning = pin_site_to_basket(
+                        comparison_basket,
+                        enriched_selected,
+                        max_sites=MAX_COMPARISON_SITES,
+                    )
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+                    st.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+                st.rerun()
 
     render_site_dossier(
         selected_site=selected_site,
