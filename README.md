@@ -30,7 +30,7 @@ Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) usin
 | --- | --- |
 | `national_grid_simulator.py` | Main Streamlit application, ISO footprint resolver, EIA-930 API client, PostGIS spatial queries, Folium boundary drawer, PyDeck 3D engine, and CAPEX dossier. |
 | `requirements.txt` | Pinned Python 3.11 package dependencies (including `numpy`). |
-| `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 500` MB) and shared dark theme tokens. |
+| `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 200` MB) and shared dark theme tokens. |
 | `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `CARTO_API_KEY`). |
 | `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
 | `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |

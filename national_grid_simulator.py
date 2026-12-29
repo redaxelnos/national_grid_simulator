@@ -179,6 +179,8 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_CANDIDATE_ROWS = 5000
 MAX_CHARGER_ROWS = 5000
 MAX_TRANSMISSION_ROWS = 2500
+DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE = 0.001
+DEFAULT_TRANSMISSION_COORD_PRECISION = 5
 FULL_ISO_CANDIDATE_CAP = 50000
 FULL_ISO_CHARGER_CAP = 50000
 FULL_ISO_TRANSMISSION_CAP = 25000
@@ -192,6 +194,75 @@ LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
+
+CANDIDATE_LAYER_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+    "elevation",
+    "site_title",
+    "status",
+    "dist_miles_str",
+    "trans_dist_miles_str",
+    "stress_display",
+    "site_iso_name",
+    "site_iso_code",
+    "site_load_display",
+    "target_lat",
+    "target_lon",
+    "nearest_charger",
+    "dist_miles",
+)
+CANDIDATE_SCATTER_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+)
+CANDIDATE_COLUMN_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "pillar_color",
+    "elevation",
+)
+CHARGER_CORE_LAYER_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_core",
+    "site_title",
+    "status",
+    "dist_miles_str",
+    "trans_dist_miles_str",
+    "stress_display",
+    "site_iso_name",
+    "site_iso_code",
+    "site_load_display",
+    "dist_miles",
+)
+CHARGER_CORE_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_core",
+)
+CHARGER_HALO_LAYER_COLUMNS: tuple[str, ...] = (
+    "lon",
+    "lat",
+    "color_halo",
+)
+ARC_LAYER_COLUMNS: tuple[str, ...] = (
+    "source_lon",
+    "source_lat",
+    "target_lon",
+    "target_lat",
+    "arc_color",
+    "arc_target_color",
+    "arc_width",
+    "arc_height",
+)
+TRANSMISSION_LAYER_COLUMNS: tuple[str, ...] = (
+    "path",
+    "color",
+    "width",
+)
 
 RENDER_MODES = [
     "Bucketed LOD Columns (Fastest)",
@@ -721,7 +792,10 @@ WITH input_poly AS (
 )
 SELECT
     COALESCE("VOLTAGE", 0) AS voltage,
-    ST_AsGeoJSON(transmission_lines.geometry) AS geojson
+    ST_AsGeoJSON(
+        ST_SimplifyPreserveTopology(transmission_lines.geometry, %s),
+        5
+    ) AS geojson
 FROM transmission_lines, input_poly
 WHERE ST_Intersects(transmission_lines.geometry, input_poly.geom)
 LIMIT %s;
@@ -776,9 +850,35 @@ def get_voltage_width(v: float) -> float:
     return 2.0
 
 
-def extract_transmission_paths(rows: list[tuple[Any, Any]], simplify_step: int = 1) -> pd.DataFrame:
+def _normalize_line_coords(
+    coords: Any,
+    step: int,
+    precision: int = DEFAULT_TRANSMISSION_COORD_PRECISION,
+) -> list[list[float]]:
+    if not isinstance(coords, list) or len(coords) < 2:
+        return []
+    if step > 1 and len(coords) > 6:
+        sampled = list(coords[::step])
+        if sampled[-1] != coords[-1]:
+            sampled.append(coords[-1])
+    else:
+        sampled = coords
+    rounded = [
+        [round(float(pt[0]), precision), round(float(pt[1]), precision)]
+        for pt in sampled
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    ]
+    return rounded if len(rounded) >= 2 else []
+
+
+def extract_transmission_paths(
+    rows: list[tuple[Any, Any]],
+    simplify_step: int = 1,
+    coord_precision: int = DEFAULT_TRANSMISSION_COORD_PRECISION,
+) -> pd.DataFrame:
     paths: list[dict[str, Any]] = []
     step = max(1, int(simplify_step))
+    precision = max(0, int(coord_precision))
     for row in rows:
         voltage = row[0] or 0
         geojson_str = row[1]
@@ -788,12 +888,14 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]], simplify_step: int =
         coords = geom_dict.get("coordinates", [])
         geom_type = geom_dict.get("type")
         if geom_type == "LineString":
-            trimmed = coords[::step] if step > 1 and len(coords) > 6 else coords
-            paths.append({"path": trimmed, "voltage": voltage})
+            trimmed = _normalize_line_coords(coords, step=step, precision=precision)
+            if trimmed:
+                paths.append({"path": trimmed, "voltage": voltage})
         elif geom_type == "MultiLineString":
             for line_coords in coords:
-                trimmed = line_coords[::step] if step > 1 and len(line_coords) > 6 else line_coords
-                paths.append({"path": trimmed, "voltage": voltage})
+                trimmed = _normalize_line_coords(line_coords, step=step, precision=precision)
+                if trimmed:
+                    paths.append({"path": trimmed, "voltage": voltage})
 
     trans_df = pd.DataFrame(paths)
     if not trans_df.empty:
@@ -896,13 +998,18 @@ def fetch_iso_full_dataset(
 def fetch_transmission_lines(
     polygon_geojson: str,
     transmission_cap: int = MAX_TRANSMISSION_ROWS,
+    simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
 ) -> tuple[pd.DataFrame, list[str]]:
     last_exc: Exception | None = None
+    tolerance = max(0.0, float(simplify_tolerance))
     for attempt in range(2):
         try:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(TRANSMISSION_QUERY, (polygon_geojson, transmission_cap + 1))
+                    cur.execute(
+                        TRANSMISSION_QUERY,
+                        (polygon_geojson, tolerance, transmission_cap + 1),
+                    )
                     rows = cur.fetchall()
             truncated: list[str] = []
             if len(rows) > transmission_cap:
@@ -1385,6 +1492,22 @@ def _filter_valid_arc_endpoints(df: pd.DataFrame, max_span_miles: float = MAX_AR
     return df.loc[valid_mask].copy()
 
 
+def _project_layer_df(
+    df: pd.DataFrame,
+    allowlist: tuple[str, ...],
+    required_visual_columns: tuple[str, ...] = (),
+    layer_id: str = "",
+) -> pd.DataFrame:
+    missing_required = [col for col in required_visual_columns if col not in df.columns]
+    if missing_required:
+        layer_label = f" for layer '{layer_id}'" if layer_id else ""
+        raise ValueError(
+            f"Missing required visual columns{layer_label}: {', '.join(missing_required)}"
+        )
+    selected = [col for col in allowlist if col in df.columns]
+    return df[selected].copy()
+
+
 def _append_guarded_arc_layer(
     layers: list[pdk.Layer],
     candidates_df: pd.DataFrame,
@@ -1432,11 +1555,18 @@ def _append_guarded_arc_layer(
         for c, n in zip(arc_df["arc_color"], norm, strict=True)
     ]
 
+    arc_layer_df = _project_layer_df(
+        arc_df,
+        ARC_LAYER_COLUMNS,
+        required_visual_columns=ARC_LAYER_COLUMNS,
+        layer_id="charger_distance_arcs",
+    )
+
     layers.append(
         pdk.Layer(
             "ArcLayer",
             id="charger_distance_arcs",
-            data=arc_df,
+            data=arc_layer_df,
             get_source_position=["source_lon", "source_lat"],
             get_target_position=["target_lon", "target_lat"],
             get_source_color="arc_color",
@@ -1450,7 +1580,7 @@ def _append_guarded_arc_layer(
             auto_highlight=False,
         )
     )
-    lod_notes["arcs_rendered"] = len(arc_df)
+    lod_notes["arcs_rendered"] = len(arc_layer_df)
 
 
 def build_viewport_deck_layers(
@@ -1485,19 +1615,25 @@ def build_viewport_deck_layers(
     }
 
     if show_transmission and not trans_df.empty:
-        trans_render = trans_df.copy()
+        trans_render = trans_df
         if zoom < 6.5 and not uncapped_all_points and "voltage" in trans_render.columns:
             backbone = trans_render[trans_render["voltage"] >= 230]
             if not backbone.empty:
                 trans_render = backbone
         if not uncapped_all_points and len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
-            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP].copy()
-        lod_notes["transmission_rendered"] = len(trans_render)
+            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP]
+        trans_layer_df = _project_layer_df(
+            trans_render,
+            TRANSMISSION_LAYER_COLUMNS,
+            required_visual_columns=TRANSMISSION_LAYER_COLUMNS,
+            layer_id="transmission_lines_layer",
+        )
+        lod_notes["transmission_rendered"] = len(trans_layer_df)
         layers.append(
             pdk.Layer(
                 "PathLayer",
                 id="transmission_lines_layer",
-                data=trans_render,
+                data=trans_layer_df,
                 get_path="path",
                 get_color="color",
                 width_units="pixels",
@@ -1605,11 +1741,17 @@ def build_viewport_deck_layers(
     if show_candidates and cand_render is not None and not cand_render.empty:
         lod_notes["candidates_rendered"] = len(cand_render)
         if len(cand_render) > MAX_SAFE_ARCS:
+            cand_layer_df = _project_layer_df(
+                cand_render,
+                CANDIDATE_LAYER_COLUMNS,
+                required_visual_columns=CANDIDATE_SCATTER_REQUIRED_COLUMNS,
+                layer_id="candidate_sites",
+            )
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="candidate_sites",
-                    data=cand_render,
+                    data=cand_layer_df,
                     get_position=["source_lon", "source_lat"],
                     filled=True,
                     get_fill_color="pillar_color",
@@ -1622,11 +1764,17 @@ def build_viewport_deck_layers(
                 )
             )
         else:
+            cand_layer_df = _project_layer_df(
+                cand_render,
+                CANDIDATE_LAYER_COLUMNS,
+                required_visual_columns=CANDIDATE_COLUMN_REQUIRED_COLUMNS,
+                layer_id="candidate_sites",
+            )
             layers.append(
                 pdk.Layer(
                     "ColumnLayer",
                     id="candidate_sites",
-                    data=cand_render,
+                    data=cand_layer_df,
                     get_position=["source_lon", "source_lat"],
                     get_elevation="elevation",
                     elevation_scale=1,
@@ -1644,20 +1792,28 @@ def build_viewport_deck_layers(
 
     if show_chargers and charger_render is not None and not charger_render.empty:
         lod_notes["chargers_rendered"] = len(charger_render)
-        core_df = charger_render.copy()
-        if "color_core" in core_df.columns:
-            core_df["color_core"] = [
-                [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                for c in core_df["color_core"]
-            ]
+        core_df = _project_layer_df(
+            charger_render,
+            CHARGER_CORE_LAYER_COLUMNS,
+            required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
+            layer_id="charger_core",
+        )
+        core_df["color_core"] = [
+            [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            for c in core_df["color_core"]
+        ]
 
         if len(core_df) <= MAX_HALO_CHARGERS:
-            halo_df = charger_render.copy()
-            if "color_halo" in halo_df.columns:
-                halo_df["color_halo"] = [
-                    [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                    for c in halo_df["color_halo"]
-                ]
+            halo_df = _project_layer_df(
+                charger_render,
+                CHARGER_HALO_LAYER_COLUMNS,
+                required_visual_columns=CHARGER_HALO_LAYER_COLUMNS,
+                layer_id="charger_halo",
+            )
+            halo_df["color_halo"] = [
+                [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                for c in halo_df["color_halo"]
+            ]
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
