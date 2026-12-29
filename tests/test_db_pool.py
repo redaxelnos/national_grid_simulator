@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,7 +12,10 @@ import psycopg2.extensions
 import psycopg2.pool
 import pytest
 import streamlit as st
+from psycopg2 import extensions as pg_extensions
 from streamlit.testing.v1 import AppTest
+
+import db_pool
 
 APP_FILE = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
@@ -445,18 +449,9 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
         assert connections[0].closed == 0
         assert connections[0].rollbacks == 1
         assert connections[0].cursors_created == connections[0].cursors_closed
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from unittest.mock import patch
-
-import psycopg2
-import pytest
-from psycopg2 import extensions as pg_extensions
-
-import db_pool
 
 
-class FakeCursor:
+class PoolFakeCursor:
     def __init__(self, conn, execute_handler=None):
         self.conn = conn
         self.execute_handler = execute_handler
@@ -503,7 +498,7 @@ class FakeCursor:
         return list(self._rows)
 
 
-class FakeConnection:
+class PoolFakeConnection:
     def __init__(
         self,
         conn_id: int,
@@ -525,10 +520,10 @@ class FakeConnection:
         )
         self.rollback_calls = 0
         self.executed_queries: list[str] = []
-        self.cursors: list[FakeCursor] = []
+        self.cursors: list[PoolFakeCursor] = []
 
     def cursor(self):
-        cur = FakeCursor(self, execute_handler=self.execute_handler)
+        cur = PoolFakeCursor(self, execute_handler=self.execute_handler)
         self.cursors.append(cur)
         return cur
 
@@ -544,7 +539,7 @@ class FakeConnection:
 
 
 class FakePool:
-    def __init__(self, connections: list[FakeConnection], maxconn: int = 12):
+    def __init__(self, connections: list[PoolFakeConnection], maxconn: int = 12):
         self._lock = threading.Lock()
         self._available = list(connections)
         self._checked_out: set[int] = set()
@@ -576,10 +571,10 @@ class FakePool:
 
 
 def test_create_connection_pool_uses_bounded_threaded_pool():
-    created_conns: list[FakeConnection] = []
+    created_conns: list[PoolFakeConnection] = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(len(created_conns) + 1, autocommit=False)
+        conn = PoolFakeConnection(len(created_conns) + 1, autocommit=False)
         created_conns.append(conn)
         return conn
 
@@ -604,7 +599,7 @@ def test_create_connection_pool_uses_bounded_threaded_pool():
 
 
 def test_db_connection_checks_out_returns_and_closes_cursor():
-    conn = FakeConnection(1, autocommit=True)
+    conn = PoolFakeConnection(1, autocommit=True)
     pool = FakePool([conn])
 
     df = db_pool.fetch_dataframe(pool, "SELECT 1 AS a", ("{}",))
@@ -627,7 +622,7 @@ def test_fetch_helpers_execute_single_round_trip_without_probe_or_rollback():
             return ([("voltage",), ("geojson",)], [(500, line)])
         return ([("val",)], [(42,)])
 
-    conn = FakeConnection(1, execute_handler=handler, autocommit=True)
+    conn = PoolFakeConnection(1, execute_handler=handler, autocommit=True)
     pool = FakePool([conn])
 
     df = db_pool.fetch_dataframe(pool, "SELECT val FROM candidates", ("{}",))
@@ -647,7 +642,7 @@ def test_db_connection_rolls_back_and_returns_on_query_error_non_autocommit():
     def failing_handler(conn, query, params):
         raise psycopg2.DataError("invalid GeoJSON geometry")
 
-    conn = FakeConnection(1, execute_handler=failing_handler, autocommit=False)
+    conn = PoolFakeConnection(1, execute_handler=failing_handler, autocommit=False)
     pool = FakePool([conn])
 
     with pytest.raises(psycopg2.DataError, match="invalid GeoJSON geometry"):
@@ -663,7 +658,7 @@ def test_db_connection_rolls_back_and_returns_on_query_error_non_autocommit():
 
 
 def test_db_connection_rolls_back_non_autocommit_connection_left_in_transaction():
-    conn = FakeConnection(1, autocommit=False)
+    conn = PoolFakeConnection(1, autocommit=False)
     pool = FakePool([conn])
 
     df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
@@ -690,7 +685,7 @@ def test_non_connection_errors_propagate_without_retry_or_rollback_in_autocommit
         attempts += 1
         raise error_exc
 
-    conn = FakeConnection(1, execute_handler=failing_handler, autocommit=True)
+    conn = PoolFakeConnection(1, execute_handler=failing_handler, autocommit=True)
     pool = FakePool([conn])
 
     with pytest.raises(type(error_exc)):
@@ -707,8 +702,8 @@ def test_db_connection_discards_broken_connection_on_operational_error():
     def operational_failure(conn, query, params):
         raise psycopg2.OperationalError("connection terminated by server restart")
 
-    conn1 = FakeConnection(1, execute_handler=operational_failure, autocommit=True)
-    conn2 = FakeConnection(2, execute_handler=operational_failure, autocommit=True)
+    conn1 = PoolFakeConnection(1, execute_handler=operational_failure, autocommit=True)
+    conn2 = PoolFakeConnection(2, execute_handler=operational_failure, autocommit=True)
     pool = FakePool([conn1, conn2])
 
     with pytest.raises(psycopg2.OperationalError, match="server restart"):
@@ -734,8 +729,8 @@ def test_fetch_dataframe_retries_once_on_stale_connection_error(stale_error):
     def healthy_handler(conn, query, params):
         return ([("val",)], [(99,)])
 
-    stale_conn = FakeConnection(1, execute_handler=stale_handler, autocommit=True)
-    healthy_conn = FakeConnection(2, execute_handler=healthy_handler, autocommit=True)
+    stale_conn = PoolFakeConnection(1, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = PoolFakeConnection(2, execute_handler=healthy_handler, autocommit=True)
     pool = FakePool([stale_conn, healthy_conn], maxconn=2)
 
     df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
@@ -758,8 +753,8 @@ def test_fetch_transmission_dataframe_retries_once_on_stale_connection_error():
     def healthy_handler(conn, query, params):
         return ([("voltage",), ("geojson",)], [(230, line)])
 
-    stale_conn = FakeConnection(1, execute_handler=stale_handler, autocommit=True)
-    healthy_conn = FakeConnection(2, execute_handler=healthy_handler, autocommit=True)
+    stale_conn = PoolFakeConnection(1, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = PoolFakeConnection(2, execute_handler=healthy_handler, autocommit=True)
     pool = FakePool([stale_conn, healthy_conn], maxconn=2)
 
     trans_df = db_pool.fetch_transmission_dataframe(pool, "SELECT TRANSMISSION", ("{}",))
@@ -777,7 +772,7 @@ def test_db_connection_discards_connection_when_rollback_fails():
         conn.fail_rollback = True
         raise ValueError("unexpected error")
 
-    conn = FakeConnection(1, execute_handler=query_error, autocommit=False)
+    conn = PoolFakeConnection(1, execute_handler=query_error, autocommit=False)
     pool = FakePool([conn])
 
     with pytest.raises(ValueError, match="unexpected error"):
@@ -791,9 +786,9 @@ def test_db_connection_discards_closed_and_stale_connections_on_checkout():
     def stale_handler(conn, query, params):
         raise psycopg2.OperationalError("server closed the connection unexpectedly")
 
-    closed_conn = FakeConnection(1, closed=1, autocommit=True)
-    stale_conn = FakeConnection(2, execute_handler=stale_handler, autocommit=True)
-    healthy_conn = FakeConnection(3, autocommit=True)
+    closed_conn = PoolFakeConnection(1, closed=1, autocommit=True)
+    stale_conn = PoolFakeConnection(2, execute_handler=stale_handler, autocommit=True)
+    healthy_conn = PoolFakeConnection(3, autocommit=True)
     pool = FakePool([closed_conn, stale_conn, healthy_conn], maxconn=3)
 
     df = db_pool.fetch_dataframe(pool, "SELECT ok", ("{}",))
@@ -864,7 +859,7 @@ def test_execute_regional_queries_runs_in_parallel_and_preserves_shapes():
             )
         raise AssertionError(f"Unexpected query: {query}")
 
-    conns = [FakeConnection(i, execute_handler=handler) for i in range(1, 5)]
+    conns = [PoolFakeConnection(i, execute_handler=handler) for i in range(1, 5)]
     pool = FakePool(conns, maxconn=4)
 
     df, chargers_df, trans_df = db_pool.execute_regional_queries(
@@ -935,7 +930,7 @@ def test_execute_regional_queries_skips_transmission_when_disabled():
             return ([("station_name",), ("ports",), ("lon",), ("lat",)], [])
         raise AssertionError("Transmission query should not run when show_transmission=False")
 
-    pool = FakePool([FakeConnection(i, execute_handler=handler) for i in range(1, 4)])
+    pool = FakePool([PoolFakeConnection(i, execute_handler=handler) for i in range(1, 4)])
 
     df, chargers_df, trans_df = db_pool.execute_regional_queries(
         pool=pool,
@@ -981,7 +976,7 @@ def test_concurrent_sessions_isolate_failures_and_rollbacks():
             )
         return ([("station_name",), ("ports",), ("lon",), ("lat",)], [])
 
-    conns = [FakeConnection(i, execute_handler=handler) for i in range(1, 7)]
+    conns = [PoolFakeConnection(i, execute_handler=handler) for i in range(1, 7)]
     pool = FakePool(conns, maxconn=6)
 
     def run_session(poly):
