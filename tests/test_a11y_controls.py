@@ -1,8 +1,8 @@
 """Tests for keyboard boundary forms, charger_core ID fix, and map controls."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest

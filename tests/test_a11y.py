@@ -3,17 +3,13 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-import sys
-from pathlib import Path
-
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import a11y_helpers
+import a11y_helpers  # noqa: E402
 
 
 def test_build_heading_html_decouples_semantic_and_visual_levels():
@@ -67,9 +63,11 @@ def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
             and isinstance(node.func, ast.Name)
             and node.func.id == "render_heading"
         ):
-            for kw in node.keywords:
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
-                    heading_levels.append(kw.value.value)
+            heading_levels.extend(
+                kw.value.value
+                for kw in node.keywords
+                if kw.arg == "level" and isinstance(kw.value, ast.Constant)
+            )
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 in heading_levels
