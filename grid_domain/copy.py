@@ -19,6 +19,7 @@ KPI_AVG_TRAFFIC_FALLBACK = "Avg Average Annual Daily Traffic (Fallback Constant)
 CONTROL_SHOW_ARCS = "Show Charger Distance Connections"
 CONTROL_CUSTOM_BOUNDARY = "Draw Custom Boundary"
 CONTROL_SELECT_REGION = "Select Region / Balancing Authority"
+CONTROL_UPLOAD_CUSTOM_SITES = "Upload Custom Sites"
 CONTROL_SHOW_TRANSMISSION = "Show High-Voltage Transmission Lines"
 
 # Shared plain-language methodology items (no filenames, DB jargon, or color-only instructions)

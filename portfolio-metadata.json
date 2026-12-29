@@ -1,0 +1,14 @@
+{
+  "description": "Nationwide 3D Streamlit, PyDeck, Folium, and PostGIS EV fast-charging and transmission corridor stress simulator across 14 U.S. EIA-930 balancing authorities.",
+  "topics": [
+    "python",
+    "streamlit",
+    "pydeck",
+    "postgis",
+    "ev-charging",
+    "energy-grid"
+  ],
+  "homepage_url": "",
+  "entrypoint": "national_grid_simulator.py",
+  "live_demo_status": "pending_deployment"
+}
