@@ -1,8 +1,8 @@
 """Tests for keyboard boundary forms, charger_core ID fix, and map controls."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -41,13 +41,15 @@ def test_build_bounding_box_polygon_valid_and_invalid():
 def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     polygon_dict = {
         "type": "Polygon",
-        "coordinates": [[
-            [-80.3, 40.2],
-            [-79.7, 40.2],
-            [-79.7, 40.6],
-            [-80.3, 40.6],
-            [-80.3, 40.2],
-        ]],
+        "coordinates": [
+            [
+                [-80.3, 40.2],
+                [-79.7, 40.2],
+                [-79.7, 40.6],
+                [-80.3, 40.6],
+                [-80.3, 40.2],
+            ]
+        ],
     }
     geom, err = a11y_controls.parse_geojson_polygon(json.dumps(polygon_dict))
     assert err is None and geom is not None and geom.is_valid

@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import streamlit as st
+from shapely.errors import GEOSException
 from shapely.geometry import box, shape
 
 PRESET_CORRIDORS: dict[str, dict[str, Any]] = {
@@ -174,11 +175,11 @@ def render_map_navigation_controls(
         ("⬇️ Pan South", "pan_south"),
         ("⬅️ Pan West", "pan_west"),
         ("➡️ Pan East", "pan_east"),
-        ("➕ Zoom In", "zoom_in"),
-        ("➖ Zoom Out", "zoom_out"),
+        ("\u2795 Zoom In", "zoom_in"),
+        ("\u2796 Zoom Out", "zoom_out"),
         ("🔄 Reset View", "reset"),
     ]
-    for col, (btn_label, action) in zip(cols, actions):
+    for col, (btn_label, action) in zip(cols, actions, strict=True):
         if col.button(
             btn_label,
             key=f"{key_prefix}_btn_{action}",
@@ -363,7 +364,7 @@ def parse_geojson_polygon(geojson_text: str) -> tuple[Any | None, str | None]:
 
     try:
         geom = shape(geom_obj)
-    except Exception as exc:
+    except (ValueError, TypeError, AttributeError, KeyError, GEOSException) as exc:
         return None, f"Could not construct polygon geometry: {exc}"
 
     if geom.is_empty:
@@ -492,6 +493,6 @@ def render_coordinate_boundary_form(
     if stored_geojson:
         try:
             return shape(stored_geojson)
-        except Exception:
+        except (ValueError, TypeError, AttributeError, KeyError, GEOSException):
             return None
     return None

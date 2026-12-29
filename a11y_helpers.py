@@ -15,7 +15,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣\u2043\-*]+)\s+")
 
 _BASE_A11Y_CSS = """
     .a11y-heading {
@@ -498,7 +498,7 @@ def render_accessible_table(
     end_idx = min(start_idx + page_size, total_rows)
     page_df = df.iloc[start_idx:end_idx]
 
-    full_caption = f"{caption} (Showing rows {start_idx + 1}–{end_idx} of {total_rows:,})"
+    full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
     st.markdown(
         build_accessible_table_html(
             page_df,

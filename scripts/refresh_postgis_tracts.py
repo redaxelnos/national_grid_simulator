@@ -285,7 +285,7 @@ def validate_tracts(gdf: gpd.GeoDataFrame, min_rows: int = 1) -> dict:
         raise ValueError(f"Unexpected zero counts: j40={j40_count}, 30c={c30_count}")
 
     return {
-        "total_tracts": int(len(gdf)),
+        "total_tracts": len(gdf),
         "j40_dac_tracts": j40_count,
         "section_30c_eligible_tracts": c30_count,
         "both_j40_and_30c_tracts": int((gdf["is_j40_dac"] & gdf["is_30c_eligible"]).sum()),
