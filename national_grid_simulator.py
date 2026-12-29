@@ -1550,21 +1550,30 @@ def render_app() -> None:
     camera_pitch = st.sidebar.slider("Camera Pitch", min_value=30, max_value=60, value=52, step=1)
     camera_bearing = st.sidebar.slider("Camera Rotation", min_value=-180, max_value=180, value=-22, step=2)
 
-    with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
-        methodology_blocks: list[str] = []
-        for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
-            methodology_blocks.append(f"**{heading}**")
-            methodology_blocks.extend(f"* {b}" for b in bullets)
-        methodology_blocks.extend(
-            [
-                "**Per-Site Balancing Authority Resolution**",
-                "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
-                f"* Live EIA-930 load is fetched once per unique balancing authority and cached for 1 hour. Unmapped or offline regions fall back to a documented {BASELINE_REGION_LOAD_PCT:.1f}% baseline load.",
-                "**Justice40 & IRS Section 30C Tract Verification**",
-                f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
-            ]
-        )
+        with st.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
+        ...
         st.markdown("\n\n".join(methodology_blocks))
+
+    with st.sidebar.expander("🧪 EIA Debug (Temporary)", expanded=False):
+        _k = _get_secret("EIA_API_KEY") or ""
+        st.write({"eia_key_present": bool(_k), "eia_key_len": len(_k)})
+        if st.button("Test EIA-930 PJM Now", key="test_eia_pjm_btn"):
+            fetch_real_time_grid_load.clear()
+            try:
+                _r = requests.get(
+                    "https://api.eia.gov/v2/electricity/rto/region-data/data/",
+                    params={
+                        "api_key": _k,
+                        "facets[respondent][]": "PJM",
+                        "frequency": "hourly",
+                        "data[0]": "value",
+                        "length": 4,
+                    },
+                    timeout=10,
+                )
+                st.write({"status": _r.status_code, "body": _r.text[:500]})
+            except Exception as _exc:
+                st.exception(_exc)
 
     # ---------------------------------------------------------
     # Interactive Folium Map (Custom Drawing Mode)
