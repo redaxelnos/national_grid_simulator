@@ -9,12 +9,13 @@ from __future__ import annotations
 import html
 import math
 import re
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣\u2043\-*]+)\s+")
 
 _BASE_A11Y_CSS = """
     .a11y-heading {
@@ -198,9 +199,9 @@ def inject_a11y_styles(theme: str = "dark") -> None:
 def build_heading_html(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
     if not isinstance(level, int) or level < 1 or level > 6:
@@ -213,9 +214,7 @@ def build_heading_html(
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
     else:
-        raise ValueError(
-            f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}"
-        )
+        raise ValueError(f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}")
 
     classes = ["a11y-heading", size_class]
     if extra_class:
@@ -229,14 +228,16 @@ def build_heading_html(
 def render_heading(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     container=None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = st.sidebar if (sidebar and container is None) else (st if container is None else container)
+    target = (
+        st.sidebar if (sidebar and container is None) else (st if container is None else container)
+    )
     target.markdown(
         build_heading_html(
             text,
@@ -257,7 +258,7 @@ def strip_bullet_prefix(item: str) -> str:
 def format_markdown_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
 ) -> str:
     """Format items as a native Markdown list so Streamlit emits semantic <ul>/<ol> and <li>."""
     cleaned = [strip_bullet_prefix(item) for item in items if str(item).strip()]
@@ -278,7 +279,7 @@ def format_markdown_list(
 def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
     container=None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
@@ -372,7 +373,7 @@ def mount_live_region(
 def build_summary_html(
     title: str,
     summary_text: str,
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> str:
     """Build semantic HTML for a visualization text summary (WCAG 1.1.1 G95/G74)."""
     aria_label = html.escape(region_label or title)
@@ -389,20 +390,22 @@ def build_summary_html(
 def render_viz_summary(
     title: str,
     summary_text: str,
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
-    st.markdown(build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True)
+    st.markdown(
+        build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True
+    )
 
 
 def build_accessible_table_html(
     df: pd.DataFrame,
     caption: str,
-    columns: Optional[Sequence[str]] = None,
-    column_labels: Optional[Mapping[str, str]] = None,
-    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
     empty_message: str = "No records match the current filters.",
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> str:
     """Build a semantic HTML <table> with caption and <th scope='col'> headers (WCAG 1.1.1 G92)."""
     aria_label = html.escape(region_label or caption)
@@ -422,8 +425,7 @@ def build_accessible_table_html(
     fmt_map = formatters or {}
 
     header_cells = "".join(
-        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>'
-        for col in selected_cols
+        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>' for col in selected_cols
     )
 
     body_rows = []
@@ -453,13 +455,13 @@ def build_accessible_table_html(
 def render_accessible_table(
     df: pd.DataFrame,
     caption: str,
-    columns: Optional[Sequence[str]] = None,
-    column_labels: Optional[Mapping[str, str]] = None,
-    formatters: Optional[Mapping[str, Callable[[Any], str]]] = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
     page_size: int = 15,
     key_prefix: str = "a11y_table",
     empty_message: str = "No records match the current filters.",
-    region_label: Optional[str] = None,
+    region_label: str | None = None,
 ) -> None:
     """Render a paginated semantic HTML data table beneath a visualization."""
     total_rows = 0 if df is None else len(df)
@@ -496,7 +498,7 @@ def render_accessible_table(
     end_idx = min(start_idx + page_size, total_rows)
     page_df = df.iloc[start_idx:end_idx]
 
-    full_caption = f"{caption} (Showing rows {start_idx + 1}–{end_idx} of {total_rows:,})"
+    full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
     st.markdown(
         build_accessible_table_html(
             page_df,

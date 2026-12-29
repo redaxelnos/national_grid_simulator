@@ -18,11 +18,7 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 
 ## Live Demo
 
-> A verified public deployment URL has not yet been linked. Once deployed (e.g., on Streamlit Community Cloud), add the active URL to both this section and the GitHub repository's `Website` (`homepageUrl`) field.
-
-## Live Demo
-
-Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a production deployment URL is verified, set it as the repository's GitHub `homepageUrl`.
+> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and run `python scripts/sync_github_metadata.py`.
 
 ## Repository Contents
 
@@ -30,11 +26,14 @@ Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) usin
 | --- | --- |
 | `national_grid_simulator.py` | Main Streamlit application, ISO footprint resolver, EIA-930 API client, PostGIS spatial queries, Folium boundary drawer, PyDeck 3D engine, and CAPEX dossier. |
 | `requirements.txt` | Pinned Python 3.11 package dependencies (including `numpy`). |
-| `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 500` MB) and shared dark theme tokens. |
+| `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 25` MB) and shared dark theme tokens. |
 | `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `TILE_PROXY_URL`). |
 | `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
 | `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
-| `.github/workflows/` | CI linting/import verification (`ci.yml`) and weekly/manual data refresh (`data-refresh.yml`). |
+| `portfolio-metadata.json` | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
+| `scripts/validate_readme_and_metadata.py` | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
+| `scripts/sync_github_metadata.py` | Manual-dispatch script syncing `portfolio-metadata.json` to GitHub repository settings. |
+| `.github/workflows/` | CI linting/import verification (`ci.yml`), docs/metadata validation (`docs-check.yml`), and weekly/manual data refresh (`data-refresh.yml`). |
 | `tests/` | Automated unit tests (`pytest`). |
 | `LICENSE` | MIT License. |
 
@@ -80,27 +79,19 @@ streamlit run national_grid_simulator.py
 pytest
 ```
 
-## Data Sources & Manual Refresh
-
-| Dataset | Source | Refresh Cadence / Last-Known Update |
-| --- | --- | --- |
-| Hourly Regional Grid Demand & Forecast (`EIA-930`) | U.S. EIA API v2 (`api.eia.gov/v2/electricity/rto/region-data/data/`) | Live hourly API query (`ttl=3600` seconds via `@st.cache_data`) |
-| National Fuel Stations, EV Chargers & Transmission Lines | PostgreSQL / PostGIS (`DATABASE_URL`) | Queried live per selected ISO or drawn polygon |
-| Interactive Raster Basemaps | CARTO Basemaps API (`basemaps.cartocdn.com`) | Live tile streaming |
-
-### Manual Refresh Steps
-1. **EIA-930 Telemetry:** Refreshes automatically every 60 minutes (`ttl=3600`); press **C** in Streamlit or restart the server to force an immediate refresh.
-2. **PostGIS Spatial Tables:** Reload or upsert updated NREL EV charger, HIFLD transmission line, or fuel station geometries into the backing PostGIS database (`DATABASE_URL`), then run `ANALYZE` on spatial indexes (`GIST`).
-3. **Automated Refresh:** Scheduled GitHub Actions ETL workflows for backing PostGIS tables are tracked as a separate follow-up task.
 ## Data Sources & Freshness
 
-| Source | Type | Upstream Endpoint / Store |
-| --- | --- | --- |
-| U.S. EIA-930 Hourly Grid Monitor | Live REST API | `https://api.eia.gov/v2/electricity/rto/region-data/data/` |
-| CARTO Basemaps | Live Raster Tiles | `https://basemaps.cartocdn.com/rastertiles/` |
-| Nationwide Infrastructure & Transmission Lines | Live PostGIS Database | Configured via `DATABASE_URL` |
+| Dataset | Source | Type / Endpoint | Refresh Cadence |
+| --- | --- | --- | --- |
+| Hourly Regional Grid Demand & Forecast (`EIA-930`) | U.S. EIA Open Data v2 | Live REST API (`https://api.eia.gov/v2/electricity/rto/region-data/data/`) | Hourly (`ttl=3600` seconds via `@st.cache_data`) |
+| Nationwide Fuel Stations, EV Chargers & Transmission Lines | PostgreSQL / PostGIS | Live PostGIS database (`DATABASE_URL`) | Queried live per selected ISO or drawn polygon |
+| Interactive Raster Basemaps | CARTO Basemaps | Live Raster Tiles (`https://basemaps.cartocdn.com/rastertiles/`) | Live tile streaming |
 
-Automated endpoint verification runs weekly (and manually via `workflow_dispatch`) in `.github/workflows/data-refresh.yml`, recording source status, timestamps, and verified counts in [`data_manifest.json`](data_manifest.json).
+### Automated & Manual Refresh
+
+- **Automated Endpoint Verification:** Runs weekly (and manually via `workflow_dispatch`) in `.github/workflows/data-refresh.yml`, recording source status, timestamps, and verified counts in [`data_manifest.json`](data_manifest.json).
+- **EIA-930 Telemetry:** Refreshes automatically every 60 minutes (`ttl=3600`); press **C** in Streamlit or restart the server to force an immediate refresh.
+- **PostGIS Spatial Tables:** Reload or upsert updated NREL EV charger, HIFLD transmission line, or fuel station geometries into the backing PostGIS database (`DATABASE_URL`), then run `ANALYZE` on spatial indexes (`GIST`).
 
 ## License
 
