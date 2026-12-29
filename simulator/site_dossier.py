@@ -60,6 +60,10 @@ def parse_map_selection(selection_event: Any) -> tuple[dict[str, Any] | None, st
     if charger_hits:
         return charger_hits[0], "charger"
 
+    hexagon_hits = objects.get("all_points_hexagon") or []
+    if hexagon_hits:
+        return hexagon_hits[0], "hexagon"
+
     return None, None
 
 
@@ -76,14 +80,34 @@ def render_site_dossier(
 
     if not clicked_site or not clicked_type:
         st.info(
-            "Select any candidate pillar or active EV hub on the 3D map (or use the "
+            "Select any candidate pillar, hexagon bin, or active EV hub on the 3D map (or use the "
             "**Keyboard Site Inspector** above) to open its site dossier and CAPEX estimator."
+        )
+        return
+
+    focus_point = st.session_state.get("lod_focus_point")
+    if clicked_type == "hexagon":
+        pos = clicked_site.get("position") or [0.0, 0.0]
+        h_lon, h_lat = float(pos[0]), float(pos[1])
+        h_count = len(clicked_site.get("points") or [])
+        z_col1, z_col2 = st.columns([1, 4])
+        with z_col1:
+            if st.button("🔎 Zoom to Bin", key="dossier_zoom_bin_btn", use_container_width=True):
+                st.session_state["lod_focus_point"] = (h_lat, h_lon)
+                st.rerun()
+        with z_col2:
+            if focus_point and st.button("🌐 Reset ISO View", key="dossier_reset_iso_bin_btn"):
+                st.session_state.pop("lod_focus_point", None)
+                st.rerun()
+        render_heading(f"Aggregated Hexagon Bin ({h_count:,} points)", level=3, emoji="⬡")
+        st.markdown(
+            f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to "
+            "individual clickable stations and local arcs."
         )
         return
 
     focus_lat = float(clicked_site.get("source_lat", clicked_site.get("lat", 0.0)))
     focus_lon = float(clicked_site.get("source_lon", clicked_site.get("lon", 0.0)))
-    focus_point = st.session_state.get("lod_focus_point")
     z_col1, z_col2 = st.columns([1, 4])
     with z_col1:
         if st.button("🔎 Zoom to Detail", key="dossier_zoom_detail_btn", use_container_width=True):
@@ -142,16 +166,24 @@ def render_site_dossier(
             j40_status = format_j40_status(tract_res)
             section_30c_status = format_30c_status(tract_res)
 
+    nearest_name = normalize_text_field(
+        clicked_site.get("nearest_charger"), default="Unknown Charger"
+    )
+    t_lat = clicked_site.get("target_lat")
+    t_lon = clicked_site.get("target_lon")
+
     render_heading(f"Candidate Retrofit Site: {site_title}", level=3, emoji="⛽")
     st.markdown(
         f"- **Classification:** {clicked_site.get('status', 'Candidate Site')}\n"
         f"- **Governing Balancing Authority:** {iso_name} (`{iso_code}`)\n"
         f"- **Regional Grid Load:** {format_load_display(load_pct, is_live, iso_code)}\n"
-        f"- **Distance to Nearest Fast Charger:** {format_miles(dist_miles)} miles\n"
+        f"- **Nearest Fast Charger:** `{nearest_name}` ({format_miles(dist_miles)} miles)\n"
         f"- **Distance to Transmission Corridor:** {format_miles(trans_dist_miles)} miles\n"
         f"- **Justice40 DAC Status:** {j40_status}\n"
         f"- **Section 30C Eligibility:** {section_30c_status}"
     )
+    if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
+        st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
 
     st.markdown("#### 💰 Dynamic CAPEX & Payback Calculator")
     defaults = estimate_national_site_defaults(dist_miles=dist_miles, iso_code=iso_code)

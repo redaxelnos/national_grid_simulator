@@ -26,6 +26,7 @@ from simulator.data_access import (
     DEFAULT_MONTHLY_OM_PER_PORT,
     DEFAULT_NATIONAL_UTILITY_RATE_KWH,
     DEFAULT_RETAIL_PRICE_KWH,
+    DEFAULT_TOP_N_ARCS,
     FULL_ISO_CANDIDATE_CAP,
     FULL_ISO_CHARGER_CAP,
     FULL_ISO_TRANSMISSION_CAP,
@@ -35,10 +36,12 @@ from simulator.data_access import (
     LOD_CANDIDATE_RENDER_CAP,
     LOD_CHARGER_RENDER_CAP,
     LOD_TRANSMISSION_RENDER_CAP,
+    MAX_ARC_SPAN_MILES,
     MAX_CANDIDATE_ROWS,
     MAX_CHARGER_ROWS,
     MAX_CUSTOM_POLYGON_AREA_DEG2,
     MAX_CUSTOM_POLYGON_VERTICES,
+    MAX_FORCED_ARCS,
     MAX_HALO_CHARGERS,
     MAX_SAFE_ARCS,
     MAX_TRANSMISSION_ROWS,
@@ -118,6 +121,7 @@ __all__ = [
     "DEFAULT_MONTHLY_OM_PER_PORT",
     "DEFAULT_NATIONAL_UTILITY_RATE_KWH",
     "DEFAULT_RETAIL_PRICE_KWH",
+    "DEFAULT_TOP_N_ARCS",
     "FULL_ISO_CANDIDATE_CAP",
     "FULL_ISO_CHARGER_CAP",
     "FULL_ISO_TRANSMISSION_CAP",
@@ -128,10 +132,12 @@ __all__ = [
     "LOD_CANDIDATE_RENDER_CAP",
     "LOD_CHARGER_RENDER_CAP",
     "LOD_TRANSMISSION_RENDER_CAP",
+    "MAX_ARC_SPAN_MILES",
     "MAX_CANDIDATE_ROWS",
     "MAX_CHARGER_ROWS",
     "MAX_CUSTOM_POLYGON_AREA_DEG2",
     "MAX_CUSTOM_POLYGON_VERTICES",
+    "MAX_FORCED_ARCS",
     "MAX_HALO_CHARGERS",
     "MAX_SAFE_ARCS",
     "MAX_TRANSMISSION_ROWS",
@@ -365,6 +371,9 @@ def render_app() -> None:
         iso_names_str=iso_names_str,
         context_key=context_key,
         render_mode=sidebar.render_mode,
+        hex_radius_m=sidebar.hex_radius_m,
+        hex_elevation_scale=sidebar.hex_elevation_scale,
+        top_n_arcs=sidebar.top_n_arcs,
         uncapped_all_points=sidebar.uncapped_all_points,
         force_arcs=sidebar.force_arcs,
         camera_pitch=sidebar.camera_pitch,
@@ -395,6 +404,17 @@ def render_app() -> None:
         for section_title, bullets in SHARED_METHODOLOGY_SECTIONS:
             render_heading(section_title, level=4)
             render_semantic_list(bullets)
+        render_heading("EV Desert Pillars, Hubs & Impact Arcs", level=4)
+        render_semantic_list(
+            [
+                "Default Bucketed LOD Columns keeps candidate pillars, active DCFC hubs, and "
+                "top-N impact arcs distinct while preserving 100% of fetched ISO rows in the "
+                "shortlist table and exports.",
+                f"Arcs are filtered for finite non-zero endpoints within "
+                f"{MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars "
+                "and hubs cleanly.",
+            ]
+        )
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ from grid_domain import (
     get_or_fetch_iso_load,
 )
 from simulator.data_access import (
+    DEFAULT_TOP_N_ARCS,
+    MAX_FORCED_ARCS,
+    MAX_SAFE_ARCS,
     _fetch_eia_cached,
     _get_secret,
     geocode_location,
@@ -58,6 +61,9 @@ class SidebarState:
     camera_bearing: int = 0
     full_iso_mode: bool = False
     render_mode: str = "Bucketed LOD Columns (Fastest)"
+    hex_radius_m: int = 1800
+    hex_elevation_scale: float = 8.0
+    top_n_arcs: int = DEFAULT_TOP_N_ARCS
     uncapped_all_points: bool = False
     force_arcs: bool = False
 
@@ -224,7 +230,7 @@ def render_sidebar() -> SidebarState:
     )
 
     st.sidebar.markdown("---")
-    render_heading("Full-Dataset Map Rendering", level=2, emoji="🌐", sidebar=True)
+    render_heading("Map Rendering Mode", level=2, emoji="🌐", sidebar=True)
     full_iso_mode = st.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",
         value=False,
@@ -232,11 +238,36 @@ def render_sidebar() -> SidebarState:
         help="Fetch expanded regional ISO records (up to 50,000 rows) for ranking, filtering, and export.",
     )
     render_mode = st.sidebar.radio(
-        "Density / Point Mode",
+        "Layer Mode",
         RENDER_MODES,
-        index=RENDER_MODES.index("Bucketed LOD Columns (Fastest)"),
+        index=0,
         key="render_mode",
-        help="HexagonLayer and HeatmapLayer display all points with zero rows dropped.",
+        help="Bucketed LOD Columns preserves 3D gas station pillars, active hub markers, and impact arcs on load.",
+    )
+    hex_radius_m = st.sidebar.slider(
+        "Hexagon Bin Radius (m)",
+        min_value=350,
+        max_value=5000,
+        value=1800,
+        step=150,
+        key="hex_radius_m",
+    )
+    hex_elevation_scale = st.sidebar.slider(
+        "Hexagon Elevation Scale",
+        min_value=1.0,
+        max_value=25.0,
+        value=8.0,
+        step=1.0,
+        key="hex_elevation_scale",
+    )
+    top_n_arcs = st.sidebar.slider(
+        "Top-N Impact Arcs",
+        min_value=50,
+        max_value=MAX_FORCED_ARCS,
+        value=DEFAULT_TOP_N_ARCS,
+        step=100,
+        key="top_n_arcs",
+        help="Draws the highest-priority corridors first (up to feasible WebGL cap of 5,000).",
     )
     uncapped_all_points = st.sidebar.checkbox(
         "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
@@ -245,10 +276,10 @@ def render_sidebar() -> SidebarState:
         help="Pass every candidate site and hub directly to WebGL without bucketing.",
     )
     force_arcs = st.sidebar.checkbox(
-        "Force Arcs Above 5,000 Candidates",
+        f"Force Arcs Above {MAX_SAFE_ARCS:,} Candidates",
         value=False,
         key="force_arcs",
-        help="Overrides the safe ArcLayer guard when rendering uncapped ISO views.",
+        help=f"Overrides the safe ArcLayer guard up to {MAX_FORCED_ARCS:,} top-impact arcs.",
     )
 
     return SidebarState(
@@ -270,6 +301,9 @@ def render_sidebar() -> SidebarState:
         camera_bearing=camera_bearing,
         full_iso_mode=full_iso_mode,
         render_mode=render_mode,
+        hex_radius_m=hex_radius_m,
+        hex_elevation_scale=hex_elevation_scale,
+        top_n_arcs=top_n_arcs,
         uncapped_all_points=uncapped_all_points,
         force_arcs=force_arcs,
     )
