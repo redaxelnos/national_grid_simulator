@@ -1,3 +1,4 @@
+import ast
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -5,6 +6,9 @@ from unittest.mock import patch
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
+
+import national_grid_simulator as ngs
+from grid_domain import CONTROL_CUSTOM_BOUNDARY
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
@@ -53,6 +57,7 @@ def _run_app_and_capture_folium_html(basemap_style: str | None = None) -> str:
     with patch("streamlit_folium.st_folium", side_effect=fake_st_folium):
         at = AppTest.from_file(str(APP_PATH), default_timeout=30)
         at.run()
+        at.sidebar.radio[0].set_value(CONTROL_CUSTOM_BOUNDARY).run()
         if basemap_style is not None:
             captured_html.clear()
             at.sidebar.selectbox(key="basemap_style_selector").select(basemap_style).run()
@@ -67,7 +72,7 @@ def test_empty_secrets_emits_no_carto_key_in_folium_html(temp_secrets_toml):
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -78,7 +83,7 @@ def test_canary_carto_api_key_is_never_leaked_in_folium_html(temp_secrets_toml):
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert CANARY_CARTO_KEY not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
 
 
 @pytest.mark.parametrize(
@@ -109,7 +114,7 @@ def test_missing_secrets_file_renders_keyless_tiles_without_crashing(temp_secret
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -134,4 +139,61 @@ def test_tile_proxy_url_supports_builtin_openstreetmap_tiles(temp_secrets_toml):
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert "tile.openstreetmap.org" in html
+    assert "&copy; CARTO" not in html
     assert "L.Control.Draw" in html
+
+
+@pytest.mark.parametrize(
+    "invalid_proxy_url",
+    [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "ftp://tiles.example.internal/{style}/{z}/{x}/{y}.png",
+        "data:text/html,<script>alert(1)</script>",
+    ],
+)
+def test_disallowed_tile_proxy_schemes_fall_back_to_keyless_carto_tiles(
+    temp_secrets_toml, invalid_proxy_url
+):
+    temp_secrets_toml(f'TILE_PROXY_URL = "{invalid_proxy_url}"\n')
+    html = _run_app_and_capture_folium_html(basemap_style="Voyager")
+
+    assert not CARTO_KEY_URL_PATTERN.findall(html)
+    assert "?key=" not in html
+    assert invalid_proxy_url not in html
+    assert "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png" in html
+    assert "L.Control.Draw" in html
+
+
+def test_create_folium_map_accepts_proxy_and_geojson_arguments():
+    sample_geojson = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-98.0, 30.0], [-97.5, 30.0], [-97.5, 30.5], [-98.0, 30.5], [-98.0, 30.0]]
+        ],
+    }
+    m = ngs.create_folium_map(
+        "Voyager",
+        [30.2711, -97.7437],
+        10,
+        tile_proxy_url="https://proxy.example.internal/{style}/{z}/{x}/{y}.png",
+        boundary_geojson=sample_geojson,
+    )
+    html = m.get_root().render()
+    assert "https://proxy.example.internal/voyager/{z}/{x}/{y}.png" in html
+    assert "L.geoJson" in html
+    assert "[-98.0, 30.0]" in html
+    assert "?key=" not in html
+
+
+def test_source_has_single_create_folium_map_and_no_carto_api_key():
+    source = APP_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    create_folium_defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "create_folium_map"
+    ]
+    assert len(create_folium_defs) == 1
+    assert "CARTO_API_KEY" not in source
+    assert "?key=" not in source
