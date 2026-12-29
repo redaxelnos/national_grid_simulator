@@ -1,5 +1,5 @@
 [server]
-maxMessageSize = 500
+maxMessageSize = 25
 
 [theme]
 base = "dark"
