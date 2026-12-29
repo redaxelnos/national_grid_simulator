@@ -52,6 +52,7 @@ from grid_domain import (
     CONTROL_SHOW_TRANSMISSION,
     CONTROL_UPLOAD_CUSTOM_SITES,
     DEFAULT_EIA_MAX_WORKERS,
+    DISTANCE_DESERT_THRESHOLD,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
     HUB_HALO_RGBA,
@@ -66,9 +67,9 @@ from grid_domain import (
     VISUAL_MODES,
     build_map_legend_html,
     build_tooltip_html,
-    classify_distance_tier,
-    classify_stress_tier,
-    compute_grid_stress,
+    classify_distance_tiers,
+    classify_stress_tiers,
+    compute_grid_stresses,
     create_eia_http_session,
     fetch_loads_for_iso_codes,
     format_distance,
@@ -1414,7 +1415,7 @@ def enrich_candidate_sites(
     if df is None or df.empty:
         return pd.DataFrame(), {}, metric_label, 0, tract_warnings
 
-    enriched = round_distance_columns(df.copy(), columns=("dist_miles", "trans_dist_miles"))
+    enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
 
     if callable(normalize_tract_eligibility) and tract_table_available:
         enriched, tract_warnings = normalize_tract_eligibility(
@@ -1440,28 +1441,23 @@ def enrich_candidate_sites(
 
     iso_loads = fetch_loads_for_iso_codes(enriched["site_iso_code"].tolist(), load_fetcher)
 
-    enriched["site_region_load"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][0])
-    enriched["site_load_is_live"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][1])
-    enriched["site_load_source"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][2])
-    enriched["site_load_display"] = [
-        format_load_display(load_pct, is_live, code)
-        for load_pct, is_live, code in zip(
-            enriched["site_region_load"],
-            enriched["site_load_is_live"],
-            enriched["site_iso_code"],
-            strict=True,
-        )
-    ]
+    load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
+    load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
+    load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_display_by_iso = {
+        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+    }
 
-    enriched["real_grid_stress"] = [
-        compute_grid_stress(dist, load_pct)
-        for dist, load_pct in zip(
-            enriched["trans_dist_miles"], enriched["site_region_load"], strict=True
-        )
-    ]
+    enriched["site_region_load"] = enriched["site_iso_code"].map(load_pct_by_iso)
+    enriched["site_load_is_live"] = enriched["site_iso_code"].map(load_live_by_iso)
+    enriched["site_load_source"] = enriched["site_iso_code"].map(load_source_by_iso)
+    enriched["site_load_display"] = enriched["site_iso_code"].map(load_display_by_iso)
+
+    enriched["real_grid_stress"] = compute_grid_stresses(
+        enriched["trans_dist_miles"],
+        enriched["site_region_load"],
+    )
     enriched["stress_display"] = enriched["real_grid_stress"].apply(format_stress_index)
-    enriched["dist_miles_str"] = enriched["dist_miles"].apply(format_distance)
-    enriched["trans_dist_miles_str"] = enriched["trans_dist_miles"].apply(format_distance)
 
     if j40_filter and tract_table_available:
         enriched = enriched[enriched["is_j40_dac"] == True].copy()  # noqa: E712
@@ -1471,26 +1467,23 @@ def enrich_candidate_sites(
 
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
-
-        def _apply_stress_tier(row):
-            tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
-            return pd.Series([tier.status, tier.insight, tier.pillar_color, tier.arc_color])
-
-        enriched[["status", "insight", "pillar_color", "arc_color"]] = enriched.apply(
-            _apply_stress_tier, axis=1
+        stress_tiers = classify_stress_tiers(
+            enriched["real_grid_stress"],
+            enriched["trans_dist_miles"],
         )
+        enriched["status"] = stress_tiers["status"].to_numpy()
+        enriched["insight"] = stress_tiers["insight"].to_numpy()
+        enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
+        enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
         enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
-
-        def _apply_distance_tier(row):
-            tier = classify_distance_tier(row["dist_miles"])
-            return pd.Series([tier.status, tier.insight, tier.pillar_color, tier.arc_color])
-
-        enriched[["status", "insight", "pillar_color", "arc_color"]] = enriched.apply(
-            _apply_distance_tier, axis=1
-        )
-        metric_val = int((enriched["dist_miles"] >= 2.0).sum())
+        distance_tiers = classify_distance_tiers(enriched["dist_miles"])
+        enriched["status"] = distance_tiers["status"].to_numpy()
+        enriched["insight"] = distance_tiers["insight"].to_numpy()
+        enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
+        enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        metric_val = int((enriched["dist_miles"] >= DISTANCE_DESERT_THRESHOLD).sum())
 
     enriched["arc_target_color"] = [list(ARC_TARGET_RGBA)] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
@@ -1514,18 +1507,17 @@ def enrich_active_chargers(
     if missing_codes:
         iso_loads.update(fetch_loads_for_iso_codes(missing_codes, load_fetcher))
 
-    out["site_region_load"] = out["site_iso_code"].apply(lambda code: iso_loads[code][0])
-    out["site_load_is_live"] = out["site_iso_code"].apply(lambda code: iso_loads[code][1])
-    out["site_load_source"] = out["site_iso_code"].apply(lambda code: iso_loads[code][2])
-    out["site_load_display"] = [
-        format_load_display(load_pct, is_live, code)
-        for load_pct, is_live, code in zip(
-            out["site_region_load"],
-            out["site_load_is_live"],
-            out["site_iso_code"],
-            strict=True,
-        )
-    ]
+    load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
+    load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
+    load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_display_by_iso = {
+        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+    }
+
+    out["site_region_load"] = out["site_iso_code"].map(load_pct_by_iso)
+    out["site_load_is_live"] = out["site_iso_code"].map(load_live_by_iso)
+    out["site_load_source"] = out["site_iso_code"].map(load_source_by_iso)
+    out["site_load_display"] = out["site_iso_code"].map(load_display_by_iso)
 
     if "ev_network" in out.columns:
         out["ev_network"] = out["ev_network"].map(
