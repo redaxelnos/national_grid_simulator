@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -174,6 +175,50 @@ def prepare_export_dataframe(ranked_df: pd.DataFrame | None) -> pd.DataFrame:
     return ranked_df[ordered_priority + remaining].copy()
 
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NEGATIVE_NUMBER_RE = re.compile(r"-\d+(?:\.\d+)?")
+_EMBEDDED_NEWLINE_FORMULA_RE = re.compile(r"(\r\n|\r|\n)(?=[ ]*[=+\-@\t\r])")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers in CSV string cells.
+
+    Non-string values (such as ``int``, ``float``, ``None``, and ``NaN``) and
+    plain negative numeric strings (such as ``"-79.9959"``) are preserved
+    unchanged so numeric columns and coordinates remain numeric in exported CSV
+    files.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+
+    sanitized = _EMBEDDED_NEWLINE_FORMULA_RE.sub(r"\1'", value)
+
+    if _PLAIN_NEGATIVE_NUMBER_RE.fullmatch(sanitized):
+        return sanitized
+
+    stripped_spaces = sanitized.lstrip(" ")
+    stripped_ws = sanitized.lstrip()
+    if (
+        sanitized.startswith(CSV_FORMULA_PREFIXES)
+        or (stripped_spaces and stripped_spaces.startswith(CSV_FORMULA_PREFIXES))
+        or (stripped_ws and stripped_ws.startswith(CSV_FORMULA_PREFIXES))
+    ):
+        return f"'{sanitized}"
+
+    return sanitized
+
+
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with string cells and headers neutralized for CSV export."""
+    sanitized = df.copy()
+    sanitized.columns = [sanitize_csv_cell(col) for col in sanitized.columns]
+    for col in sanitized.columns:
+        dtype = sanitized[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            sanitized[col] = sanitized[col].map(sanitize_csv_cell)
+    return sanitized
+
+
 def export_shortlist_csv(ranked_df: pd.DataFrame | None) -> bytes:
     """Export ranked shortlist as UTF-8 CSV bytes with human-readable headers."""
     export_df = prepare_export_dataframe(ranked_df)
@@ -186,7 +231,8 @@ def export_shortlist_csv(ranked_df: pd.DataFrame | None) -> bytes:
             for col in export_df.columns
         }
     )
-    return renamed.to_csv(index=False).encode("utf-8")
+    sanitized = sanitize_dataframe_for_csv(renamed)
+    return sanitized.to_csv(index=False).encode("utf-8")
 
 
 def export_shortlist_geojson(ranked_df: pd.DataFrame | None) -> bytes:
