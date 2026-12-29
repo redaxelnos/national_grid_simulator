@@ -38,14 +38,23 @@ jobs:
           pip install -r requirements.txt geopandas pyarrow pytest
 
       - name: Refresh and validate national CEJST & IRS 30C tracts
+        shell: bash
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          STATES: ${{ inputs.states }}
         run: |
-          if [ "${{ inputs.dry_run }}" = "true" ] || [ -z "$DATABASE_URL" ]; then
+          if [ "$DRY_RUN" = "true" ] || [ -z "$DATABASE_URL" ]; then
             echo "Running in dry-run validation mode (sample state PA=42, county Allegheny=42003)."
             python scripts/refresh_postgis_tracts.py --dry-run --states 42 --counties 42003 --min-rows 350
-          elif [ -n "${{ inputs.states }}" ]; then
-            python scripts/refresh_postgis_tracts.py --states ${{ inputs.states }}
+          elif [ -n "$STATES" ]; then
+            states_pattern='^[0-9]{2}( [0-9]{2})*$'
+            if [[ ! "$STATES" =~ $states_pattern ]]; then
+              echo "Error: Invalid states input '$STATES'. Expected space-separated 2-digit state FIPS codes (e.g. '42' or '42 06')." >&2
+              exit 1
+            fi
+            read -r -a state_args <<< "$STATES"
+            python scripts/refresh_postgis_tracts.py --states "${state_args[@]}"
           else
             python scripts/refresh_postgis_tracts.py --min-rows 70000
           fi
