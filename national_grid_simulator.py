@@ -2049,6 +2049,10 @@ def render_app() -> None:
         unsafe_allow_html=True,
     )
 
+    # Temporary 3-line sanity check to isolate canvas tinting vs. Deck/layer rendering
+    r_test = pdk.Deck(map_style=None, layers=[], initial_view_state=view_state)
+    st.pydeck_chart(r_test, height=300, key="deck_sanity_test")
+
     map_selection = st.pydeck_chart(
         r,
         width="stretch",
