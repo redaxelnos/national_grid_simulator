@@ -20,7 +20,7 @@ import db_pool
 APP_FILE = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
 
-class FakeCursor:
+class AppFakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.closed = False
@@ -98,7 +98,7 @@ class FakeCursor:
             self.conn.cursors_closed += 1
 
 
-class FakeConnection:
+class AppFakeConnection:
     def __init__(self, dsn=None):
         self.dsn = dsn
         self.closed = 0
@@ -115,7 +115,7 @@ class FakeConnection:
         if self.closed:
             raise psycopg2.InterfaceError("connection already closed")
         self.cursors_created += 1
-        cur = FakeCursor(self)
+        cur = AppFakeCursor(self)
         self._cursors.append(cur)
         return cur
 
@@ -162,7 +162,7 @@ def test_concurrent_sessions_receive_distinct_connections():
     lock = threading.Lock()
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         with lock:
             connections.append(conn)
         return conn
@@ -179,7 +179,7 @@ def test_concurrent_sessions_receive_distinct_connections():
                     checked_out_ids.append(id(conn))
                 # Hold all connections simultaneously to prove isolation
                 barrier.wait(timeout=5)
-        except (RuntimeError, AssertionError, psycopg2.Error) as exc:
+        except (RuntimeError, psycopg2.Error, threading.BrokenBarrierError) as exc:
             with lock:
                 errors.append(exc)
 
@@ -204,7 +204,7 @@ def test_broken_connection_evicted_on_operational_and_wrapped_errors():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -243,7 +243,7 @@ def test_non_connection_error_rolls_back_and_reuses_connection():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -269,7 +269,7 @@ def test_stale_closed_connection_in_pool_is_discarded_on_checkout():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -293,7 +293,7 @@ def test_pool_exhaustion_raises_pool_error_cleanly():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -316,7 +316,7 @@ def test_apptest_sessions_cursor_cleanup_and_disconnect_recovery():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -413,7 +413,7 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         conn.fail_transmission_error = psycopg2.ProgrammingError("invalid geometry")
         connections.append(conn)
         return conn

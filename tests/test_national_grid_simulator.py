@@ -1,11 +1,10 @@
-"""Tests for national_grid_simulator integration with ev_grid_shared, theme, manifests, and UI fallback states."""
+"""Tests for national_grid_simulator integration, map controls, theme tokens, manifests, and UI fallback states."""
 
 from __future__ import annotations
 
 import ast
 import json
 import re
-import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,9 +28,6 @@ import national_grid_simulator as ngs
 from grid_domain import ISO_FOOTPRINTS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
 SCRIPT_PATH = str(APP_PATH)
 CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
@@ -823,6 +819,8 @@ def test_missing_secrets_renders_eia_offline_badge_and_db_setup_banner(monkeypat
     assert "EIA-930 TELEMETRY OFFLINE" in sidebar_md
     assert "85.0%" not in sidebar_md
     assert any("EIA-930 Telemetry Offline" in w.value for w in at.warning)
+    assert "FALLBACK LOAD ESTIMATE: 70.0%" in sidebar_md
+    assert any("EIA-930 Live Telemetry Fallback Active" in w.value for w in at.warning)
 
     # Plain-language DB setup banner instead of raw exception
     errors = [e.value for e in at.error]
