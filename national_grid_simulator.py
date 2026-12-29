@@ -137,15 +137,24 @@ DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
 DEFAULT_FALLBACK_LOAD = BASELINE_REGION_LOAD_PCT
 
+ISOLATION_MODES = [
+    "All Layers",
+    "Basemap Only (No Layers)",
+    "Candidate Columns Only",
+    "Chargers Only",
+    "Arcs Only",
+    "Transmission Only",
+]
+
 STYLE_MAP = {
-    "Voyager": "voyager",
     "Positron": "positron",
+    "Voyager": "voyager",
     "Dark Matter": "darkmatter",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
-    "Voyager": "road",
     "Positron": "light",
+    "Voyager": "road",
     "Dark Matter": "dark",
 }
 
@@ -1062,10 +1071,10 @@ def create_folium_map(
 ) -> folium.Map:
     """Create a Folium boundary-drawing map using public CARTO basemaps without embedded API keys."""
     resolved_proxy = tile_proxy_url or _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "darkmatter")
+    style_slug = STYLE_MAP.get(style_key, "positron")
     folium_builtin_tiles = {
-        "voyager": "CartoDB positron",
         "positron": "CartoDB positron",
+        "voyager": "CartoDB positron",
         "darkmatter": "CartoDB dark_matter",
     }
 
@@ -1073,7 +1082,7 @@ def create_folium_map(
         tiles_arg: Any = resolved_proxy.replace("{style}", style_slug)
         attr_arg = "&copy; CARTO"
     else:
-        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB dark_matter")
+        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB positron")
         attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
 
     m = folium.Map(
@@ -1115,6 +1124,23 @@ def _match_national_clicked_site_id(clicked_obj, expected_type, site_catalog, si
     return best_id if best_dist < 1e-3 else None
 
 
+def filter_layers_for_isolation(layers: list[pdk.Layer], isolation_mode: str) -> list[pdk.Layer]:
+    if isolation_mode == "Basemap Only (No Layers)":
+        return []
+    if isolation_mode == "Candidate Columns Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "candidate_sites"]
+    if isolation_mode == "Chargers Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") in {"charger_halo", "charger_core"}]
+    if isolation_mode == "Arcs Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "charger_distance_arcs"]
+    if isolation_mode == "Transmission Only":
+        return [lyr for lyr in layers if getattr(lyr, "id", "") == "transmission_lines_layer"]
+    return layers
+
+
+# ---------------------------------------------------------
+# Main Streamlit Application
+# ---------------------------------------------------------
 def render_app() -> None:
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
@@ -1133,10 +1159,10 @@ def render_app() -> None:
             iframe[title="streamlit_folium.st_folium"],
             .leaflet-container,
             .leaflet-tile-pane {
-                color-scheme: normal;
+                color-scheme: light;
                 filter: none !important;
                 mix-blend-mode: normal !important;
-                background-color: #0d1117 !important;
+                background-color: #ffffff !important;
             }
             .st-key-critical_kpi_alert [data-testid="stMetricValue"],
             .st-key-critical_kpi_alert [data-testid="stMetricValue"] > div {
@@ -1257,6 +1283,16 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
+    render_heading("Layer Isolation Test", level=2, emoji="🧪", sidebar=True)
+    isolation_mode = st.sidebar.radio(
+        "Isolate One Layer (map_style=None)",
+        ISOLATION_MODES,
+        index=0,
+        key="layer_isolation_mode",
+        help="Toggle layers one at a time on a styleless deck to pinpoint which layer causes the rose tint.",
+    )
+
+    st.sidebar.markdown("---")
     render_heading("GIS Overlays", level=2, emoji="🗺️", sidebar=True)
     show_transmission = st.sidebar.checkbox(
         CONTROL_SHOW_TRANSMISSION,
@@ -1266,8 +1302,8 @@ def render_app() -> None:
     show_arcs = st.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Voyager", "Positron", "Dark Matter"],
-        index=2,
+        ["Positron", "Voyager", "Dark Matter"],
+        index=0,
         key="basemap_style_selector",
     )
 
@@ -1580,13 +1616,14 @@ def render_app() -> None:
 
     trans_paths = extract_transmission_paths(trans_df) if show_transmission else pd.DataFrame()
     # Shared layer builder uses id="charger_core" for active DCFC hub selection parity.
-    layers = build_pydeck_layers(
+    all_layers = build_pydeck_layers(
         candidate_df=df if show_candidates else pd.DataFrame(),
         chargers_df=chargers_df if show_chargers else pd.DataFrame(),
         trans_paths=trans_paths,
         show_arcs=show_arcs and show_candidates,
         show_transmission=show_transmission,
     )
+    active_layers = filter_layers_for_isolation(all_layers, isolation_mode)
 
     centroid = active_polygon.centroid
     default_pdk_zoom = compute_zoom_for_bounds(active_polygon.bounds)
@@ -1610,16 +1647,25 @@ def render_app() -> None:
     )
 
     tooltip_html = build_national_tooltip_html(iso_names_str, primary_iso_code, live_region_load)
-    deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
-        "layers": layers,
-        "initial_view_state": view_state,
-        "tooltip": {"html": tooltip_html, "style": get_pydeck_tooltip_style()},
-    }
-    try:
-        deck = pdk.Deck(map_provider="carto", **deck_kwargs)
-    except TypeError:
-        deck = pdk.Deck(**deck_kwargs)
+    tooltip = {"html": tooltip_html, "style": get_pydeck_tooltip_style()}
+    if isolation_mode == "All Layers":
+        deck_kwargs: dict[str, Any] = {
+            "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+            "layers": active_layers,
+            "initial_view_state": view_state,
+            "tooltip": tooltip,
+        }
+        try:
+            deck = pdk.Deck(map_provider="carto", **deck_kwargs)
+        except TypeError:
+            deck = pdk.Deck(**deck_kwargs)
+    else:
+        deck = pdk.Deck(
+            map_style=None,
+            layers=active_layers,
+            initial_view_state=view_state,
+            tooltip=tooltip,
+        )
 
     st.markdown(
         build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
