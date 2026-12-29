@@ -16,20 +16,17 @@ CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
 
 
 def _load_validation_namespace():
-    """Load pure validation constants and helpers from national_grid_simulator.py without running Streamlit."""
+    """Load pure validation constants and helpers from spatial_validation and national_grid_simulator.py."""
+    import spatial_validation
+
     source = APP_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source)
     target_assigns = {
-        "ISO_FOOTPRINTS",
-        "CONUS_BOUNDS",
-        "MAX_CUSTOM_POLYGON_VERTICES",
-        "MAX_CUSTOM_POLYGON_AREA_DEG2",
         "DB_STATEMENT_TIMEOUT_MS",
         "MAX_CANDIDATE_ROWS",
         "MAX_CHARGER_ROWS",
         "MAX_TRANSMISSION_ROWS",
     }
-    target_funcs = {"_validate_geojson_coordinates", "validate_custom_polygon"}
 
     selected_nodes = []
     for node in tree.body:
@@ -37,8 +34,6 @@ def _load_validation_namespace():
             names = {t.id for t in node.targets if isinstance(t, ast.Name)}
             if names & target_assigns:
                 selected_nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in target_funcs:
-            selected_nodes.append(node)
 
     module = ast.Module(body=selected_nodes, type_ignores=[])
     ast.fix_missing_locations(module)
@@ -48,6 +43,12 @@ def _load_validation_namespace():
         "box": box,
         "Polygon": Polygon,
         "MultiPolygon": MultiPolygon,
+        "CONUS_BOUNDS": spatial_validation.CONUS_BOUNDS,
+        "MAX_CUSTOM_POLYGON_VERTICES": spatial_validation.MAX_CUSTOM_POLYGON_VERTICES,
+        "MAX_CUSTOM_POLYGON_AREA_DEG2": spatial_validation.MAX_CUSTOM_POLYGON_AREA_DEG2,
+        "MAX_GEOJSON_TEXT_BYTES": spatial_validation.MAX_GEOJSON_TEXT_BYTES,
+        "_validate_geojson_coordinates": spatial_validation._validate_geojson_coordinates,
+        "validate_custom_polygon": spatial_validation.validate_custom_polygon,
     }
     exec(compile(module, str(APP_PATH), "exec"), ns)
     return ns

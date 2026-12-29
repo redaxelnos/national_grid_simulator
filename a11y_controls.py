@@ -10,10 +10,20 @@ SC 2.5.1 (Pointer Gestures) alternatives for PyDeck and Folium map workflows:
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import math
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
 import streamlit as st
-from shapely.geometry import box, shape
+from shapely.geometry import box
+
+from spatial_validation import (
+    CONUS_BOUNDS as CONUS_BOUNDS,
+    MAX_CUSTOM_POLYGON_AREA_DEG2 as MAX_CUSTOM_POLYGON_AREA_DEG2,
+    MAX_CUSTOM_POLYGON_VERTICES as MAX_CUSTOM_POLYGON_VERTICES,
+    MAX_GEOJSON_TEXT_BYTES as MAX_GEOJSON_TEXT_BYTES,
+    _validate_geojson_coordinates as _validate_geojson_coordinates,
+    validate_custom_polygon as validate_custom_polygon,
+)
 
 PRESET_CORRIDORS: Dict[str, Dict[str, Any]] = {
     "Custom Coordinates": None,
@@ -314,6 +324,10 @@ def render_synced_selectbox(
 # ---------------------------------------------------------
 # Coordinate & GeoJSON Boundary Form Helpers
 # ---------------------------------------------------------
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is not allowed.")
+
+
 def build_bounding_box_polygon(
     north: float,
     south: float,
@@ -321,6 +335,8 @@ def build_bounding_box_polygon(
     west: float,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Validate latitude/longitude bounds and build a Shapely bounding-box polygon."""
+    if any(isinstance(val, bool) for val in (north, south, east, west)):
+        return None, "All bounding-box coordinates must be valid numbers."
     try:
         n = float(north)
         s = float(south)
@@ -329,6 +345,8 @@ def build_bounding_box_polygon(
     except (TypeError, ValueError):
         return None, "All bounding-box coordinates must be valid numbers."
 
+    if not all(math.isfinite(val) for val in (n, s, e, w)):
+        return None, "All bounding-box coordinates must be finite numbers."
     if not (-90.0 <= s <= 90.0 and -90.0 <= n <= 90.0):
         return None, "Latitude values must be between -90.0 and 90.0."
     if not (-180.0 <= w <= 180.0 and -180.0 <= e <= 180.0):
@@ -338,18 +356,27 @@ def build_bounding_box_polygon(
     if w >= e:
         return None, "East Longitude must be greater than West Longitude."
 
-    return box(w, s, e, n), None
+    poly = box(w, s, e, n)
+    return validate_custom_polygon(poly.__geo_interface__)
 
 
 def parse_geojson_polygon(geojson_text: str) -> Tuple[Optional[Any], Optional[str]]:
     """Parse and validate a GeoJSON Polygon/MultiPolygon, Feature, or FeatureCollection."""
-    if not geojson_text or not geojson_text.strip():
+    if not isinstance(geojson_text, str) or not geojson_text.strip():
         return None, "GeoJSON input is empty."
 
+    if len(geojson_text.encode("utf-8")) > MAX_GEOJSON_TEXT_BYTES:
+        return (
+            None,
+            f"GeoJSON input exceeds maximum allowed size ({MAX_GEOJSON_TEXT_BYTES // 1024} KiB).",
+        )
+
     try:
-        payload = json.loads(geojson_text)
+        payload = json.loads(geojson_text, parse_constant=_reject_non_finite_json_constant)
     except json.JSONDecodeError as exc:
         return None, f"Invalid JSON syntax: {exc.msg}."
+    except ValueError as exc:
+        return None, f"Invalid GeoJSON payload: {exc}"
 
     if not isinstance(payload, dict):
         return None, "GeoJSON must be a JSON object."
@@ -360,26 +387,14 @@ def parse_geojson_polygon(geojson_text: str) -> Tuple[Optional[Any], Optional[st
         geom_obj = payload.get("geometry")
     elif geo_type == "FeatureCollection":
         features = payload.get("features") or []
-        if not features or not isinstance(features[0], dict):
+        if not isinstance(features, list) or not features or not isinstance(features[0], dict):
             return None, "GeoJSON FeatureCollection must contain at least one Feature."
         geom_obj = features[0].get("geometry")
 
     if not isinstance(geom_obj, dict) or geom_obj.get("type") not in {"Polygon", "MultiPolygon"}:
         return None, "GeoJSON geometry must be a Polygon or MultiPolygon."
 
-    try:
-        geom = shape(geom_obj)
-    except Exception as exc:
-        return None, f"Could not construct polygon geometry: {exc}"
-
-    if geom.is_empty:
-        return None, "GeoJSON polygon geometry is empty."
-    if not geom.is_valid:
-        geom = geom.buffer(0)
-    if geom.is_empty or not geom.is_valid or geom.area <= 0:
-        return None, "GeoJSON polygon geometry is invalid or has zero area."
-
-    return geom, None
+    return validate_custom_polygon(geom_obj)
 
 
 def render_coordinate_boundary_form(
@@ -488,8 +503,8 @@ def render_coordinate_boundary_form(
 
     stored_geojson = st.session_state.get(state_key)
     if stored_geojson:
-        try:
-            return shape(stored_geojson)
-        except Exception:
-            return None
+        geom, err = validate_custom_polygon(stored_geojson)
+        if err is None and geom is not None:
+            return geom
+        return None
     return None

@@ -22,7 +22,7 @@ import psycopg2
 from psycopg2.pool import ThreadedConnectionPool
 import pydeck as pdk
 import requests
-from shapely.geometry import MultiPolygon, Polygon, box, shape
+from shapely.geometry import box
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
@@ -76,6 +76,14 @@ from shortlist_utils import (
     compute_suitability_scores,
     export_shortlist_csv,
     export_shortlist_geojson,
+)
+from spatial_validation import (
+    CONUS_BOUNDS as CONUS_BOUNDS,
+    MAX_CUSTOM_POLYGON_AREA_DEG2 as MAX_CUSTOM_POLYGON_AREA_DEG2,
+    MAX_CUSTOM_POLYGON_VERTICES as MAX_CUSTOM_POLYGON_VERTICES,
+    MAX_GEOJSON_TEXT_BYTES as MAX_GEOJSON_TEXT_BYTES,
+    _validate_geojson_coordinates as _validate_geojson_coordinates,
+    validate_custom_polygon as validate_custom_polygon,
 )
 
 # Optional / sibling modules loaded defensively across PR revisions
@@ -202,22 +210,6 @@ RENDER_MODES = [
 
 DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
-CONUS_BOUNDS = (-125.5, 24.0, -66.5, 49.5)
-MAX_CUSTOM_POLYGON_VERTICES = 500
-
-
-def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
-    if "bounds" in info and info["bounds"] is not None:
-        return tuple(info["bounds"])
-    if "polygon" in info and info["polygon"] is not None:
-        return tuple(info["polygon"].bounds)
-    return CONUS_BOUNDS
-
-
-MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
-    (b[2] - b[0]) * (b[3] - b[1])
-    for b in (_iso_bounds(info) for info in ISO_FOOTPRINTS.values())
-)
 
 STYLE_MAP = {
     "Positron": "positron",
@@ -514,106 +506,6 @@ def verify_site_tract(lat: float, lon: float, enabled: bool):
 def canonicalize_polygon_geojson(polygon) -> str:
     normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
     return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
-
-
-def _validate_geojson_coordinates(geom_dict: dict[str, Any], max_vertices: int):
-    geom_type = geom_dict.get("type")
-    coords = geom_dict.get("coordinates")
-    if not isinstance(coords, (list, tuple)):
-        return None, "Drawn polygon coordinates are malformed."
-
-    polygons = [coords] if geom_type == "Polygon" else coords
-    total = 0
-    for poly in polygons:
-        if not isinstance(poly, (list, tuple)):
-            return None, "Drawn polygon coordinates are malformed."
-        for ring in poly:
-            if not isinstance(ring, (list, tuple)):
-                return None, "Drawn polygon coordinates are malformed."
-            total += len(ring)
-            if total > max_vertices:
-                return (
-                    None,
-                    f"Drawn polygon has too many vertices (maximum {max_vertices}). "
-                    "Please simplify your boundary.",
-                )
-            for coord in ring:
-                if not isinstance(coord, (list, tuple)) or len(coord) < 2:
-                    return None, "Drawn polygon coordinates are malformed."
-                x, y = coord[0], coord[1]
-                if (
-                    isinstance(x, bool)
-                    or isinstance(y, bool)
-                    or not isinstance(x, (int, float))
-                    or not isinstance(y, (int, float))
-                    or not (math.isfinite(x) and math.isfinite(y))
-                ):
-                    return None, "Drawn polygon contains non-finite coordinates."
-    return total, None
-
-
-def validate_custom_polygon(geom_dict: Any):
-    if not isinstance(geom_dict, dict):
-        return None, "Drawn geometry is missing or malformed."
-
-    geom_type = geom_dict.get("type")
-    if geom_type not in ("Polygon", "MultiPolygon"):
-        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom_type}')."
-
-    _, precheck_err = _validate_geojson_coordinates(geom_dict, MAX_CUSTOM_POLYGON_VERTICES)
-    if precheck_err:
-        return None, precheck_err
-
-    try:
-        geom = shape(geom_dict)
-    except Exception:
-        return None, "Could not parse drawn geometry into a valid polygon."
-
-    if not isinstance(geom, (Polygon, MultiPolygon)):
-        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom.geom_type}')."
-
-    if geom.is_empty:
-        return None, "Drawn polygon is empty. Please draw a closed area on the map."
-
-    polygons = [geom] if isinstance(geom, Polygon) else list(geom.geoms)
-    vertex_count = 0
-    for poly in polygons:
-        for ring in [poly.exterior, *poly.interiors]:
-            coords = list(ring.coords)
-            vertex_count += len(coords)
-            if vertex_count > MAX_CUSTOM_POLYGON_VERTICES:
-                return (
-                    None,
-                    f"Drawn polygon has too many vertices (maximum {MAX_CUSTOM_POLYGON_VERTICES}). "
-                    "Please simplify your boundary.",
-                )
-            for coord in coords:
-                if len(coord) < 2 or not (math.isfinite(coord[0]) and math.isfinite(coord[1])):
-                    return None, "Drawn polygon contains non-finite coordinates."
-
-    if not geom.is_valid:
-        return None, "Drawn polygon is invalid or self-intersecting. Please draw a simple closed boundary."
-
-    if geom.area <= 0:
-        return None, "Drawn polygon must enclose a non-zero area."
-
-    minx, miny, maxx, maxy = geom.bounds
-    conus_minx, conus_miny, conus_maxx, conus_maxy = CONUS_BOUNDS
-    if minx < conus_minx or miny < conus_miny or maxx > conus_maxx or maxy > conus_maxy:
-        return (
-            None,
-            "Drawn polygon extends outside the continental U.S. service area "
-            f"(lon {conus_minx} to {conus_maxx}, lat {conus_miny} to {conus_maxy}).",
-        )
-
-    if geom.area > MAX_CUSTOM_POLYGON_AREA_DEG2:
-        return (
-            None,
-            f"Drawn polygon area ({geom.area:.1f} deg²) exceeds the maximum allowed "
-            f"({MAX_CUSTOM_POLYGON_AREA_DEG2:.1f} deg²). Please draw a smaller region or select a preset ISO.",
-        )
-
-    return geom, None
 
 
 def reset_drawn_boundary_state(session_state) -> None:
@@ -2012,10 +1904,34 @@ def render_app() -> None:
                 map_key_prefix="boundary_map_view",
             )
             if form_polygon is not None:
-                active_polygon = form_polygon
+                form_geojson = (
+                    form_polygon
+                    if isinstance(form_polygon, dict)
+                    else getattr(form_polygon, "__geo_interface__", None)
+                )
+                validated_form_polygon, form_validation_error = validate_custom_polygon(
+                    form_geojson
+                )
+                if form_validation_error or validated_form_polygon is None:
+                    st.warning(
+                        f"⚠️ Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
+                    )
+                    st.session_state.pop("drawn_polygon_geojson", None)
+                    st.stop()
+                active_polygon = validated_form_polygon
 
         saved_geojson = st.session_state.get("drawn_polygon_geojson")
-        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=saved_geojson)
+        validated_saved_polygon = None
+        saved_validation_error = None
+        if saved_geojson:
+            validated_saved_polygon, saved_validation_error = validate_custom_polygon(saved_geojson)
+
+        map_saved_geojson = (
+            validated_saved_polygon.__geo_interface__
+            if validated_saved_polygon is not None and not saved_validation_error
+            else None
+        )
+        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=map_saved_geojson)
         draw_map_key = f"interactive_map_{basemap_style}_{st.session_state['draw_reset_nonce']}"
 
         draw_output = st_folium(
@@ -2030,15 +1946,21 @@ def render_app() -> None:
             geom_dict = draw_output["last_active_drawing"].get("geometry")
             if geom_dict:
                 validated_polygon, validation_error = validate_custom_polygon(geom_dict)
-                if validation_error:
-                    st.warning(f"⚠️ Invalid custom boundary: {validation_error}")
+                if validation_error or validated_polygon is None:
+                    st.warning(
+                        f"⚠️ Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
+                    )
                     st.stop()
-                st.session_state["drawn_polygon_geojson"] = geom_dict
+                st.session_state["drawn_polygon_geojson"] = validated_polygon.__geo_interface__
                 active_polygon = validated_polygon
         elif saved_geojson and active_polygon is None:
-            validated_polygon, validation_error = validate_custom_polygon(saved_geojson)
-            if not validation_error:
-                active_polygon = validated_polygon
+            if saved_validation_error or validated_saved_polygon is None:
+                st.warning(
+                    f"⚠️ Invalid custom boundary: {saved_validation_error or 'Boundary validation failed.'}"
+                )
+                st.session_state.pop("drawn_polygon_geojson", None)
+                st.stop()
+            active_polygon = validated_saved_polygon
 
     if not active_polygon:
         st.info("👆 Select a regional balancing authority or draw a custom boundary to evaluate sites.")
@@ -2079,6 +2001,20 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # PostGIS Spatial Queries (Full ISO Store)
     # ---------------------------------------------------------
+    if selected_iso_info is None:
+        active_geojson = (
+            active_polygon
+            if isinstance(active_polygon, dict)
+            else getattr(active_polygon, "__geo_interface__", None)
+        )
+        validated_active, active_validation_error = validate_custom_polygon(active_geojson)
+        if active_validation_error or validated_active is None:
+            st.warning(
+                f"⚠️ Invalid custom boundary: {active_validation_error or 'Boundary validation failed.'}"
+            )
+            st.stop()
+        active_polygon = validated_active
+
     polygon_str = canonicalize_polygon_geojson(active_polygon)
     cand_cap = FULL_ISO_CANDIDATE_CAP if full_iso_mode else MAX_CANDIDATE_ROWS
     chg_cap = FULL_ISO_CHARGER_CAP if full_iso_mode else MAX_CHARGER_ROWS
