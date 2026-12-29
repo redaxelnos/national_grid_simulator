@@ -76,16 +76,16 @@ from ui_theme import (
     inject_accessible_theme,
 )
 from a11y_helpers import (
+    decorative_icon,
+    flush_live_announcement,
     format_markdown_list,
     inject_a11y_styles,
     mount_live_region,
-    render_heading,
-    render_semantic_list,
-)
-    decorative_icon,
-    inject_a11y_styles,
+    queue_live_announcement,
+    render_accessible_chart,
     render_accessible_table,
     render_heading,
+    render_semantic_list,
     render_viz_summary,
 )
 from a11y_controls import (
@@ -1960,12 +1960,18 @@ def render_app():
         unsafe_allow_html=True,
     )
 
-    st.title("⚡ Nationwide EV Grid Command & Corridor Reach Simulator")
+    inject_a11y_styles(theme="dark")
+    render_heading(
+        "Nationwide EV Grid Command & Corridor Reach Simulator",
+        level=1,
+        emoji="⚡",
+    )
+    national_alert_region = mount_live_region("national-render-alert-status", politeness="assertive")
+    national_briefing_region = mount_live_region("national-render-briefing-status", politeness="polite")
+    national_shortlist_region = mount_live_region("national-shortlist-status", politeness="polite")
+    flush_live_announcement(national_shortlist_region, "national_pending_shortlist_status")
+    flush_live_announcement(national_alert_region, "national_pending_alert_status")
 
-st.sidebar.markdown("---")
-st.sidebar.markdown(f"{decorative_icon('⚡')} **Governing Jurisdiction:**", unsafe_allow_html=True)
-for code, label in region_governing_isos:
-    st.sidebar.markdown(f"<span class='iso-badge'>{label} (`{code}`)</span>", unsafe_allow_html=True)
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls
     # ---------------------------------------------------------
@@ -1974,7 +1980,7 @@ for code, label in region_governing_isos:
     st.session_state.setdefault("draw_search_label", None)
     st.session_state.setdefault("draw_map_reset_counter", 0)
 
-    st.sidebar.header("🎯 Spatial Boundary Tool")
+    render_heading("Spatial Boundary Tool", level=2, emoji="🎯", sidebar=True)
     input_mode = st.sidebar.radio(
         "Selection Mode",
         [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY],
@@ -3343,54 +3349,55 @@ if show_transmission:
     # Dynamic Telemetry & Kinetic Reach Briefing Panel
     # ---------------------------------------------------------
     st.markdown("---")
-    st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
+    render_heading(
+        "Dynamic Telemetry & Kinetic Reach Briefing",
+        level=2,
+        visual_level=3,
+        emoji="📡",
+    )
 
     iso_names_str = ", ".join([label for _, label in region_governing_isos])
-    filter_actions = [f"• **Governing Jurisdiction:** {iso_names_str}"]
+    filter_actions = [f"**Governing Jurisdiction:** {iso_names_str}"]
 
     if layer_focus == "Comparative (Both Layers)":
-        filter_actions.append("• **Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
+        filter_actions.append("**Infrastructure Layer:** Dual-layer overlay active, rendering candidate gas station retrofits alongside existing active EV charging anchor hubs.")
     elif layer_focus == "Candidate Gas Station Retrofits Only":
-        filter_actions.append("• **Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
+        filter_actions.append("**Infrastructure Layer:** Isolated to candidate brownfield gas station retrofits to evaluate conversion potential.")
     else:
-        filter_actions.append("• **Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
-if "Spatial" in visual_mode:
-    filter_actions.append("**Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
-else:
-    load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
-    filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
+        filter_actions.append("**Infrastructure Layer:** Isolated to existing active DC Fast Charging anchor hubs to audit current network coverage.")
 
-if not live_lookup_enabled:
-    filter_actions.append("• **Equity Filter (Unverified Mode):** Regional Justice40 DAC filtering is disabled and live Census/ArcGIS tract lookup is offline/disabled. All candidate sites remain `Unverified`.")
-else:
-    filter_actions.append("• **Equity Filter (On-Demand Verification):** Regional map-wide Justice40 DAC filtering is disabled to avoid bulk API throttling. Select any candidate site below to verify its Census tract GEOID, CEJST v1.0 DAC status, and IRS Section 30C eligibility on-demand.")
-if j40_filter:
-    filter_actions.append(
-        f"• **Equity Filter:** *Justice40 DAC Isolation* is enabled via verified PostGIS census-tract joins "
-        f"({DATASET_VINTAGE}). Only sites intersecting verified CEJST v1.0 DAC polygons are displayed "
-        "(planning guidance only; not formal legal or grant eligibility advice)."
+    if "Spatial" in visual_mode:
+        filter_actions.append("**Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
+    else:
+        load_source_tag = "Fallback Estimate" if is_eia_fallback else "Live EIA-930"
+        filter_actions.append(f"**Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% [{load_source_tag}] + PostGIS Transmission Proximity).")
+
+    if not live_lookup_enabled:
+        filter_actions.append("**Equity Filter (Unverified Mode):** Regional Justice40 DAC filtering is disabled and live Census/ArcGIS tract lookup is offline/disabled. All candidate sites remain `Unverified`.")
+    elif j40_filter:
+        filter_actions.append(
+            f"**Equity Filter:** *Justice40 DAC Isolation* is enabled via verified PostGIS census-tract joins "
+            f"({DATASET_VINTAGE}). Only sites intersecting verified CEJST v1.0 DAC polygons are displayed "
+            "(planning guidance only; not formal legal or grant eligibility advice)."
+        )
+    else:
+        filter_actions.append(
+            f"**Equity Filter:** Displaying all regional sites with verified PostGIS census-tract tags ({DATASET_VINTAGE})."
+        )
+
+    if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
+        filter_actions.append("**Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
+    else:
+        filter_actions.append("**Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
+
+    filter_actions.append(f"**Basemap:** {basemap_style} (powered by CARTO)")
+
+    render_semantic_list(filter_actions, intro="**Active Filter Telemetry Actions:**")
+    briefing_live_region.announce(
+        f"Filter briefing updated for {iso_names_str}: {layer_focus}, {visual_mode}, "
+        f"Justice40 {'enabled' if j40_filter else 'disabled'}, basemap {basemap_style}."
     )
-else:
-    filter_actions.append(
-        f"• **Equity Filter:** Displaying all regional sites with verified PostGIS census-tract tags ({DATASET_VINTAGE})."
-    )
-    filter_actions.append("**Equity Filter:** *Justice40 DAC Isolation* is enabled. Candidates are filtered strictly to Disadvantaged Communities eligible for prioritized federal clean energy grants.")
-else:
-    filter_actions.append("**Equity Filter:** Displaying all regional sites regardless of Justice40 DAC designation.")
-
-if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-    filter_actions.append("**Kinetic Reach Arcs:** Active. Arcs project vector connections from unserved candidate nodes to their nearest active charging anchors.")
-else:
-    filter_actions.append("**Kinetic Reach Arcs:** Hidden or disabled for the active layer view.")
-
-filter_actions.append(f"**Basemap:** {basemap_style} (powered by CARTO)")
-
-st.info(format_markdown_list(filter_actions, intro="**Active Filter Telemetry Actions:**"))
-briefing_live_region.announce(
-    f"Filter briefing updated for {iso_names_str}: {layer_focus}, {visual_mode}, "
-    f"Justice40 {'enabled' if j40_filter else 'disabled'}, basemap {basemap_style}."
-)
-st.markdown("---")
+    st.markdown("---")
     filter_actions.append("• **Telemetry Mode:** *Spatial Distance (Grid Deficit)* is active. 3D column heights represent physical mileage gaps to the nearest charging hub, flagging commercial EV deserts.")
 elif is_eia_live:
     filter_actions.append(f"• **Telemetry Mode:** *Live Corridor Stress* is active ({primary_iso_label} Load at {live_region_load}% + PostGIS Transmission Proximity).")
@@ -4181,7 +4188,12 @@ if show_chargers and not chargers_df.empty:
     # Dynamic Telemetry Briefing Panel (Plain Language)
     # ---------------------------------------------------------
     st.markdown("---")
-    st.markdown("### 📡 Active Selection & Telemetry Summary")
+    render_heading(
+        "Active Selection & Telemetry Summary",
+        level=2,
+        visual_level=3,
+        emoji="📡",
+    )
 
     iso_summary_items = []
     for code, name in active_isos.items():
@@ -4191,56 +4203,54 @@ if show_chargers and not chargers_df.empty:
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
-    filter_actions = [f"- **Balancing Authorities in Selection:** {iso_names_str}"]
+    filter_actions = [f"**Balancing Authorities in Selection:** {iso_names_str}"]
 
     if layer_focus == "Comparative (Both Layers)":
-        filter_actions.append("- **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs.")
-    elif layer_focus == "Candidate Gas Station Retrofits Only":
-        filter_actions.append("- **Infrastructure Layer:** Showing candidate gas station conversion sites only.")
-    else:
-        filter_actions.append("- **Infrastructure Layer:** Showing existing active fast-charging hubs only.")
         filter_actions.append(
-            "• **Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
+            "**Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
         )
     elif layer_focus == "Candidate Gas Station Retrofits Only":
         filter_actions.append(
-            "• **Infrastructure Layer:** Showing candidate gas station conversion sites only."
+            "**Infrastructure Layer:** Showing candidate gas station conversion sites only."
         )
     else:
         filter_actions.append(
-            "• **Infrastructure Layer:** Showing existing active fast-charging hubs only."
+            "**Infrastructure Layer:** Showing existing active fast-charging hubs only."
         )
 
     if show_transmission:
-        filter_actions.append("- **Map Overlay:** High-Voltage Transmission Lines enabled.")
+        filter_actions.append("**Map Overlay:** High-Voltage Transmission Lines enabled.")
 
     if is_stress_mode:
         filter_actions.append(
-            "- **Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
+            "**Visualization Mode:** *Grid Stress Index (0-100)* combining each site's own balancing authority load with distance to the nearest transmission line."
         )
     else:
         filter_actions.append(
-            "- **Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
+            "**Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
         )
 
     if j40_filter:
-        filter_actions.append("- **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites.")
         filter_actions.append(
-            "• **Equity Filter:** Filtered to Justice40 Disadvantaged Community sites."
+            "**Equity Filter:** Filtered to Justice40 Disadvantaged Community sites."
         )
     else:
-        filter_actions.append("- **Equity Filter:** Showing all candidate sites.")
+        filter_actions.append("**Equity Filter:** Showing all candidate sites.")
 
     if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
-        filter_actions.append("- **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub.")
         filter_actions.append(
-            "• **Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
+            "**Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
         )
     else:
-        filter_actions.append("- **Charger Distance Connections:** Hidden for the current view.")
+        filter_actions.append("**Charger Distance Connections:** Hidden for the current view.")
 
-    filter_actions.append(f"- **Basemap:** {basemap_style}")
-    st.info("**Active Evaluation Settings:**\n\n" + "\n".join(filter_actions))
+    filter_actions.append(f"**Basemap:** {basemap_style}")
+    render_semantic_list(filter_actions, intro="**Active Evaluation Settings:**")
+    national_briefing_region.announce(
+        f"Active evaluation settings updated for {iso_names_str}: {layer_focus}, "
+        f"{'Grid Stress Index' if is_stress_mode else 'Spatial Distance'}, "
+        f"Justice40 {'enabled' if j40_filter else 'disabled'}."
+    )
     st.markdown("---")
 
     # ---------------------------------------------------------
@@ -5064,7 +5074,12 @@ else:
     st.markdown("---")
     header_col, csv_col, geojson_col = st.columns([3, 1, 1])
     with header_col:
-        st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
+        render_heading(
+            f"Ranked Candidate Shortlist ({len(ranked_df):,} sites)",
+            level=2,
+            visual_level=3,
+            emoji="🏆",
+        )
 
     csv_payload = export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
     geojson_payload = (
@@ -5076,7 +5091,7 @@ else:
 
     with csv_col:
         st.download_button(
-            label="⬇️ Export Ranked CSV",
+            label="Export Ranked CSV",
             data=csv_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
@@ -5085,11 +5100,9 @@ else:
             key="national_download_csv",
         )
 
-else:
-    st.info("👆 Click any 3D pillar (candidate gas station) or green pad (active EV charger) on the map above, or select a site from the keyboard-accessible **Site Selector**, to load its full Site Due Diligence Dossier and CAPEX breakdown here.")
     with geojson_col:
         st.download_button(
-            label="🗺️ Export GeoJSON",
+            label="Export GeoJSON",
             data=geojson_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
@@ -5100,9 +5113,16 @@ else:
 
     table_selection = None
     if ranked_df.empty:
-        st.warning(
+        empty_shortlist_msg = (
             "No candidate sites match the active filters. Adjust your boundary or disable the "
             "Justice40 DAC filter to view and export ranked candidates."
+        )
+        st.warning(empty_shortlist_msg)
+        national_alert_region.announce(empty_shortlist_msg)
+        render_viz_summary(
+            "Ranked Candidate Shortlist Summary",
+            empty_shortlist_msg,
+            region_label="Ranked Candidate Shortlist Summary",
         )
     else:
         display_cols = [c for c in SHORTLIST_DISPLAY_COLUMNS if c in ranked_df.columns]
@@ -5132,12 +5152,56 @@ else:
                 "nearest_charger": st.column_config.TextColumn("Nearest Active DCFC"),
             },
         )
+        top_site = ranked_df.iloc[0]
+        shortlist_summary = (
+            f"Ranked candidate shortlist contains {len(ranked_df):,} site(s) in {primary_iso_code}. "
+            f"Top-ranked site: #{int(top_site['rank'])} {top_site['site_title']} "
+            f"(suitability score {float(top_site['suitability_score']):.1f}, "
+            f"classification: {top_site.get('status', 'Unknown')})."
+        )
+        render_viz_summary(
+            "Ranked Candidate Shortlist Summary",
+            shortlist_summary,
+            region_label="Ranked Candidate Shortlist Summary",
+        )
+        national_shortlist_region.announce(shortlist_summary)
+        with st.expander("Accessible Ranked Candidate Shortlist Table", expanded=False):
+            render_accessible_table(
+                ranked_df,
+                caption="Ranked Candidate Shortlist",
+                columns=display_cols,
+                column_labels={
+                    "rank": "Rank",
+                    "site_title": "Site Name",
+                    "suitability_score": "Suitability Score",
+                    "status": "Classification",
+                    "dist_miles": "Nearest DCFC (mi)",
+                    "trans_dist_miles": "Transmission Gap (mi)",
+                    "real_grid_stress": "Grid Stress",
+                    "j40_status": "Justice40 DAC",
+                    "source_lat": "Latitude",
+                    "source_lon": "Longitude",
+                    "nearest_charger": "Nearest Active DCFC",
+                },
+                formatters={
+                    "rank": lambda v: f"{int(v)}" if pd.notna(v) else "N/A",
+                    "suitability_score": lambda v: f"{float(v):.1f}" if pd.notna(v) else "Unavailable",
+                    "dist_miles": lambda v: f"{float(v):.2f}" if pd.notna(v) else "Unavailable",
+                    "trans_dist_miles": lambda v: f"{float(v):.2f}" if pd.notna(v) else "Unavailable",
+                    "real_grid_stress": lambda v: f"{float(v):.1f}" if pd.notna(v) else "Unavailable",
+                    "source_lat": lambda v: f"{float(v):.5f}" if pd.notna(v) else "Unavailable",
+                    "source_lon": lambda v: f"{float(v):.5f}" if pd.notna(v) else "Unavailable",
+                },
+                page_size=15,
+                key_prefix="national_shortlist_a11y_table",
+                empty_message="No candidate sites match the active filters.",
+            )
 
     # ---------------------------------------------------------
     # Dynamic Bottom Drawer: Site Due Diligence Dossier & Unified CAPEX
     # ---------------------------------------------------------
     st.markdown("---")
-    st.subheader("📋 Site Due Diligence Dossier")
+    render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
 
     selected_site, site_type = parse_map_selection(map_selection)
 

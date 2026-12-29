@@ -41,13 +41,15 @@ def test_build_bounding_box_polygon_valid_and_invalid():
 def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     polygon_dict = {
         "type": "Polygon",
-        "coordinates": [[
-            [-80.3, 40.2],
-            [-79.7, 40.2],
-            [-79.7, 40.6],
-            [-80.3, 40.6],
-            [-80.3, 40.2],
-        ]],
+        "coordinates": [
+            [
+                [-80.3, 40.2],
+                [-79.7, 40.2],
+                [-79.7, 40.6],
+                [-80.3, 40.6],
+                [-80.3, 40.2],
+            ]
+        ],
     }
     geom, err = a11y_controls.parse_geojson_polygon(json.dumps(polygon_dict))
     assert err is None and geom is not None and geom.is_valid
@@ -88,3 +90,12 @@ def test_national_grid_simulator_fixes_charger_core_id_and_wires_controls():
     assert "render_map_navigation_controls" in source
     assert "render_synced_selectbox" in source
     assert "Keyboard & Coordinate Boundary Input" in source
+
+
+def test_map_navigation_controls_live_region_and_plain_labels():
+    source = (REPO_ROOT / "a11y_controls.py").read_text(encoding="utf-8")
+    assert "queue_live_announcement(" in source
+    assert "flush_live_announcement(" in source
+    assert "mount_live_region(" in source
+    for emoji in ('"🧭 ', '"\u2795 ', '"\u2796 ', '"🔄 ', '"⬆️ ', '"⬇️ ', '"⬅️ ', '"➡️ '):
+        assert emoji not in source
