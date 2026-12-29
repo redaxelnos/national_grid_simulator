@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 from pathlib import Path
@@ -207,6 +208,99 @@ def test_validate_flags_blank_swapped_nonfinite_and_out_of_conus_while_preservin
     assert len(report_df) == 5
     assert "Row Number" in report_df.columns
     assert "Validation Issue" in report_df.columns
+
+
+def test_export_validation_issues_csv_neutralizes_formula_injection_and_preserves_negatives() -> (
+    None
+):
+    issues_df = pd.DataFrame(
+        [
+            {
+                "row_number": 2,
+                "site_name": "=1+1",
+                "latitude": "+2+2",
+                "longitude": "@SUM(1,1)",
+                "reason": "-2+3",
+                "=Extra": "safe",
+            },
+            {
+                "row_number": 3,
+                "site_name": "\t=HYPERLINK(1,2)",
+                "latitude": "\r=CMD()",
+                "longitude": "-79.9959",
+                "reason": "  =SUM(2,3)",
+                "=Extra": None,
+            },
+            {
+                "row_number": 4,
+                "site_name": "Safe Site\n=SUM(3,4)",
+                "latitude": "40.4406",
+                "longitude": " \t-80.0",
+                "reason": "Row note\r\n  +1+1",
+                "=Extra": float("nan"),
+            },
+        ]
+    )
+
+    csv_text = export_validation_issues_csv(issues_df).decode("utf-8")
+    reader = csv.DictReader(io.StringIO(csv_text))
+    headers = reader.fieldnames or []
+    rows = list(reader)
+
+    assert headers == [
+        "Row Number",
+        "Site Name",
+        "Latitude Value",
+        "Longitude Value",
+        "Validation Issue",
+        "'=Extra",
+    ]
+    assert len(rows) == 3
+
+    # Original DataFrame must remain unmutated
+    assert issues_df.iloc[0]["site_name"] == "=1+1"
+
+    assert rows[0]["Row Number"] == "2"
+    assert rows[0]["Site Name"] == "'=1+1"
+    assert rows[0]["Latitude Value"] == "'+2+2"
+    assert rows[0]["Longitude Value"] == "'@SUM(1,1)"
+    assert rows[0]["Validation Issue"] == "'-2+3"
+    assert rows[0]["'=Extra"] == "safe"
+
+    assert rows[1]["Row Number"] == "3"
+    assert rows[1]["Site Name"] == "'\t=HYPERLINK(1,2)"
+    assert rows[1]["Latitude Value"] == "'\r'=CMD()"
+    assert rows[1]["Longitude Value"] == "-79.9959"
+    assert rows[1]["Validation Issue"] == "'  =SUM(2,3)"
+    assert rows[1]["'=Extra"] == ""
+
+    assert rows[2]["Row Number"] == "4"
+    assert rows[2]["Site Name"] == "Safe Site\n'=SUM(3,4)"
+    assert rows[2]["Latitude Value"] == "40.4406"
+    assert rows[2]["Longitude Value"] == "' \t-80.0"
+    assert rows[2]["Validation Issue"] == "Row note\r\n'  +1+1"
+    assert rows[2]["'=Extra"] == ""
+
+
+def test_export_validation_issues_csv_end_to_end_reproduction() -> None:
+    csv_input = 'site_name,latitude,longitude\n=1+1,+2+2,"@SUM(1,1)"\nSafe Site,40.4406,-79.9959\n'
+    parsed = parse_uploaded_file(csv_input.encode("utf-8"), "candidate_sites.csv")
+    mapping = detect_column_mapping(list(parsed.df.columns))
+    validation = validate_custom_sites(
+        parsed,
+        name_col=mapping["site_name"],
+        lat_col=mapping["lat"],
+        lon_col=mapping["lon"],
+    )
+    exported = export_validation_issues_csv(validation.issues_df).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(exported)))
+    assert len(rows) == 1
+    assert rows[0]["Site Name"] == "'=1+1"
+    assert rows[0]["Latitude Value"] == "'+2+2"
+    assert rows[0]["Longitude Value"] == "'@SUM(1,1)"
+
+    assert export_validation_issues_csv(None) == b""
+    assert export_validation_issues_csv(pd.DataFrame()) == b""
 
 
 def test_validate_enforces_5000_site_cap() -> None:

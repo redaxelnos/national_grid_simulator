@@ -19,6 +19,8 @@ from typing import Any
 import pandas as pd
 from shapely.geometry import Polygon, box
 
+from shortlist_utils import sanitize_dataframe_for_csv
+
 MAX_CUSTOM_UPLOAD_SITES = 5000
 MAX_CUSTOM_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 AUTO_GENERATE_SITE_NAME = "(Auto-generate)"
@@ -651,7 +653,8 @@ def export_validation_issues_csv(issues_df: pd.DataFrame | None) -> bytes:
             "reason": "Validation Issue",
         }
     )
-    return renamed.to_csv(index=False).encode("utf-8")
+    sanitized = sanitize_dataframe_for_csv(renamed)
+    return sanitized.to_csv(index=False).encode("utf-8")
 
 
 def build_buffered_bounding_polygon(
