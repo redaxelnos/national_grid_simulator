@@ -293,7 +293,7 @@ def test_fetch_loads_for_iso_codes_parallel_benchmark_and_order():
 
 def test_fetch_loads_for_iso_codes_skips_thread_pool_for_zero_or_one_mapped():
     """Zero or one mapped ISO code must not allocate a ThreadPoolExecutor."""
-    with patch("grid_domain.iso.ThreadPoolExecutor") as mock_pool:
+    with patch("ev_grid_shared.iso.ThreadPoolExecutor") as mock_pool:
         empty = fetch_loads_for_iso_codes([], lambda code: (90.0, True, code))
         assert empty == {}
         mock_pool.assert_not_called()
