@@ -56,6 +56,7 @@ def build_map_legend_html(
     show_transmission: bool = True,
     render_mode: str = "Bucketed LOD Columns (Fastest)",
     basemap_style: str = "Dark Matter",
+    pinned_count: int = 0,
 ) -> str:
     """Build an accessible persistent HTML map legend shared by both simulators.
 
@@ -196,6 +197,20 @@ def build_map_legend_html(
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.44rem;background:{hex_critical};border-radius:0.15rem;flex-shrink:0;'></span><span>&gt;= 500 kV (thick line)</span></div>"
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.28rem;background:{hex_moderate};border-radius:0.15rem;flex-shrink:0;'></span><span>230\u2013499 kV (medium line)</span></div>"
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.16rem;background:{hex_prime};border-radius:0.15rem;flex-shrink:0;'></span><span>&lt; 230 kV (thin line)</span></div>"
+            "</div>"
+        )
+
+    if pinned_count > 0:
+        title_parts.append("Pinned Finalists")
+        sections.append(
+            "<div>"
+            "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Comparison Basket</div>"
+            "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+            "<span style='display:inline-block;width:1rem;height:1rem;border:2.5px solid #00ff88;"
+            "border-radius:50%;flex-shrink:0;box-sizing:border-box;'></span>"
+            f"<span>Pinned Comparison Finalists ({pinned_count} highlighted ring"
+            f"{'s' if pinned_count != 1 else ''})</span>"
+            "</div>"
             "</div>"
         )
 
