@@ -202,15 +202,15 @@ MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
 )
 
 STYLE_MAP = {
-    "Voyager": "voyager",
     "Positron": "positron",
-    "Dark Matter": "darkmatter",
+    "Voyager": "voyager",
+    "Dark Matter": "positron",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
-    "Voyager": "road",
     "Positron": "light",
-    "Dark Matter": "dark",
+    "Voyager": "road",
+    "Dark Matter": "light",
 }
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -1303,18 +1303,18 @@ def create_folium_map(
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "darkmatter")
+    style_slug = STYLE_MAP.get(style_key, "positron")
     folium_builtin_tiles = {
-        "voyager": "CartoDB positron",
         "positron": "CartoDB positron",
-        "darkmatter": "CartoDB dark_matter",
+        "voyager": "CartoDB positron",
+        "darkmatter": "CartoDB positron",
     }
 
     if tile_proxy_url:
         tiles_arg: Any = tile_proxy_url.replace("{style}", style_slug)
         attr_arg = "&copy; CARTO"
     else:
-        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB dark_matter")
+        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB positron")
         attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
 
     m = folium.Map(
@@ -1489,10 +1489,10 @@ def render_app() -> None:
             iframe[title="streamlit_folium.st_folium"],
             .leaflet-container,
             .leaflet-tile-pane {
-                color-scheme: normal;
+                color-scheme: light;
                 filter: none !important;
                 mix-blend-mode: normal !important;
-                background-color: #0d1117 !important;
+                background-color: #ffffff !important;
             }
             div[data-testid="stMetricValue"],
             div[data-testid="stMetricValue"] > div {
@@ -1656,8 +1656,8 @@ def render_app() -> None:
     )
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Voyager", "Positron", "Dark Matter"],
-        index=2,
+        ["Positron", "Voyager", "Dark Matter"],
+        index=0,
         key="basemap_style_selector",
     )
 
@@ -2034,7 +2034,7 @@ def render_app() -> None:
     }
 
     deck_kwargs: dict[str, Any] = {
-        "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+        "map_style": PDK_STYLE_MAP.get(basemap_style, "light"),
         "layers": layers,
         "initial_view_state": view_state,
         "tooltip": tooltip,
