@@ -396,7 +396,11 @@ def test_get_or_fetch_iso_load_avoids_eager_fallback_calls():
 
 def test_simulator_wires_pooled_session_and_lazy_iso_lookups():
     """Regression check that simulator uses pooled session and no eager iso_loads.get defaults."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
 
     # fetch_real_time_grid_load must pass a pooled session to fetch_eia_region_load
     assert "def _get_eia_http_session()" in source
@@ -542,7 +546,7 @@ def test_resolve_site_iso_and_isos_handle_invalid_and_non_finite_coordinates():
 
 def test_simulator_enrichment_uses_vectorized_resolve_site_isos():
     """enrich_candidate_sites and enrich_active_chargers resolve ISOs in bulk via resolve_site_isos."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "simulator" / "data_access.py").read_text(encoding="utf-8")
     assert 'resolve_site_isos(enriched["source_lon"], enriched["source_lat"])' in source
     assert 'resolve_site_isos(out["lon"], out["lat"])' in source
     assert "resolve_site_iso(lon, lat)" not in source

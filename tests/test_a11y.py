@@ -1,19 +1,20 @@
 import ast
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-import sys
-from pathlib import Path
-
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import a11y_helpers
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _read_simulator_sources() -> list[tuple[Path, str]]:
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    return [(path, path.read_text(encoding="utf-8")) for path in files]
 
 
 def test_build_heading_html_decouples_semantic_and_visual_levels():
@@ -27,7 +28,10 @@ def test_format_markdown_list_removes_unicode_bullets():
         intro="**Active Filter Telemetry Actions:**",
     )
     assert "•" not in md
-    assert md == "**Active Filter Telemetry Actions:**\n\n- **Jurisdiction:** PJM\n- **Basemap:** Voyager"
+    assert (
+        md
+        == "**Active Filter Telemetry Actions:**\n\n- **Jurisdiction:** PJM\n- **Basemap:** Voyager"
+    )
 
 
 def test_live_region_politeness_and_roles():
@@ -46,26 +50,36 @@ def test_live_region_politeness_and_roles():
 
 
 def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    sources = _read_simulator_sources()
+    combined = "\n".join(text for _, text in sources)
 
-    assert "from a11y_helpers import" in source
-    assert "•" not in source
-    assert "st.subheader(" not in source
-    assert "mount_live_region(\"national-alert-status\"" in source
-    assert "mount_live_region(\"national-kpi-status\"" in source
-    assert "mount_live_region(\"national-briefing-status\"" in source
-    assert "mount_live_region(\"national-capex-status\"" in source
+    assert "from a11y_helpers import" in combined
+    assert "•" not in combined
+    assert "st.subheader(" not in combined
+    assert 'mount_live_region("national-alert-status"' in combined
+    assert 'mount_live_region("national-kpi-status"' in combined
+    assert 'mount_live_region("national-briefing-status"' in combined
+    assert 'mount_live_region("national-capex-status"' in combined
 
     heading_levels = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "render_heading":
-            for kw in node.keywords:
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
-                    heading_levels.append(kw.value.value)
+    for _, text in sources:
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "render_heading"
+            ):
+                heading_levels.extend(
+                    kw.value.value
+                    for kw in node.keywords
+                    if kw.arg == "level" and isinstance(kw.value, ast.Constant)
+                )
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 in heading_levels
+
+
 def test_decorative_icon_hides_emoji_from_assistive_tech():
     rendered = a11y_helpers.decorative_icon("🎯")
     assert 'aria-hidden="true"' in rendered
@@ -96,7 +110,11 @@ def test_build_accessible_table_html_renders_caption_and_scope():
         df,
         caption="National Candidate Sites",
         columns=["site_title", "status", "insight"],
-        column_labels={"site_title": "Site Name", "status": "Classification", "insight": "Executive Insight"},
+        column_labels={
+            "site_title": "Site Name",
+            "status": "Classification",
+            "insight": "Executive Insight",
+        },
     )
     assert "<caption>National Candidate Sites</caption>" in markup
     assert '<th scope="col">Executive Insight</th>' in markup
@@ -104,9 +122,9 @@ def test_build_accessible_table_html_renders_caption_and_scope():
 
 
 def test_national_grid_simulator_surfaces_insight_and_hides_emojis():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
-    assert 'id="charger_core"' in source
-    assert "Executive Insight:" in source
-    assert "render_viz_summary(" in source
-    assert "render_accessible_table(" in source
-    assert "nat_keyboard_site_selector" in source
+    combined = "\n".join(text for _, text in _read_simulator_sources())
+    assert 'id="charger_core"' in combined
+    assert "Executive Insight" in combined
+    assert "render_viz_summary(" in combined
+    assert "render_accessible_table(" in combined
+    assert "nat_keyboard_site_selector" in combined

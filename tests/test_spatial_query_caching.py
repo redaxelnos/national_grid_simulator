@@ -8,7 +8,6 @@ import pytest
 from shapely.geometry import Polygon, box
 from streamlit.testing.v1 import AppTest
 
-
 APP_PATH = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
 
@@ -93,6 +92,9 @@ def _sample_candidates_df(polygon_str: str) -> pd.DataFrame:
                 "target_lat": 40.1,
                 "dist_miles": 2.5,
                 "trans_dist_miles": 1.2,
+                "tract_geoid": "42003010100",
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
             },
             {
                 "site_name": "Beta Fuel",
@@ -103,6 +105,9 @@ def _sample_candidates_df(polygon_str: str) -> pd.DataFrame:
                 "target_lat": 40.1,
                 "dist_miles": 1.4,
                 "trans_dist_miles": 3.5,
+                "tract_geoid": "42003010200",
+                "is_j40_dac": False,
+                "is_30c_eligible": False,
             },
             {
                 "site_name": "Gamma Fuel",
@@ -113,6 +118,9 @@ def _sample_candidates_df(polygon_str: str) -> pd.DataFrame:
                 "target_lat": 40.2,
                 "dist_miles": 0.6,
                 "trans_dist_miles": 0.4,
+                "tract_geoid": "42003010300",
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
             },
         ]
     )
@@ -148,7 +156,7 @@ def _make_mock_env(connections):
     conn_iter = iter(connections)
     active_conn_holder = {"conn": None}
 
-    def fake_connect(dsn):
+    def fake_connect(dsn, **kwargs):
         counts["connects"] += 1
         conn = next(conn_iter)
         active_conn_holder["conn"] = conn
@@ -245,9 +253,7 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         # show_arcs, camera_pitch, camera_bearing
         at.sidebar.radio[1].set_value("Candidate Gas Station Retrofits Only").run(timeout=30)
         at.sidebar.selectbox[1].set_value("Dark Matter").run(timeout=30)
-        at.sidebar.radio[2].set_value(
-            "Grid Stress Index (0-100)"
-        ).run(timeout=30)
+        at.sidebar.radio[2].set_value("Grid Stress Index (0-100)").run(timeout=30)
         at.sidebar.checkbox[2].set_value(False).run(timeout=30)  # show_arcs
         at.sidebar.slider[0].set_value(45).run(timeout=30)  # camera_pitch
         at.sidebar.slider[1].set_value(10).run(timeout=30)  # camera_bearing
@@ -256,14 +262,7 @@ def test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation():
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
         # Toggle j40_filter ON -> filters to DAC sites only, then OFF -> restores all 3
-        expected_j40_count = str(
-            int(
-                (
-                    ((_sample_candidates_df("")["source_lat"].abs() * 7654321).astype(int) % 100)
-                    < 40
-                ).sum()
-            )
-        )
+        expected_j40_count = str(int(_sample_candidates_df("")["is_j40_dac"].sum()))
         assert 0 < int(expected_j40_count) < 3
 
         at.sidebar.checkbox[1].set_value(True).run(timeout=30)
@@ -349,7 +348,10 @@ def test_transient_query_error_rolls_back_and_recovers_without_caching_failure()
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
+        assert (
+            "Unable to load spatial grid data right now. Please try again later."
+            in at.error[0].value
+        )
         assert conn.rollback_count == 1
         assert counts["connects"] == 1
 
@@ -380,7 +382,10 @@ def test_dropped_connection_clears_cached_resource_and_reconnects():
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
+        assert (
+            "Unable to load spatial grid data right now. Please try again later."
+            in at.error[0].value
+        )
         assert conn1.close_count == 1
         assert counts["connects"] == 1
 
@@ -410,7 +415,10 @@ def test_transmission_transient_error_reuses_cached_sites_on_retry():
 
         assert not at.exception
         assert len(at.error) == 1
-        assert "Unable to Query the Regional Spatial Database" in at.error[0].value
+        assert (
+            "Unable to load spatial grid data right now. Please try again later."
+            in at.error[0].value
+        )
         assert conn.rollback_count == 1
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
@@ -423,8 +431,8 @@ def test_transmission_transient_error_reuses_cached_sites_on_retry():
 
 
 def test_spatial_cache_has_bounded_ttl_and_max_entries():
-    with open(APP_PATH, "r", encoding="utf-8") as f:
-        source = f.read()
+    data_access_path = Path(__file__).resolve().parent.parent / "simulator" / "data_access.py"
+    source = data_access_path.read_text(encoding="utf-8")
 
     assert "SPATIAL_CACHE_TTL = 3600" in source
     assert "SPATIAL_CACHE_MAX_ENTRIES = 32" in source

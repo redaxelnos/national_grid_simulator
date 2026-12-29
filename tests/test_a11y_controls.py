@@ -1,8 +1,8 @@
 """Tests for keyboard boundary forms, charger_core ID fix, and map controls."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -41,13 +41,15 @@ def test_build_bounding_box_polygon_valid_and_invalid():
 def test_parse_geojson_polygon_accepts_polygon_feature_and_collection():
     polygon_dict = {
         "type": "Polygon",
-        "coordinates": [[
-            [-80.3, 40.2],
-            [-79.7, 40.2],
-            [-79.7, 40.6],
-            [-80.3, 40.6],
-            [-80.3, 40.2],
-        ]],
+        "coordinates": [
+            [
+                [-80.3, 40.2],
+                [-79.7, 40.2],
+                [-79.7, 40.6],
+                [-80.3, 40.6],
+                [-80.3, 40.2],
+            ]
+        ],
     }
     geom, err = a11y_controls.parse_geojson_polygon(json.dumps(polygon_dict))
     assert err is None and geom is not None and geom.is_valid
@@ -82,7 +84,11 @@ def test_navigation_and_selection_sync_state():
 
 
 def test_national_grid_simulator_fixes_charger_core_id_and_wires_controls():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
     assert 'id="charger_core"' in source
     assert "render_coordinate_boundary_form" in source
     assert "render_map_navigation_controls" in source

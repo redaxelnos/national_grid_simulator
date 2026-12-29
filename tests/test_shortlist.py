@@ -82,7 +82,11 @@ def test_min_max_normalize_handles_edge_cases():
     assert list(min_max_normalize(pd.Series([7.0, 7.0]), invert=True)) == [0.5, 0.5]
     assert list(min_max_normalize(pd.Series([np.nan, np.nan]))) == [0.5, 0.5]
     assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0])))) == [0.0, 0.5, 1.0]
-    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [1.0, 0.5, 0.0]
+    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [
+        1.0,
+        0.5,
+        0.0,
+    ]
 
 
 def test_suitability_scores_deterministic_and_sensitive_to_weights():
@@ -174,33 +178,43 @@ def test_performance_1000_rows_under_500ms():
 
 
 def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
 
     draw_export_true = False
     dataframe_selectable = False
     download_buttons = 0
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id == "Draw":
-                for kw in node.keywords:
-                    if kw.arg == "export" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                        draw_export_true = True
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "dataframe":
-                kw_map = {kw.arg: kw.value for kw in node.keywords}
-                on_sel = kw_map.get("on_select")
-                sel_mode = kw_map.get("selection_mode")
-                if (
-                    isinstance(on_sel, ast.Constant)
-                    and on_sel.value == "rerun"
-                    and isinstance(sel_mode, ast.Constant)
-                    and sel_mode.value == "single-row"
-                ):
-                    dataframe_selectable = True
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "download_button":
-                download_buttons += 1
+    for py_file in files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "Draw":
+                    for kw in node.keywords:
+                        if (
+                            kw.arg == "export"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                        ):
+                            draw_export_true = True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "dataframe":
+                    kw_map = {kw.arg: kw.value for kw in node.keywords}
+                    on_sel = kw_map.get("on_select")
+                    sel_mode = kw_map.get("selection_mode")
+                    if (
+                        isinstance(on_sel, ast.Constant)
+                        and on_sel.value == "rerun"
+                        and isinstance(sel_mode, ast.Constant)
+                        and sel_mode.value == "single-row"
+                    ):
+                        dataframe_selectable = True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "download_button":
+                    download_buttons += 1
 
     assert draw_export_true, "Folium Draw control must set export=True"
-    assert dataframe_selectable, "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    assert dataframe_selectable, (
+        "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    )
     assert download_buttons >= 2, "Expected CSV and GeoJSON st.download_button widgets"
