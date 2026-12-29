@@ -1093,7 +1093,8 @@ def enrich_candidate_sites(
         return enriched, iso_loads, metric_label, 0, tract_warnings
 
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
+        # Meter-scaled column heights so dense regional clusters stay distinct pins.
+        enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
 
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
@@ -1104,7 +1105,7 @@ def enrich_candidate_sites(
         )
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
 
         def _apply_distance_tier(row):
             tier = classify_distance_tier(row["dist_miles"])
@@ -1328,7 +1329,8 @@ def build_pydeck_layers(
                 get_color="color",
                 width_units="pixels",
                 width_scale=1,
-                width_min_pixels=2,
+                width_min_pixels=1.5,
+                width_max_pixels=5,
                 get_width="width",
                 pickable=False,
             )
@@ -1344,8 +1346,8 @@ def build_pydeck_layers(
                 get_target_position=["target_lon", "target_lat"],
                 get_source_color="arc_color",
                 get_target_color="arc_target_color",
-                get_width=2.5,
-                get_tilt=12,
+                get_width=1.5,
+                get_tilt=10,
                 pickable=False,
             )
         )
@@ -1359,7 +1361,9 @@ def build_pydeck_layers(
                 get_position=["source_lon", "source_lat"],
                 get_elevation="elevation",
                 elevation_scale=1,
-                radius=130,
+                radius=450,
+                radius_units="meters",
+                disk_resolution=12,
                 get_fill_color="pillar_color",
                 extruded=True,
                 pickable=True,
@@ -1378,9 +1382,10 @@ def build_pydeck_layers(
                     filled=False,
                     stroked=True,
                     get_line_color="color_halo",
-                    get_line_width=60,
-                    line_width_min_pixels=2.5,
-                    get_radius=700,
+                    get_line_width=2,
+                    line_width_units="pixels",
+                    get_radius=1200,
+                    radius_units="meters",
                     pickable=False,
                 ),
                 pdk.Layer(
@@ -1388,9 +1393,11 @@ def build_pydeck_layers(
                     id="charger_core",
                     data=chargers_df,
                     get_position=["lon", "lat"],
-                    get_elevation=40,
+                    get_elevation=20,
                     elevation_scale=1,
-                    radius=250,
+                    radius=600,
+                    radius_units="meters",
+                    disk_resolution=12,
                     get_fill_color="color_core",
                     extruded=True,
                     pickable=True,
