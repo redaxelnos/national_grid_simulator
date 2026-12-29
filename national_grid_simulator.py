@@ -1409,12 +1409,12 @@ def build_pydeck_layers(
                 radius=45,
                 radius_scale=1,
                 radius_min_pixels=3,
-                radius_max_pixels=12,
+                radius_max_pixels=10,
                 disk_resolution=12,
                 get_fill_color="pillar_color",
                 extruded=True,
                 pickable=True,
-                auto_highlight=True,
+                auto_highlight=False,
             )
         )
 
@@ -1423,6 +1423,11 @@ def build_pydeck_layers(
         if "color_halo" in halo_df.columns:
             halo_df["color_halo"] = halo_df["color_halo"].apply(
                 lambda c: [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
+        core_df = chargers_df.copy()
+        if "color_core" in core_df.columns:
+            core_df["color_core"] = core_df["color_core"].apply(
+                lambda c: [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
             )
         layers.extend(
             [
@@ -1439,25 +1444,22 @@ def build_pydeck_layers(
                     get_radius=8,
                     radius_units="pixels",
                     radius_min_pixels=5,
-                    radius_max_pixels=14,
+                    radius_max_pixels=12,
                     pickable=False,
                 ),
                 pdk.Layer(
-                    "ColumnLayer",
+                    "ScatterplotLayer",
                     id="charger_core",
-                    data=chargers_df,
+                    data=core_df,
                     get_position=["lon", "lat"],
-                    get_elevation=20,
-                    elevation_scale=1,
-                    radius=4,
+                    filled=True,
+                    get_fill_color="color_core",
+                    get_radius=4,
                     radius_units="pixels",
                     radius_min_pixels=2,
-                    radius_max_pixels=8,
-                    disk_resolution=12,
-                    get_fill_color="color_core",
-                    extruded=True,
+                    radius_max_pixels=7,
                     pickable=True,
-                    auto_highlight=True,
+                    auto_highlight=False,
                 ),
             ]
         )
