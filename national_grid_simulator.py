@@ -22,6 +22,9 @@ from psycopg2.pool import ThreadedConnectionPool
 import pydeck as pdk
 import requests
 from shapely.geometry import MultiPolygon, Polygon, box, shape
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -346,7 +349,7 @@ def _safe_render_viz_summary(title: str, text: str) -> None:
 
 
 # ---------------------------------------------------------
-# Database Connection Pool (Resilient ThreadedConnectionPool)
+# Database Connection Pool & SQLAlchemy Engine
 # ---------------------------------------------------------
 @st.cache_resource
 def get_db_pool():
@@ -368,6 +371,19 @@ def get_db_pool():
         dsn=db_url,
         options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
     )
+
+
+@st.cache_resource(show_spinner=False)
+def get_sqlalchemy_engine() -> Engine:
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    sqlalchemy_url = (
+        "postgresql+psycopg2://" + db_url.split("://", 1)[1]
+        if db_url.startswith("postgresql://")
+        else db_url
+    )
+    return create_engine(sqlalchemy_url, poolclass=NullPool, future=True)
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -421,6 +437,8 @@ def get_db_connection():
 def reset_db_connection() -> None:
     if hasattr(get_db_pool, "clear"):
         get_db_pool.clear()
+    if hasattr(get_sqlalchemy_engine, "clear"):
+        get_sqlalchemy_engine.clear()
 
 
 def get_ev_chargers_columns(conn) -> set[str]:
@@ -769,49 +787,48 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
+            engine = get_sqlalchemy_engine()
             with get_db_connection() as conn:
                 truncated: list[str] = []
                 charger_cols = get_ev_chargers_columns(conn)
                 chargers_sql = _build_chargers_query(charger_cols)
                 tract_table_available = False
 
-                df: pd.DataFrame
-                if callable(build_candidates_query):
-                    try:
-                        tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
-                        if tract_sql.count("%s") == 1:
-                            bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                            df = pd.read_sql(bounded_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
-                        else:
-                            df = pd.read_sql(tract_sql, conn, params=(polygon_geojson,))
-                        tract_table_available = True
-                    except Exception as tract_err:
-                        if "census_tracts_eligibility" in str(tract_err).lower():
-                            try:
-                                conn.rollback()
-                            except Exception:
-                                pass
-                            fallback_sql = _build_fallback_candidates_query(charger_cols)
-                            df = pd.read_sql(fallback_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
-                            tract_table_available = False
-                        else:
-                            raise
-                else:
-                    fallback_sql = _build_fallback_candidates_query(charger_cols)
-                    df = pd.read_sql(fallback_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                with engine.connect() as sa_conn:
+                    df: pd.DataFrame
+                    if callable(build_candidates_query):
+                        try:
+                            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+                            if tract_sql.count("%s") == 1:
+                                bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
+                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                            else:
+                                df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
+                            tract_table_available = True
+                        except Exception as tract_err:
+                            if "census_tracts_eligibility" in str(tract_err).lower():
+                                sa_conn.rollback()
+                                fallback_sql = _build_fallback_candidates_query(charger_cols)
+                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                                tract_table_available = False
+                            else:
+                                raise
+                    else:
+                        fallback_sql = _build_fallback_candidates_query(charger_cols)
+                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
 
-                if len(df) > MAX_CANDIDATE_ROWS:
-                    truncated.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
-                    df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
+                    if len(df) > MAX_CANDIDATE_ROWS:
+                        truncated.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
+                        df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
 
-                chargers_df = pd.read_sql(
-                    chargers_sql,
-                    conn,
-                    params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
-                )
-                if len(chargers_df) > MAX_CHARGER_ROWS:
-                    truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
-                    chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
+                    chargers_df = pd.read_sql(
+                        chargers_sql,
+                        sa_conn,
+                        params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
+                    )
+                    if len(chargers_df) > MAX_CHARGER_ROWS:
+                        truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
+                        chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
 
                 if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
                     target_cols = ["nearest_charger", "target_lon", "target_lat"]
@@ -1697,7 +1714,7 @@ def render_app() -> None:
         st.stop()
 
     # ---------------------------------------------------------
-    # Primary Balancing Authority EIA-930 Status & Diagnostics
+    # Primary Balancing Authority EIA-930 Status & Gated Diagnostics
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -1705,25 +1722,27 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
-    with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-        if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
-            fetch_real_time_grid_load.clear()
-            st.rerun()
-        probe_res = probe_eia_endpoint(primary_iso_code)
-        st.json(
-            {
-                "respondent": probe_res["respondent"],
-                "key_source": probe_res["key_source"],
-                "key_present": probe_res["key_present"],
-                "key_len": probe_res["key_len"],
-                "http_status": probe_res["http_status"],
-                "row_count": probe_res["row_count"],
-                "paired_periods": probe_res["paired_periods"],
-                "latest_period": probe_res["latest_period"],
-                "computed_load_pct": probe_res["computed_load_pct"],
-                "error": probe_res["error"],
-            }
-        )
+    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    if show_eia_debug:
+        with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
+                fetch_real_time_grid_load.clear()
+                st.rerun()
+            probe_res = probe_eia_endpoint(primary_iso_code)
+            st.json(
+                {
+                    "respondent": probe_res["respondent"],
+                    "key_source": probe_res["key_source"],
+                    "key_present": probe_res["key_present"],
+                    "key_len": probe_res["key_len"],
+                    "http_status": probe_res["http_status"],
+                    "row_count": probe_res["row_count"],
+                    "paired_periods": probe_res["paired_periods"],
+                    "latest_period": probe_res["latest_period"],
+                    "computed_load_pct": probe_res["computed_load_pct"],
+                    "error": probe_res["error"],
+                }
+            )
 
     primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
     if not primary_is_live:
@@ -1734,7 +1753,7 @@ def render_app() -> None:
         st.sidebar.caption(primary_load_source)
         st.warning(
             f"**EIA-930 Live Fetch Failed ({primary_load_source}):** "
-            f"using {primary_load:.1f}% planning fallback. Open **EIA-930 Diagnostics** in the sidebar to inspect HTTP status and key source."
+            f"using {primary_load:.1f}% planning fallback. Set `EIA_DEBUG = \"true\"` in Secrets to inspect diagnostics."
         )
     else:
         st.sidebar.markdown(
