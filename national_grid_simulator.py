@@ -12,6 +12,7 @@ import os
 import sys
 import time
 from typing import Any, Callable, Generic, TypeVar
+from urllib.parse import urlparse
 import warnings
 
 import folium
@@ -1234,33 +1235,64 @@ def enrich_active_chargers(
 # ---------------------------------------------------------
 # Map Rendering, Density Aggregation & Selection Helpers
 # ---------------------------------------------------------
+ALLOWED_TILE_PROXY_SCHEMES = {"http", "https"}
+
+
+def _sanitize_tile_proxy_url(raw_url: str | None) -> str | None:
+    """Validate an optional TILE_PROXY_URL against allowed schemes or built-in tile names."""
+    if not raw_url:
+        return None
+    candidate = str(raw_url).strip()
+    if not candidate:
+        return None
+    if "://" in candidate:
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() not in ALLOWED_TILE_PROXY_SCHEMES or not parsed.netloc:
+            return None
+        return candidate
+    if ":" in candidate:
+        return None
+    return candidate
+
+
 def create_folium_map(
     style_key: str,
     center: list[float],
     zoom: float,
+    tile_proxy_url: str | None = None,
+    boundary_geojson: dict[str, Any] | None = None,
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
-    tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "positron")
-    folium_builtin_tiles = {
-        "positron": "CartoDB positron",
-        "voyager": "CartoDB positron",
-        "darkmatter": "CartoDB dark_matter",
-    }
+    raw_proxy_url = tile_proxy_url if tile_proxy_url is not None else _get_secret("TILE_PROXY_URL")
+    validated_proxy_url = _sanitize_tile_proxy_url(raw_proxy_url)
+    style_slug = STYLE_MAP.get(style_key, "voyager")
 
-    if tile_proxy_url:
-        tiles_arg: Any = tile_proxy_url.replace("{style}", style_slug)
-        attr_arg = "&copy; CARTO"
+    if validated_proxy_url:
+        tile_url = validated_proxy_url.replace("{style}", style_slug)
     else:
-        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB positron")
-        attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
+        tile_url = f"https://basemaps.cartocdn.com/rastertiles/{style_slug}/{{z}}/{{x}}/{{y}}.png"
 
-    m = folium.Map(
-        location=center,
-        zoom_start=int(round(zoom)),
-        tiles=tiles_arg,
-        attr=attr_arg,
-    )
+    zoom_start = round(zoom)
+    try:
+        if "://" in tile_url:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom_start,
+                tiles=tile_url,
+                attr="&copy; CARTO",
+            )
+        else:
+            m = folium.Map(
+                location=center,
+                zoom_start=zoom_start,
+                tiles=tile_url,
+            )
+    except (ValueError, KeyError, TypeError):
+        m = folium.Map(
+            location=center,
+            zoom_start=zoom_start,
+            tiles="OpenStreetMap",
+        )
     Draw(
         export=False,
         draw_options={
@@ -1272,9 +1304,10 @@ def create_folium_map(
             "rectangle": True,
         },
     ).add_to(m)
-    if saved_geojson:
+    active_geojson = saved_geojson if saved_geojson is not None else boundary_geojson
+    if active_geojson:
         folium.GeoJson(
-            saved_geojson,
+            active_geojson,
             name="Active Custom Boundary",
             style_function=lambda _: {
                 "color": "#58a6ff",

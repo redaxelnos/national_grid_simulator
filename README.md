@@ -31,7 +31,7 @@ Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) usin
 | `national_grid_simulator.py` | Main Streamlit application, ISO footprint resolver, EIA-930 API client, PostGIS spatial queries, Folium boundary drawer, PyDeck 3D engine, and CAPEX dossier. |
 | `requirements.txt` | Pinned Python 3.11 package dependencies (including `numpy`). |
 | `.streamlit/config.toml` | Streamlit server limits (`maxMessageSize = 500` MB) and shared dark theme tokens. |
-| `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `CARTO_API_KEY`). |
+| `.streamlit/secrets.toml.example` | Template documenting required and optional secrets (`DATABASE_URL`, `EIA_API_KEY`, `NREL_API_KEY`, `TILE_PROXY_URL`). |
 | `scripts/refresh_data.py` | Automated upstream endpoint verification script updating `data_manifest.json`. |
 | `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
 | `.github/workflows/` | CI linting/import verification (`ci.yml`) and weekly/manual data refresh (`data-refresh.yml`). |
@@ -43,7 +43,7 @@ Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) usin
 ### Prerequisites
 - Python 3.11+
 - PostgreSQL / Supabase PostGIS database hosting `fuel_stations`, `ev_chargers`, and `transmission_lines` spatial tables.
-- Optional: U.S. EIA Open Data v2 API key (`EIA_API_KEY`) for live regional grid load telemetry and CARTO Basemaps API key (`CARTO_API_KEY`).
+- Optional: U.S. EIA Open Data v2 API key (`EIA_API_KEY`) for live regional grid load telemetry and optional tile proxy URL (`TILE_PROXY_URL`) for custom Folium basemaps.
 
 ### Installation
 ```bash
@@ -68,8 +68,7 @@ Supported keys in `.streamlit/secrets.toml` (or matching environment variables):
 | `DATABASE_URL` | Required for PostGIS queries | PostgreSQL / Supabase PostGIS connection URI hosting `fuel_stations`, `ev_chargers`, and `transmission_lines`. If missing or unreachable, the app renders a plain-language setup banner with a Retry action. |
 | `EIA_API_KEY` | Recommended | Queries live hourly regional demand/forecast from the EIA-930 v2 API. If missing or unreachable, the app displays a visible fallback badge and uses the `85.0%` baseline estimate. |
 | `NREL_API_KEY` | Optional | Reserved for live NREL Alternative Fuel Stations API lookups when extending offline/live charger feeds. |
-| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key for Voyager, Positron, and Dark Matter raster tile layers in the Folium boundary selector. |
-| `CARTO_API_KEY` | Optional | Custom CARTO basemap tile key (`voyager`, `positron`, `darkmatter`) for the Folium boundary selector. |
+| `TILE_PROXY_URL` | Optional | Custom `http(s)` tile proxy URL template (supporting `{style}` for `voyager`, `positron`, `darkmatter`) or built-in Folium tile provider name (e.g., `OpenStreetMap`). When unset, keyless public CARTO raster tiles are used. |
 
 ### Run the Application
 ```bash
