@@ -11,6 +11,7 @@ import math
 import os
 import sys
 from typing import Any, Callable, Generic, TypeVar
+import warnings
 
 import folium
 from folium.plugins import Draw
@@ -21,6 +22,9 @@ from psycopg2.pool import ThreadedConnectionPool
 import pydeck as pdk
 import requests
 from shapely.geometry import MultiPolygon, Polygon, box, shape
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -54,7 +58,6 @@ from grid_domain import (
     classify_stress_tier,
     compute_grid_stress,
     create_eia_http_session,
-    fetch_eia_region_load,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
@@ -73,7 +76,7 @@ from shortlist_utils import (
     export_shortlist_geojson,
 )
 
-# Optional / sibling modules loaded defensively to stay compatible across PR revisions
+# Optional / sibling modules loaded defensively across PR revisions
 try:
     from db_pool import (
         DB_POOL_MAXCONN,
@@ -117,7 +120,7 @@ except ImportError:
 try:
     import ui_theme as _ui_theme
     from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
-except ImportError:
+except Exception:
     _ui_theme = None
     DEFAULT_BASEMAP_STYLE = "Dark Matter"
 
@@ -139,13 +142,19 @@ except ImportError:
 
 try:
     import a11y_helpers as _a11y_helpers
-except ImportError:
+except Exception:
     _a11y_helpers = None
 
 try:
     import a11y_controls as _a11y_controls
-except ImportError:
+except Exception:
     _a11y_controls = None
+
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
 
 
 # ---------------------------------------------------------
@@ -231,7 +240,6 @@ STREET_ADDRESS_CLASSES = {
     "building", "highway", "amenity", "shop", "office", "tourism", "leisure",
 }
 
-# Regional Commercial Electricity Rate Presets ($/kWh, blended heuristic defaults)
 ISO_COMMERCIAL_RATE_PRESETS = {
     "CISO": 0.26,
     "ISNE": 0.24,
@@ -260,23 +268,35 @@ HOURS_PER_YEAR = 8760.0
 # ---------------------------------------------------------
 # Secret, Formatting & Accessibility Wrappers
 # ---------------------------------------------------------
-def _get_secret(key: str, default: str | None = None) -> str | None:
-    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+def _get_secret_with_source(key: str, default: str | None = None) -> tuple[str | None, str]:
+    """Read Streamlit secrets or environment variables and report where the value came from."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
             if val is not None and str(val).strip():
-                return str(val).strip()
+                return str(val).strip(), "st.secrets"
     except Exception:
         pass
     env_val = os.environ.get(key)
     if env_val is not None and env_val.strip():
-        return env_val.strip()
-    return default
+        return env_val.strip(), "os.environ"
+    return default, "missing"
+
+
+def _get_secret(key: str, default: str | None = None) -> str | None:
+    """Safely read Streamlit secrets or environment variables without raising when secrets.toml is absent."""
+    val, _ = _get_secret_with_source(key, default=default)
+    return val
+
+
+def _redact_api_error(text: str, secret: str) -> str:
+    redacted = text or ""
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted[:240]
 
 
 def _safe_float(value: Any, default: float) -> float:
-    """Convert value to finite float, returning default for None/NaN/unparseable values."""
     if value is None:
         return float(default)
     try:
@@ -287,7 +307,6 @@ def _safe_float(value: Any, default: float) -> float:
 
 
 def format_ports_display(ports_val: Any) -> str:
-    """Format charger port counts honestly, returning 'Unknown' when unavailable."""
     if ports_val is None:
         return "Unknown"
     try:
@@ -347,7 +366,7 @@ def _safe_render_viz_summary(title: str, text: str) -> None:
 
 
 # ---------------------------------------------------------
-# Database Connection Pool (Resilient ThreadedConnectionPool)
+# Database Connection Pool & SQLAlchemy Engine
 # ---------------------------------------------------------
 @st.cache_resource
 def get_db_pool():
@@ -369,6 +388,19 @@ def get_db_pool():
         dsn=db_url,
         options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
     )
+
+
+@st.cache_resource(show_spinner=False)
+def get_sqlalchemy_engine() -> Engine:
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    sqlalchemy_url = (
+        "postgresql+psycopg2://" + db_url.split("://", 1)[1]
+        if db_url.startswith("postgresql://")
+        else db_url
+    )
+    return create_engine(sqlalchemy_url, poolclass=NullPool, future=True)
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -420,9 +452,10 @@ def get_db_connection():
 
 
 def reset_db_connection() -> None:
-    """Clear cached DB connection pool so the next request reconnects cleanly."""
     if hasattr(get_db_pool, "clear"):
         get_db_pool.clear()
+    if hasattr(get_sqlalchemy_engine, "clear"):
+        get_sqlalchemy_engine.clear()
 
 
 def get_ev_chargers_columns(conn) -> set[str]:
@@ -479,7 +512,6 @@ def verify_site_tract(lat: float, lon: float, enabled: bool):
 # Custom Polygon Validation, Geocoding & Session Helpers
 # ---------------------------------------------------------
 def canonicalize_polygon_geojson(polygon) -> str:
-    """Return a deterministic canonical GeoJSON string for a Shapely geometry."""
     normalized = polygon.normalize() if hasattr(polygon, "normalize") else polygon
     return json.dumps(normalized.__geo_interface__, sort_keys=True, separators=(",", ":"))
 
@@ -521,10 +553,6 @@ def _validate_geojson_coordinates(geom_dict: dict[str, Any], max_vertices: int):
 
 
 def validate_custom_polygon(geom_dict: Any):
-    """
-    Validate a user-drawn GeoJSON geometry before dispatching PostGIS queries.
-    Returns (shapely_geometry, None) on success or (None, reason_message) on failure.
-    """
     if not isinstance(geom_dict, dict):
         return None, "Drawn geometry is missing or malformed."
 
@@ -589,7 +617,6 @@ def validate_custom_polygon(geom_dict: Any):
 
 
 def reset_drawn_boundary_state(session_state) -> None:
-    """Clear only drawing-related session state keys so sidebar controls persist."""
     drawing_exact_keys = {
         "drawn_boundary",
         "drawn_polygon_geojson",
@@ -620,7 +647,6 @@ def _determine_location_zoom(result: dict[str, Any]) -> int:
 
 @st.cache_data(ttl=86400)
 def geocode_location(query: str) -> dict[str, Any] | None:
-    """Geocode a U.S. address, city, or ZIP code via OpenStreetMap Nominatim."""
     if not query or not isinstance(query, str) or not query.strip():
         return None
     try:
@@ -745,10 +771,10 @@ def get_voltage_color(v: float, basemap_style: str = DEFAULT_BASEMAP_STYLE) -> l
 
 def get_voltage_width(v: float) -> float:
     if v >= 500:
-        return 7.0
+        return 6.0
     if v >= 230:
-        return 4.5
-    return 2.5
+        return 4.0
+    return 2.0
 
 
 def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
@@ -776,55 +802,52 @@ def extract_transmission_paths(rows: list[tuple[Any, Any]]) -> pd.DataFrame:
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    """Query PostGIS for candidate fuel stations and active EV chargers with row caps and reconnect retry."""
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
+            engine = get_sqlalchemy_engine()
             with get_db_connection() as conn:
                 truncated: list[str] = []
                 charger_cols = get_ev_chargers_columns(conn)
                 chargers_sql = _build_chargers_query(charger_cols)
                 tract_table_available = False
 
-                df: pd.DataFrame
-                if callable(build_candidates_query):
-                    try:
-                        tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
-                        if tract_sql.count("%s") == 1:
-                            bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                            df = pd.read_sql(bounded_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
-                        else:
-                            df = pd.read_sql(tract_sql, conn, params=(polygon_geojson,))
-                        tract_table_available = True
-                    except Exception as tract_err:
-                        if "census_tracts_eligibility" in str(tract_err).lower():
-                            try:
-                                conn.rollback()
-                            except Exception:
-                                pass
-                            fallback_sql = _build_fallback_candidates_query(charger_cols)
-                            df = pd.read_sql(fallback_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
-                            tract_table_available = False
-                        else:
-                            raise
-                else:
-                    fallback_sql = _build_fallback_candidates_query(charger_cols)
-                    df = pd.read_sql(fallback_sql, conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                with engine.connect() as sa_conn:
+                    df: pd.DataFrame
+                    if callable(build_candidates_query):
+                        try:
+                            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+                            if tract_sql.count("%s") == 1:
+                                bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
+                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                            else:
+                                df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
+                            tract_table_available = True
+                        except Exception as tract_err:
+                            if "census_tracts_eligibility" in str(tract_err).lower():
+                                sa_conn.rollback()
+                                fallback_sql = _build_fallback_candidates_query(charger_cols)
+                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
+                                tract_table_available = False
+                            else:
+                                raise
+                    else:
+                        fallback_sql = _build_fallback_candidates_query(charger_cols)
+                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, MAX_CANDIDATE_ROWS + 1))
 
-                if len(df) > MAX_CANDIDATE_ROWS:
-                    truncated.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
-                    df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
+                    if len(df) > MAX_CANDIDATE_ROWS:
+                        truncated.append(f"candidate sites (capped at {MAX_CANDIDATE_ROWS:,})")
+                        df = df.iloc[:MAX_CANDIDATE_ROWS].copy()
 
-                chargers_df = pd.read_sql(
-                    chargers_sql,
-                    conn,
-                    params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
-                )
-                if len(chargers_df) > MAX_CHARGER_ROWS:
-                    truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
-                    chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
+                    chargers_df = pd.read_sql(
+                        chargers_sql,
+                        sa_conn,
+                        params=(polygon_geojson, MAX_CHARGER_ROWS + 1),
+                    )
+                    if len(chargers_df) > MAX_CHARGER_ROWS:
+                        truncated.append(f"EV chargers (capped at {MAX_CHARGER_ROWS:,})")
+                        chargers_df = chargers_df.iloc[:MAX_CHARGER_ROWS].copy()
 
-                # Ensure nearest target chargers referenced by candidate arcs exist in chargers_df
                 if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
                     target_cols = ["nearest_charger", "target_lon", "target_lat"]
                     if "nearest_charger_ports" in df.columns:
@@ -865,7 +888,6 @@ def fetch_regional_sites(polygon_geojson: str) -> tuple[pd.DataFrame, pd.DataFra
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_transmission_lines(polygon_geojson: str) -> tuple[pd.DataFrame, list[str]]:
-    """Query PostGIS for transmission corridors within the active polygon."""
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
@@ -894,17 +916,101 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
-@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS)
+def probe_eia_endpoint(respondent: str, timeout: float = 12.0) -> dict[str, Any]:
+    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+    eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
+    cleaned_key = (eia_key or "").strip()
+    info: dict[str, Any] = {
+        "respondent": respondent,
+        "key_source": key_source,
+        "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
+        "key_len": len(cleaned_key),
+        "http_status": None,
+        "row_count": 0,
+        "paired_periods": 0,
+        "latest_period": None,
+        "computed_load_pct": None,
+        "error": None,
+    }
+    if not info["key_present"]:
+        info["error"] = "EIA_API_KEY missing or placeholder"
+        return info
+
+    url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
+    params = [
+        ("api_key", cleaned_key),
+        ("frequency", "hourly"),
+        ("data[0]", "value"),
+        ("facets[respondent][]", respondent),
+        ("facets[type][]", "D"),
+        ("facets[type][]", "DF"),
+        ("sort[0][column]", "period"),
+        ("sort[0][direction]", "desc"),
+        ("length", "48"),
+    ]
+    try:
+        resp = _get_eia_http_session().get(url, params=params, timeout=timeout)
+        info["http_status"] = resp.status_code
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        detail = getattr(exc, "response", None)
+        if detail is not None:
+            info["http_status"] = getattr(detail, "status_code", info["http_status"])
+            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+        else:
+            info["error"] = _redact_api_error(str(exc), cleaned_key)
+        return info
+
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        info["error"] = _redact_api_error(str(msg), cleaned_key)
+        return info
+
+    rows = payload.get("response", {}).get("data", []) if isinstance(payload, dict) else []
+    info["row_count"] = len(rows)
+
+    by_period: dict[str, dict[str, float]] = {}
+    for row in rows:
+        period = row.get("period")
+        series_type = row.get("type")
+        val = row.get("value")
+        if period is None or series_type not in ("D", "DF") or val is None:
+            continue
+        try:
+            by_period.setdefault(str(period), {})[str(series_type)] = float(val)
+        except (TypeError, ValueError):
+            continue
+
+    paired = [p for p, pair in by_period.items() if "D" in pair and "DF" in pair and pair["DF"] > 0]
+    info["paired_periods"] = len(paired)
+    if not paired:
+        info["error"] = "No paired D/DF records in response"
+        return info
+
+    latest_period = max(paired)
+    pair = by_period[latest_period]
+    info["latest_period"] = latest_period
+    info["computed_load_pct"] = round((pair["D"] / pair["DF"]) * 100.0, 1)
+    return info
+
+
+@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch and cache live EIA-930 regional load for a single balancing authority."""
-    eia_key = _get_secret("EIA_API_KEY")
-    if eia_key == "YOUR_EIA_API_KEY_HERE":
-        eia_key = None
-    return fetch_eia_region_load(
-        respondent=respondent,
-        api_key=eia_key,
-        session=_get_eia_http_session(),
-    )
+    """Fetch live EIA-930 demand/forecast load ratio directly from EIA v2."""
+    probe = probe_eia_endpoint(respondent)
+    if probe["computed_load_pct"] is not None and not probe["error"]:
+        return (
+            float(probe["computed_load_pct"]),
+            True,
+            f"EIA-930 {respondent} ({probe['latest_period']})",
+        )
+    status = probe["http_status"]
+    err = probe["error"] or "EIA-930 response unavailable"
+    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
+    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
+    return BASELINE_REGION_LOAD_PCT, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
@@ -922,7 +1028,6 @@ def compute_zoom_for_bounds(
     min_zoom: float = 3.0,
     max_zoom: float = 14.0,
 ) -> float:
-    """Compute a PyDeck Web Mercator zoom level framing (minx, miny, maxx, maxy)."""
     minx, miny, maxx, maxy = bounds
     lon_span = max(float(maxx) - float(minx), 1e-4)
 
@@ -946,7 +1051,6 @@ def enrich_candidate_sites(
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
-    """Round distances, normalize tract flags, resolve per-site ISOs & EIA-930 loads, and score tiers."""
     metric_label = KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES
     tract_warnings: list[str] = []
     if df is None or df.empty:
@@ -1009,7 +1113,7 @@ def enrich_candidate_sites(
 
     palette = get_basemap_palette(basemap_style)
     if is_stress_mode:
-        enriched["elevation"] = (enriched["real_grid_stress"] * 4.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
 
         def _apply_stress_tier(row):
             tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
@@ -1029,7 +1133,7 @@ def enrich_candidate_sites(
         )
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
-        enriched["elevation"] = (enriched["dist_miles"] * 80.0).clip(40.0, 400.0)
+        enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
 
         def _apply_distance_tier(row):
             tier = classify_distance_tier(row["dist_miles"])
@@ -1060,7 +1164,6 @@ def enrich_active_chargers(
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> pd.DataFrame:
-    """Enrich active fast-charging hubs with per-site ISO telemetry and unified display fields."""
     if chargers_df is None or chargers_df.empty:
         return pd.DataFrame()
 
@@ -1114,7 +1217,6 @@ def enrich_active_chargers(
 # CAPEX, Section 30C & 5-Year Payback Financial Helpers
 # ---------------------------------------------------------
 def estimate_national_site_defaults(dist_miles: Any, iso_code: str) -> dict[str, Any]:
-    """Deterministic utilization and commercial electricity rate presets for payback scenarios."""
     gap = max(0.0, _safe_float(dist_miles, 2.0))
     raw_util = 9.0 + min(gap / 5.0, 1.0) * 14.0
     utilization_pct = round(float(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT)), 1)
@@ -1138,7 +1240,6 @@ def calculate_national_section_30c_credit(
     is_j40_dac: bool,
     apply_credit: bool = True,
 ) -> float:
-    """Compute optional IRS Section 30C planning credit (30% with PWA, 6% base, capped at $100k/port)."""
     if not apply_credit or not is_j40_dac:
         return 0.0
     credit_rate = 0.30 if pwa_met else 0.06
@@ -1156,7 +1257,6 @@ def calculate_payback_metrics(
     utility_cost_kwh: float,
     monthly_om_per_port: float,
 ) -> dict[str, Any]:
-    """Calculate annual energy dispensed, revenue, operating costs, NOI, simple payback, and 5-year ROI."""
     ports_val = max(0, int(ports))
     power_val = max(0.0, _safe_float(power_kw, 0.0))
     net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
@@ -1208,7 +1308,7 @@ def create_folium_map(
     saved_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     tile_proxy_url = _get_secret("TILE_PROXY_URL")
-    style_slug = STYLE_MAP.get(style_key, "voyager")
+    style_slug = STYLE_MAP.get(style_key, "darkmatter")
     if tile_proxy_url:
         tile_url = tile_proxy_url.replace("{style}", style_slug)
     else:
@@ -1268,24 +1368,30 @@ def build_pydeck_layers(
                 get_color="color",
                 width_units="pixels",
                 width_scale=1,
-                width_min_pixels=2,
+                width_min_pixels=1.5,
+                width_max_pixels=5,
                 get_width="width",
                 pickable=False,
             )
         )
 
     if show_arcs and show_candidates and not candidates_df.empty:
+        arc_df = candidates_df.copy()
+        if "arc_color" in arc_df.columns:
+            arc_df["arc_color"] = arc_df["arc_color"].apply(
+                lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
         layers.append(
             pdk.Layer(
                 "ArcLayer",
                 id="charger_distance_arcs",
-                data=candidates_df,
+                data=arc_df,
                 get_source_position=["source_lon", "source_lat"],
                 get_target_position=["target_lon", "target_lat"],
                 get_source_color="arc_color",
                 get_target_color="arc_target_color",
-                get_width=2.5,
-                get_tilt=12,
+                get_width=1.5,
+                get_tilt=10,
                 pickable=False,
             )
         )
@@ -1299,7 +1405,9 @@ def build_pydeck_layers(
                 get_position=["source_lon", "source_lat"],
                 get_elevation="elevation",
                 elevation_scale=1,
-                radius=130,
+                radius=450,
+                radius_units="meters",
+                disk_resolution=12,
                 get_fill_color="pillar_color",
                 extruded=True,
                 pickable=True,
@@ -1308,19 +1416,25 @@ def build_pydeck_layers(
         )
 
     if show_chargers and not chargers_df.empty:
+        halo_df = chargers_df.copy()
+        if "color_halo" in halo_df.columns:
+            halo_df["color_halo"] = halo_df["color_halo"].apply(
+                lambda c: [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+            )
         layers.extend(
             [
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="charger_halo",
-                    data=chargers_df,
+                    data=halo_df,
                     get_position=["lon", "lat"],
                     filled=False,
                     stroked=True,
                     get_line_color="color_halo",
-                    get_line_width=60,
-                    line_width_min_pixels=2.5,
-                    get_radius=700,
+                    get_line_width=1.5,
+                    line_width_units="pixels",
+                    get_radius=1200,
+                    radius_units="meters",
                     pickable=False,
                 ),
                 pdk.Layer(
@@ -1328,9 +1442,11 @@ def build_pydeck_layers(
                     id="charger_core",
                     data=chargers_df,
                     get_position=["lon", "lat"],
-                    get_elevation=40,
+                    get_elevation=20,
                     elevation_scale=1,
-                    radius=250,
+                    radius=600,
+                    radius_units="meters",
+                    disk_resolution=12,
                     get_fill_color="color_core",
                     extruded=True,
                     pickable=True,
@@ -1363,6 +1479,11 @@ def render_app() -> None:
     st.markdown(
         """
         <style>
+            [data-testid="stDeckGlJsonChart"],
+            [data-testid="stDeckGlJsonChart"] iframe {
+                color-scheme: normal;
+                background-color: #0d1117;
+            }
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"],
             .st-key-critical_kpi_alert div[data-testid="stMetricValue"] > div {
                 color: #ff7b72;
@@ -1551,7 +1672,7 @@ def render_app() -> None:
             [
                 "**Per-Site Balancing Authority Resolution**",
                 "* Each site is matched against 14 U.S. balancing authority footprints using its exact coordinates.",
-                f"* Live EIA-930 load is fetched once per unique balancing authority and cached for 1 hour. Unmapped or offline regions fall back to a documented {BASELINE_REGION_LOAD_PCT:.1f}% baseline load.",
+                f"* Live EIA-930 load is fetched directly from EIA Open Data v2 (paired D/DF hours) and cached for 1 hour. Unmapped or failing regions report the exact error and fall back to {BASELINE_REGION_LOAD_PCT:.1f}%.",
                 "**Justice40 & IRS Section 30C Tract Verification**",
                 f"* Uses verified PostGIS census-tract joins ({DATASET_VINTAGE}) when populated, with on-demand Census Geocoder / TIGERweb verification on selected sites. Planning guidance only; not formal tax or legal advice.",
             ]
@@ -1606,7 +1727,7 @@ def render_app() -> None:
         st.stop()
 
     # ---------------------------------------------------------
-    # Primary Balancing Authority EIA-930 Status Badge
+    # Primary Balancing Authority EIA-930 Status & Gated Diagnostics
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -1614,25 +1735,45 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
+    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    if show_eia_debug:
+        with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
+            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
+                fetch_real_time_grid_load.clear()
+                st.rerun()
+            probe_res = probe_eia_endpoint(primary_iso_code)
+            st.json(
+                {
+                    "respondent": probe_res["respondent"],
+                    "key_source": probe_res["key_source"],
+                    "key_present": probe_res["key_present"],
+                    "key_len": probe_res["key_len"],
+                    "http_status": probe_res["http_status"],
+                    "row_count": probe_res["row_count"],
+                    "paired_periods": probe_res["paired_periods"],
+                    "latest_period": probe_res["latest_period"],
+                    "computed_load_pct": probe_res["computed_load_pct"],
+                    "error": probe_res["error"],
+                }
+            )
+
     primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
     if not primary_is_live:
         st.sidebar.markdown(
-            f"<span class='fallback-badge'>FALLBACK LOAD ESTIMATE: {primary_load:.1f}%</span>",
+            f"<span class='fallback-badge'>FALLBACK LOAD: {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
-        st.sidebar.caption(
-            f"Using baseline {BASELINE_REGION_LOAD_PCT:.1f}% regional load ({primary_load_source}). "
-            "Add `EIA_API_KEY` to `.streamlit/secrets.toml` for live EIA-930 telemetry."
-        )
+        st.sidebar.caption(primary_load_source)
         st.warning(
-            f"**EIA-930 Live Telemetry Fallback Active ({primary_load:.1f}% baseline load estimate):** "
-            f"{primary_load_source}. Configure `EIA_API_KEY` in `.streamlit/secrets.toml` to enable live demand/forecast load."
+            f"**EIA-930 Live Fetch Failed ({primary_load_source}):** "
+            f"using {primary_load:.1f}% planning fallback. Set `EIA_DEBUG = \"true\"` in Secrets to inspect diagnostics."
         )
     else:
         st.sidebar.markdown(
             f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
             unsafe_allow_html=True,
         )
+        st.sidebar.caption(primary_load_source)
 
     # ---------------------------------------------------------
     # PostGIS Spatial Queries
