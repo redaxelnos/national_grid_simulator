@@ -1,19 +1,12 @@
 import ast
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-import sys
-from pathlib import Path
-
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import a11y_helpers
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_build_heading_html_decouples_semantic_and_visual_levels():
@@ -27,7 +20,10 @@ def test_format_markdown_list_removes_unicode_bullets():
         intro="**Active Filter Telemetry Actions:**",
     )
     assert "•" not in md
-    assert md == "**Active Filter Telemetry Actions:**\n\n- **Jurisdiction:** PJM\n- **Basemap:** Voyager"
+    assert (
+        md
+        == "**Active Filter Telemetry Actions:**\n\n- **Jurisdiction:** PJM\n- **Basemap:** Voyager"
+    )
 
 
 def test_live_region_politeness_and_roles():
@@ -52,20 +48,28 @@ def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
     assert "from a11y_helpers import" in source
     assert "•" not in source
     assert "st.subheader(" not in source
-    assert "mount_live_region(\"national-alert-status\"" in source
-    assert "mount_live_region(\"national-kpi-status\"" in source
-    assert "mount_live_region(\"national-briefing-status\"" in source
-    assert "mount_live_region(\"national-capex-status\"" in source
+    assert 'mount_live_region("national-alert-status"' in source
+    assert 'mount_live_region("national-kpi-status"' in source
+    assert 'mount_live_region("national-briefing-status"' in source
+    assert 'mount_live_region("national-capex-status"' in source
 
     heading_levels = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "render_heading":
-            for kw in node.keywords:
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
-                    heading_levels.append(kw.value.value)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "render_heading"
+        ):
+            heading_levels.extend(
+                kw.value.value
+                for kw in node.keywords
+                if kw.arg == "level" and isinstance(kw.value, ast.Constant)
+            )
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 in heading_levels
+
+
 def test_decorative_icon_hides_emoji_from_assistive_tech():
     rendered = a11y_helpers.decorative_icon("🎯")
     assert 'aria-hidden="true"' in rendered
@@ -96,7 +100,11 @@ def test_build_accessible_table_html_renders_caption_and_scope():
         df,
         caption="National Candidate Sites",
         columns=["site_title", "status", "insight"],
-        column_labels={"site_title": "Site Name", "status": "Classification", "insight": "Executive Insight"},
+        column_labels={
+            "site_title": "Site Name",
+            "status": "Classification",
+            "insight": "Executive Insight",
+        },
     )
     assert "<caption>National Candidate Sites</caption>" in markup
     assert '<th scope="col">Executive Insight</th>' in markup
