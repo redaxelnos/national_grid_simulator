@@ -207,48 +207,10 @@ STYLE_MAP = {
     "Dark Matter": "darkmatter",
 }
 
-
-def _make_raster_style(tile_url: str, bg_color: str) -> dict[str, Any]:
-    return {
-        "version": 8,
-        "sources": {
-            "carto-raster": {
-                "type": "raster",
-                "tiles": [tile_url],
-                "tileSize": 256,
-                "attribution": "© OpenStreetMap contributors © CARTO",
-            }
-        },
-        "layers": [
-            {
-                "id": "background",
-                "type": "background",
-                "paint": {"background-color": bg_color},
-            },
-            {
-                "id": "carto-raster-layer",
-                "type": "raster",
-                "source": "carto-raster",
-                "minzoom": 0,
-                "maxzoom": 20,
-            },
-        ],
-    }
-
-
-PDK_STYLE_MAP: dict[str, Any] = {
-    "Voyager": _make_raster_style(
-        "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
-        "#e8ecef",
-    ),
-    "Positron": _make_raster_style(
-        "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-        "#f4f5f7",
-    ),
-    "Dark Matter": _make_raster_style(
-        "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-        "#0d1117",
-    ),
+PDK_STYLE_MAP: dict[str, str] = {
+    "Voyager": "road",
+    "Positron": "light",
+    "Dark Matter": "dark",
 }
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -2071,12 +2033,16 @@ def render_app() -> None:
         },
     }
 
-    r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
-        layers=layers,
-        initial_view_state=view_state,
-        tooltip=tooltip,
-    )
+    deck_kwargs: dict[str, Any] = {
+        "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+        "layers": layers,
+        "initial_view_state": view_state,
+        "tooltip": tooltip,
+    }
+    try:
+        r = pdk.Deck(map_provider="carto", **deck_kwargs)
+    except TypeError:
+        r = pdk.Deck(**deck_kwargs)
 
     st.markdown(
         build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
