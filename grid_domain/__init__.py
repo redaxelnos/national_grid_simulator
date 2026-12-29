@@ -1,12 +1,12 @@
-"""Thin compatibility shim delegating ``grid_domain`` exports to ``ev_grid_shared``."""
+"""Thin compatibility shim delegating ``grid_domain`` exports to ``ev_grid_shared`` and local submodules."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from ev_grid_shared import capex, copy, iso, legends, metrics
+from grid_domain import capex, copy, dossier, iso, legends, metrics, payback
 
-_SUBMODULES = (capex, copy, iso, legends, metrics)
+_SUBMODULES = (capex, copy, dossier, iso, legends, metrics, payback)
 
 
 def __getattr__(name: str) -> Any:

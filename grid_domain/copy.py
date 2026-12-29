@@ -6,6 +6,8 @@ from typing import Any
 
 from ev_grid_shared import copy as _impl
 
+CONTROL_UPLOAD_CUSTOM_SITES = "Upload Custom Sites"
+
 
 def __getattr__(name: str) -> Any:
     return getattr(_impl, name)
