@@ -19,7 +19,9 @@ from __future__ import annotations
 #   - badge_fg (#58a6ff) on badge_bg (#1f2937): 5.81:1 (passes G18 >= 4.5:1)
 #   - fallback_badge_fg (#f5c542) on fallback_badge_bg (#3b2e13): 8.16:1 (passes G18 >= 4.5:1)
 #   - live_badge_fg (#3fb950) on live_badge_bg (#133124): 5.54:1 (passes G18 >= 4.5:1)
+#   - border_subtle (#6e7681): 4.12:1 on #0d1117 / 3.77:1 on #161b22 (passes SC 1.4.11 >= 3.0:1)
 #   - focus_ring (#58a6ff) on focus_offset (#0d1117): 7.49:1 (passes C40 >= 3.0:1)
+#   - focus_ring_light (#1f6feb) on #ffffff: 4.63:1 (passes SC 1.4.11 >= 3.0:1)
 THEME_TOKENS: dict[str, str] = {
     "bg_primary": "#0d1117",
     "bg_secondary": "#161b22",
@@ -29,7 +31,7 @@ THEME_TOKENS: dict[str, str] = {
     "metric_value": "#00ff88",
     "accent_primary": "#58a6ff",
     "accent_soft": "#a5d6ff",
-    "border_subtle": "#30363d",
+    "border_subtle": "#6e7681",
     "badge_bg": "#1f2937",
     "badge_fg": "#58a6ff",
     "fallback_badge_bg": "#3b2e13",
@@ -40,7 +42,84 @@ THEME_TOKENS: dict[str, str] = {
     "live_badge_border": "#2ea043",
     "focus_ring": "#58a6ff",
     "focus_offset": "#0d1117",
+    "focus_ring_light": "#1f6feb",
 }
+
+DEFAULT_BASEMAP_STYLE = "Dark Matter"
+
+# Basemap-aware non-text layer palettes (WCAG 2.2 SC 1.4.11, G207, G209).
+# - Dark Matter (#1c1f26): neon overlays (6.16:1 to 10.72:1 contrast)
+# - Voyager (#f5f3ef) / Positron (#f2f2f2): deep tones (4.85:1 to 6.66:1 contrast)
+BASEMAP_PALETTES: dict[str, dict[str, object]] = {
+    "Dark Matter": {
+        "surface_hex": "#1c1f26",
+        "critical_hex": "#FF6B9E",
+        "moderate_hex": "#F5A623",
+        "prime_hex": "#56B4E9",
+        "hub_hex": "#56E39F",
+        "warn_hex": "#FFB300",
+        "cyan_hex": "#00E5FF",
+        "critical_rgba": [255, 107, 158, 255],
+        "moderate_rgba": [245, 166, 35, 245],
+        "prime_rgba": [86, 180, 233, 235],
+        "hub_rgba": [86, 227, 159, 255],
+        "hub_halo_rgba": [86, 227, 159, 180],
+        "arc_critical_rgba": [255, 107, 158, 210],
+        "arc_moderate_rgba": [245, 166, 35, 205],
+        "arc_prime_rgba": [86, 180, 233, 200],
+        "arc_target_rgba": [86, 227, 159, 210],
+        "voltage_high_rgba": [255, 107, 158, 240],
+        "voltage_mid_rgba": [245, 166, 35, 235],
+        "voltage_low_rgba": [86, 180, 233, 230],
+    },
+    "Voyager": {
+        "surface_hex": "#f5f3ef",
+        "critical_hex": "#B0003A",
+        "moderate_hex": "#9A5B00",
+        "prime_hex": "#005A8D",
+        "hub_hex": "#006B44",
+        "warn_hex": "#8A5300",
+        "cyan_hex": "#006478",
+        "critical_rgba": [176, 0, 58, 255],
+        "moderate_rgba": [154, 91, 0, 245],
+        "prime_rgba": [0, 90, 141, 240],
+        "hub_rgba": [0, 107, 68, 255],
+        "hub_halo_rgba": [0, 107, 68, 200],
+        "arc_critical_rgba": [176, 0, 58, 225],
+        "arc_moderate_rgba": [154, 91, 0, 225],
+        "arc_prime_rgba": [0, 90, 141, 225],
+        "arc_target_rgba": [0, 107, 68, 225],
+        "voltage_high_rgba": [176, 0, 58, 245],
+        "voltage_mid_rgba": [154, 91, 0, 240],
+        "voltage_low_rgba": [0, 90, 141, 240],
+    },
+    "Positron": {
+        "surface_hex": "#f2f2f2",
+        "critical_hex": "#B0003A",
+        "moderate_hex": "#9A5B00",
+        "prime_hex": "#005A8D",
+        "hub_hex": "#006B44",
+        "warn_hex": "#8A5300",
+        "cyan_hex": "#006478",
+        "critical_rgba": [176, 0, 58, 255],
+        "moderate_rgba": [154, 91, 0, 245],
+        "prime_rgba": [0, 90, 141, 240],
+        "hub_rgba": [0, 107, 68, 255],
+        "hub_halo_rgba": [0, 107, 68, 200],
+        "arc_critical_rgba": [176, 0, 58, 225],
+        "arc_moderate_rgba": [154, 91, 0, 225],
+        "arc_prime_rgba": [0, 90, 141, 225],
+        "arc_target_rgba": [0, 107, 68, 225],
+        "voltage_high_rgba": [176, 0, 58, 245],
+        "voltage_mid_rgba": [154, 91, 0, 240],
+        "voltage_low_rgba": [0, 90, 141, 240],
+    },
+}
+
+
+def get_basemap_palette(basemap_style: str = DEFAULT_BASEMAP_STYLE) -> dict[str, object]:
+    """Return contrast-verified map overlay colors for the active basemap style."""
+    return BASEMAP_PALETTES.get(basemap_style, BASEMAP_PALETTES[DEFAULT_BASEMAP_STYLE])
 
 
 def get_accessible_css(include_iso_badge: bool = True) -> str:
@@ -98,6 +177,90 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         white-space: normal;
         overflow-wrap: break-word;
     }
+
+    .telemetry-badge-live {
+        background-color: rgba(0, 255, 136, 0.14);
+        color: var(--grid-metric-value);
+        padding: 0.2rem 0.5rem;
+        border-radius: 0.25rem;
+        font-size: 0.75rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid rgba(0, 255, 136, 0.55);
+        display: inline-block;
+        margin: 0.125rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+
+    .telemetry-badge-fallback {
+        background-color: rgba(255, 179, 0, 0.16);
+        color: #ffb300;
+        padding: 0.2rem 0.5rem;
+        border-radius: 0.25rem;
+        font-size: 0.75rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid rgba(255, 179, 0, 0.6);
+        display: inline-block;
+        margin: 0.125rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+
+    .map-legend {
+        background-color: var(--grid-bg-secondary);
+        border: 1px solid var(--grid-border);
+        border-radius: 0.375rem;
+        padding: 0.625rem 0.875rem;
+        margin-top: 0.5rem;
+        font-size: 0.8125rem;
+        line-height: 1.4;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+        align-items: center;
+    }
+
+    .legend-group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.625rem;
+    }
+
+    .legend-title {
+        color: var(--grid-text-muted);
+        font-weight: 600;
+        text-transform: uppercase;
+        font-size: 0.75rem;
+        letter-spacing: 0.03125rem;
+    }
+
+    .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3125rem;
+        color: var(--grid-text-primary);
+    }
+
+    .legend-swatch {
+        width: 0.6875rem;
+        height: 0.6875rem;
+        border-radius: 0.125rem;
+        display: inline-block;
+    }
+
+    .legend-line {
+        width: 1rem;
+        height: 0.1875rem;
+        border-radius: 0.125rem;
+        display: inline-block;
+    }
 """
 
     return f"""
@@ -122,6 +285,7 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         --grid-live-badge-border: {t["live_badge_border"]};
         --grid-focus-ring: {t["focus_ring"]};
         --grid-focus-offset: {t["focus_offset"]};
+        --grid-focus-ring-light: {t["focus_ring_light"]};
     }}
 
     [data-testid="stMetricValue"],
@@ -154,7 +318,7 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         margin: 0.5rem 0;
     }}
 {badge_css}
-    /* WCAG 2.2 SC 2.4.7 Focus Visible (Techniques C45 + C40 two-color ring) */
+    /* WCAG 2.2 SC 2.4.7 & SC 1.4.11 Focus Visible (Techniques C45 + C40 two-color ring, prevents F78) */
     button:focus-visible,
     [role="button"]:focus-visible,
     a:focus-visible,
@@ -171,8 +335,29 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
     [tabindex]:focus-visible {{
         outline: 2px solid var(--grid-focus-ring) !important;
         outline-offset: 2px !important;
-        box-shadow: 0 0 0 4px var(--grid-focus-offset) !important;
+        box-shadow: 0 0 0 2px var(--grid-focus-offset), 0 0 0 4px var(--grid-focus-ring) !important;
         border-radius: 0.25rem;
+    }}
+
+    @media (prefers-color-scheme: light) {{
+        button:focus-visible,
+        [role="button"]:focus-visible,
+        a:focus-visible,
+        input:focus-visible,
+        textarea:focus-visible,
+        select:focus-visible,
+        [role="combobox"]:focus-visible,
+        [role="slider"]:focus-visible,
+        [data-testid="stExpander"] summary:focus-visible,
+        [data-testid="stCheckbox"] label:has(input:focus-visible),
+        [data-testid="stRadio"] label:has(input:focus-visible),
+        div[data-baseweb="select"]:has(:focus-visible),
+        div[data-baseweb="input"]:has(:focus-visible),
+        [tabindex]:focus-visible {{
+            outline: 2px solid var(--grid-focus-ring-light) !important;
+            outline-offset: 2px !important;
+            box-shadow: 0 0 0 2px var(--grid-focus-offset), 0 0 0 4px var(--grid-focus-ring-light) !important;
+        }}
     }}
 </style>
 """

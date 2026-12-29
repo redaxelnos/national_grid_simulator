@@ -1,5 +1,4 @@
 [server]
-maxMessageSize = 25
 maxMessageSize = 500
 
 [theme]
@@ -7,5 +6,5 @@ base = "dark"
 backgroundColor = "#0d1117"
 secondaryBackgroundColor = "#161b22"
 textColor = "#c9d1d9"
-primaryColor = "#58a6ff"
+primaryColor = "#1f6feb"
 font = "sans serif"

@@ -71,8 +71,9 @@ from tract_eligibility import (
 TRACT_METADATA = load_tract_metadata()
 DATASET_VINTAGE = TRACT_METADATA.get("dataset_vintage", DEFAULT_VINTAGE)
 from ui_theme import (
-    build_national_tooltip_html,
-    get_pydeck_tooltip_style,
+    DEFAULT_BASEMAP_STYLE,
+    THEME_TOKENS,
+    get_basemap_palette,
     inject_accessible_theme,
 )
 from a11y_helpers import (
@@ -177,31 +178,6 @@ logger = logging.getLogger(__name__)
 st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
 
 inject_accessible_theme(include_iso_badge=True)
-st.markdown("""
-<style>
-    .stApp { background-color: #0d1117; color: #c9d1d9; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 28px; color: #00ff88; text-shadow: 0 0 8px rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #8b949e; }
-    hr { border-color: #30363d; margin: 8px 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid #30363d; display: inline-block; margin: 2px; }
-    .telemetry-badge-live { background-color: rgba(0, 255, 136, 0.14); color: #00ff88; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid rgba(0, 255, 136, 0.45); display: inline-block; margin: 2px 0; font-weight: 600; }
-    .telemetry-badge-fallback { background-color: rgba(255, 179, 0, 0.16); color: #ffb300; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; border: 1px solid rgba(255, 179, 0, 0.5); display: inline-block; margin: 2px 0; font-weight: 600; }
-    .map-legend { background-color: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px 14px; margin-top: 8px; font-size: 12px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
-    .legend-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-    .legend-title { color: #8b949e; font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
-    .legend-item { display: inline-flex; align-items: center; gap: 5px; color: #c9d1d9; }
-    .legend-swatch { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
-    .legend-line { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
-    div[data-testid="stDownloadButton"] button { background-color: #1f2937; color: #00ff88; border: 1px solid #00ff88; font-weight: 600; }
-    div[data-testid="stDownloadButton"] button:hover { background-color: rgba(0, 255, 136, 0.15); color: #00ff88; border-color: #00ff88; }
-    div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
-    div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
-    hr { border-color: #30363d; margin: 0.5rem 0; }
-    .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
-    .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
-    .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
-</style>
-""", unsafe_allow_html=True)
 inject_a11y_styles(theme="dark")
 
 render_heading("Nationwide EV Grid Command & Kinetic Reach Simulator (Precise Coordinate Engine)", level=1, emoji="⚡")
@@ -840,8 +816,8 @@ def render_app():
     <style>
         div[data-testid="stMetricValue"] { font-family: 'Consolas', monospace; font-size: 1.75rem; color: #00ff88; text-shadow: 0 0 0.5rem rgba(0,255,136,0.3); }
         div[data-testid="stMetricLabel"] { font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.0625rem; color: #8b949e; }
-        hr { border-color: #30363d; margin: 0.5rem 0; }
-        .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #30363d; display: inline-block; margin: 0.125rem; }
+        hr { border-color: #6e7681; margin: 0.5rem 0; }
+        .iso-badge { background-color: #1f2937; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 0.25rem; font-size: 0.75rem; font-family: 'Consolas', monospace; border: 1px solid #6e7681; display: inline-block; margin: 0.125rem; }
         .fallback-badge { background-color: #3b2e13; color: #f5c542; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #d29922; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
         .live-badge { background-color: #133124; color: #3fb950; padding: 0.25rem 0.6rem; border-radius: 0.25rem; font-size: 0.8rem; font-family: 'Consolas', monospace; border: 1px solid #2ea043; display: inline-block; margin: 0.2rem 0; font-weight: 600; }
     </style>
@@ -905,7 +881,7 @@ def render_app():
 
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Voyager", "Positron", "Dark Matter"],
+        ["Dark Matter", "Voyager", "Positron"],
         index=0,
         key="basemap_style_selector"
     )
@@ -1221,7 +1197,7 @@ show_transmission = st.sidebar.checkbox("Render High-Voltage Transmission Lines"
 
 basemap_style = st.sidebar.selectbox(
     "Basemap Style",
-    ["Voyager", "Positron", "Dark Matter"],
+    ["Dark Matter", "Voyager", "Positron"],
     index=0,
     key="basemap_style_selector"
 )
@@ -1910,7 +1886,7 @@ def render_app():
                 border-left: 3px solid #f5a623;
                 padding-left: 0.75rem;
             }
-            hr { border-color: #30363d; margin: 0.5rem 0; }
+            hr { border-color: #6e7681; margin: 0.5rem 0; }
             .iso-badge {
                 background-color: #1f2937;
                 color: #c9d1d9;
@@ -1919,7 +1895,7 @@ def render_app():
                 font-size: 0.875rem;
                 line-height: 1.4;
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-                border: 1px solid #30363d;
+                border: 1px solid #6e7681;
                 display: inline-block;
                 margin: 0.125rem;
             }
@@ -2082,7 +2058,7 @@ region_telemetry_label = format_telemetry_label(region_telemetry)
 
 st.sidebar.markdown("📡 **EIA-930 Telemetry Status:**")
 st.sidebar.markdown(
-    f"{region_telemetry_badge_html} <span style='font-size:12px; color:#c9d1d9;'>({primary_iso_code}: {live_region_load:.1f}%)</span>",
+    f"{region_telemetry_badge_html} <span style='font-size:0.75rem; color:#c9d1d9;'>({primary_iso_code}: {live_region_load:.1f}%)</span>",
     unsafe_allow_html=True,
 )
         if response.status_code != 200:
@@ -2344,7 +2320,7 @@ if not is_live_grid_load:
 
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
-        ["Voyager", "Positron", "Dark Matter"],
+        ["Dark Matter", "Voyager", "Positron"],
         index=0,
         key="basemap_style_selector",
     )
@@ -3176,35 +3152,36 @@ if not df.empty:
                 return pd.Series(["Moderate Upgrade Needed", f"Moderate Cost: Transmission line {dist:.1f}mi away.", [255, 140, 0, 240], [255, 140, 0, 150]])
             else:
                 return pd.Series(["Prime Interconnection", f"Ready to Build: High-voltage corridor stable ({dist:.1f}mi).", [0, 229, 255, 200], [0, 229, 255, 100]])
-            if pd.isna(score):
-                dist_txt = f"{dist:.1f}mi" if pd.notna(dist) else "unavailable"
-                return pd.Series([
-                    "Stress Unverified (EIA-930 Offline)",
-                    f"⚠️ Incomplete Telemetry: EIA-930 live load is offline (transmission corridor {dist_txt}).",
-                    [139, 148, 158, 210],
-                    [139, 148, 158, 120],
-                ])
-            if score >= 95.0 or (pd.notna(dist) and dist > 3.0):
-                return pd.Series([
-                    "Critical Transmission Constraint",
-                    f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.",
-                    [255, 0, 128, 255],
-                    [255, 0, 128, 150],
-                ])
-            elif score >= 80.0:
-                return pd.Series([
-                    "Moderate Upgrade Needed",
-                    f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.",
-                    [255, 140, 0, 240],
-                    [255, 140, 0, 150],
-                ])
-            else:
-                return pd.Series([
-                    "Prime Interconnection",
-                    f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).",
-                    [0, 229, 255, 200],
-                    [0, 229, 255, 100],
-                ])
+        layer_palette = get_basemap_palette(basemap_style)
+        if pd.isna(score):
+            dist_txt = f"{dist:.1f}mi" if pd.notna(dist) else "unavailable"
+            return pd.Series([
+                "Stress Unverified (EIA-930 Offline)",
+                f"⚠️ Incomplete Telemetry: EIA-930 live load is offline (transmission corridor {dist_txt}).",
+                [139, 148, 158, 210],
+                [139, 148, 158, 230],
+            ])
+        if score >= 95.0 or (pd.notna(dist) and dist > 3.0):
+            return pd.Series([
+                "Critical Transmission Constraint",
+                f"🛑 High Cost: Combined load {score}% + {dist:.1f}mi to transmission corridor.",
+                list(layer_palette["critical_rgba"]),
+                list(layer_palette["arc_critical_rgba"]),
+            ])
+        elif score >= 80.0:
+            return pd.Series([
+                "Moderate Upgrade Needed",
+                f"⚠️ Moderate Cost: Transmission line {dist:.1f}mi away.",
+                list(layer_palette["moderate_rgba"]),
+                list(layer_palette["arc_moderate_rgba"]),
+            ])
+        else:
+            return pd.Series([
+                "Prime Interconnection",
+                f"✅ Ready to Build: High-voltage corridor stable ({dist:.1f}mi).",
+                list(layer_palette["prime_rgba"]),
+                list(layer_palette["arc_prime_rgba"]),
+            ])
 
         df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_transmission_stress, axis=1)
         metric_label = "Critical Transmission Nodes"
@@ -3212,32 +3189,25 @@ if not df.empty:
     else:
         df["elevation"] = df["dist_miles"].fillna(0.0) * 200
 
+        layer_palette = get_basemap_palette(basemap_style)
+
         def evaluate_distance(row):
             dist = row["dist_miles"]
             if pd.isna(dist):
-                return pd.Series(["Unavailable", "Distance telemetry unavailable.", [139, 148, 158, 200], [139, 148, 158, 120]])
+                return pd.Series(["Unavailable", "Distance telemetry unavailable.", [139, 148, 158, 200], [139, 148, 158, 230]])
             if dist >= 2.0:
-                return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist}mi from nearest active node.", [255, 107, 158, 255], [255, 107, 158, 210]])
+                return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist:.2f}mi from nearest active node.", list(layer_palette["critical_rgba"]), list(layer_palette["arc_critical_rgba"])])
             elif dist >= 1.0:
-                return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist}mi away.", [245, 166, 35, 245], [245, 166, 35, 205]])
+                return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist:.2f}mi away.", list(layer_palette["moderate_rgba"]), list(layer_palette["arc_moderate_rgba"])])
             else:
-                return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist}mi away.", [86, 180, 233, 235], [86, 180, 233, 200]])
-                return pd.Series(["EV Desert (>2.0 mi)", f"High Impact: Site is {dist:.2f}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
-            elif dist >= 1.0:
-                return pd.Series(["Moderate Gap", f"Moderate Impact: Site is {dist:.2f}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
-            else:
-                return pd.Series(["Well-Served", f"Low Priority: Nearest hub is {dist:.2f}mi away.", [0, 229, 255, 160], [0, 229, 255, 80]])
-                return pd.Series(["EV Desert (>2.0 mi)", f"⭐ High Impact: Site is {dist:.2f}mi from nearest active node.", [255, 45, 85, 230], [255, 45, 85, 180]])
-            elif dist >= 1.0:
-                return pd.Series(["Moderate Gap", f"📊 Moderate Impact: Site is {dist:.2f}mi away.", [255, 179, 0, 200], [255, 179, 0, 140]])
-            else:
-                return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist:.2f}mi away.", [0, 229, 255, 160], [0, 229, 255, 80]])
+                return pd.Series(["Well-Served", f"📉 Low Priority: Nearest hub is {dist:.2f}mi away.", list(layer_palette["prime_rgba"]), list(layer_palette["arc_prime_rgba"])])
 
         df[["status", "insight", "pillar_color", "arc_color"]] = df.apply(evaluate_distance, axis=1)
         metric_label = "EV Deserts (>=2.0 mi)"
         metric_val = len(df[df["dist_miles"] >= 2.0])
 
-    df["arc_target_color"] = [[86, 227, 159, 210]] * len(df)
+    active_layer_palette = get_basemap_palette(basemap_style)
+    df["arc_target_color"] = [list(active_layer_palette["arc_target_rgba"])] * len(df)
     df["site_title"] = df["site_name"]
 else:
     metric_label = "Critical Transmission Nodes" if is_stress_mode else "EV Deserts (>=2.0 mi)"
@@ -3272,8 +3242,9 @@ if not chargers_df.empty:
     chargers_df["trans_dist_miles"] = 0.0
     chargers_df["stress_score_str"] = "Active Load"
     chargers_df["insight"] = "This location is an active fast charging hub serving as a grid anchor node."
-    chargers_df["color_core"] = [[86, 227, 159, 255]] * len(chargers_df)
-    chargers_df["color_halo"] = [[86, 227, 159, 200]] * len(chargers_df)
+    charger_palette = get_basemap_palette(basemap_style)
+    chargers_df["color_core"] = [list(charger_palette["hub_rgba"])] * len(chargers_df)
+    chargers_df["color_halo"] = [list(charger_palette["hub_halo_rgba"])] * len(chargers_df)
 
 # ---------------------------------------------------------
 # Executive KPI Metrics
@@ -3500,29 +3471,11 @@ else:
     centroid = active_polygon.centroid
     view_state = pdk.ViewState(latitude=centroid.y, longitude=centroid.x, zoom=10 if input_mode == "Select Region / ISO (Instant Scope)" else 11, pitch=camera_pitch, bearing=camera_bearing)
 
-    tooltip_html = (
-        "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
-        "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
-        "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-        "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
-        "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
-        "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
-        "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
-        "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-        "<b style='color: #c9d1d9;'>Federal Grid Telemetry:</b><br/>"
-        "<span style='color: #8b949e;'>Governing Jurisdiction:</span> <b>" + iso_names_str + "</b><br/>"
-        "<span style='color: #8b949e;'>Live Load (" + primary_iso_code + "):</span> <b>" + str(live_region_load) + "%</b><br/>"
-        "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-        "<b style='color: #c9d1d9;'>Executive Insight:</b><br/>"
-        "<span style='color: #a5d6ff; line-height: 1.3;'>{insight}</span>"
-        "</div>"
-    )
-
     r = pdk.Deck(
         map_style="dark",
         layers=layers,
         initial_view_state=view_state,
-        tooltip={"html": tooltip_html, "style": {"color": "white"}}
+        tooltip=False,
     )
 
     map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
@@ -3635,7 +3588,7 @@ st.markdown("---")
 st.markdown("### 📡 Dynamic Telemetry & Kinetic Reach Briefing")
 st.markdown(
     f"**EIA-930 Feed Status:** {region_telemetry_badge_html} "
-    f"<span style='color:#8b949e; font-size:12px;'>({primary_iso_code}: {live_region_load:.1f}%)</span>",
+    f"<span style='color:#8b949e; font-size:0.75rem;'>({primary_iso_code}: {live_region_load:.1f}%)</span>",
     unsafe_allow_html=True,
 )
 
@@ -4360,22 +4313,11 @@ if show_chargers and not chargers_df.empty:
         bearing=camera_bearing,
     )
 
-    tooltip = {
-        "html": build_tooltip_html(include_iso_telemetry=True),
-        "style": {
-            "backgroundColor": "rgba(13, 17, 23, 0.96)",
-            "color": "#f0f6fc",
-            "border": "1px solid #30363d",
-            "borderRadius": "6px",
-            "fontSize": "0.8125rem",
-        },
-    }
-
     r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Voyager"]),
+        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP[DEFAULT_BASEMAP_STYLE]),
         layers=layers,
         initial_view_state=view_state,
-        tooltip=tooltip,
+        tooltip=False,
     )
     layer_hub_core = pdk.Layer(
         "ColumnLayer",
@@ -4407,120 +4349,77 @@ pdk_lat, pdk_lon, pdk_zoom = render_map_navigation_controls(
 )
 view_state = pdk.ViewState(latitude=pdk_lat, longitude=pdk_lon, zoom=pdk_zoom, pitch=camera_pitch, bearing=camera_bearing)
 
-tooltip_html = build_national_tooltip_html(iso_names_str, primary_iso_code, live_region_load)
-
-tooltip_badge_color = "#00ff88" if region_telemetry["is_live"] else "#ffb300"
-r = pdk.Deck(
-    map_style="dark",
-    layers=layers,
-    initial_view_state=view_state,
-    tooltip={"html": tooltip_html, "style": get_pydeck_tooltip_style()}
-)
-tooltip_html = (
-    "<div style='font-family: Consolas, monospace; padding: 10px; font-size: 11px; background: rgba(13, 17, 23, 0.95); border: 1px solid #30363d; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.6);'>"
-    "<b style='font-size: 13px; color: #58a6ff;'>{site_title}</b><br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<span style='color: #8b949e;'>Classification:</span> <b style='color: white;'>{status}</b><br/>"
-    "<span style='color: #8b949e;'>Census Tract GEOID:</span> <b style='color: #a5d6ff;'>{tract_geoid}</b><br/>"
-    "<span style='color: #8b949e;'>Justice40 DAC:</span> <b style='color: #00ff88;'>{j40_status}</b><br/>"
-    "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles_fmt} miles<br/>"
-    "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles_fmt} miles<br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<b style='color: #c9d1d9;'>Federal Grid Telemetry:</b><br/>"
-    "<span style='color: #8b949e;'>Governing Jurisdiction:</span> <b>" + iso_names_str + "</b><br/>"
-    "<span style='color: #8b949e;'>Region Load (" + primary_iso_code + "):</span> <b>" + f"{live_region_load:.1f}%" + "</b> "
-    "<span style='color: " + tooltip_badge_color + "; font-weight: 600;'>[" + region_telemetry_label + "]</span><br/>"
-    "<span style='color: #8b949e;'>IRS Section 30C:</span> <b style='color: #ffd700;'>{section_30c_status}</b><br/>"
-    "<span style='color: #8b949e;'>Qualification Basis:</span> {qualification_basis}<br/>"
-    "<span style='color: #8b949e;'>Dataset Vintage:</span> {dataset_vintage}<br/>"
-    "<span style='color: #8b949e;'>Nearest DCFC:</span> {dist_miles} miles<br/>"
-    "<span style='color: #8b949e;'>Transmission Gap:</span> {trans_dist_miles} miles<br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<b style='color: #c9d1d9;'>Federal Grid Telemetry:</b><br/>"
-    "<span style='color: #8b949e;'>Governing Jurisdiction:</span> <b>" + iso_names_str + "</b><br/>"
-    "<span style='color: #8b949e;'>Live Load (" + primary_iso_code + "):</span> <b>" + eia_load_display + "</b><br/>"
-    "<hr style='margin: 6px 0; border: 0; border-top: 1px solid #30363d;'/>"
-    "<b style='color: #c9d1d9;'>Executive Insight:</b><br/>"
-    "<span style='color: #a5d6ff; line-height: 1.3;'>{insight}</span>"
-    "</div>"
-)
-
 pydeck_style_map = {
+    "Dark Matter": pdk.map_styles.CARTO_DARK,
     "Voyager": pdk.map_styles.CARTO_ROAD,
     "Positron": pdk.map_styles.CARTO_LIGHT,
-    "Dark Matter": pdk.map_styles.CARTO_DARK,
 }
 
-r = pdk.Deck(
-    map_style=pydeck_style_map.get(basemap_style, pdk.map_styles.CARTO_DARK),
 pydeck_map_style = PYDECK_STYLE_MAP.get(basemap_style, pdk.map_styles.CARTO_DARK)
 
 r = pdk.Deck(
     map_style=pydeck_map_style,
     layers=layers,
     initial_view_state=view_state,
-    tooltip={"html": tooltip_html, "style": {"color": "white"}}
-    # Shared persistent map legend
-    st.markdown(
-        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs),
-        unsafe_allow_html=True,
-    )
-
-    map_selection = st.pydeck_chart(
-        r,
-        width="stretch",
-        height=600,
-        on_select="rerun",
-        selection_mode="single-object",
-        key="national_map",
-    )
+    tooltip=False,
+)
+# Shared persistent map legend
+st.markdown(
+    build_map_legend_html(
+        is_stress_mode=is_stress_mode,
+        show_arcs=show_arcs,
+        basemap_style=basemap_style,
+    ),
+    unsafe_allow_html=True,
+)
 
 # Explicit On-Screen Map Legend (Color + Width / Height / Marker Type)
+active_palette = get_basemap_palette(basemap_style)
 if "Transmission" in visual_mode:
     site_legend_items = [
-        ("#FF6B9E", "Critical Transmission Constraint (Tall column; Make-Ready required)"),
-        ("#F5A623", "Moderate Upgrade Needed (Medium column)"),
-        ("#56B4E9", "Prime Interconnection (Short column)"),
+        (active_palette["critical_hex"], "Critical Transmission Constraint (Tall column; Make-Ready required)"),
+        (active_palette["moderate_hex"], "Moderate Upgrade Needed (Medium column)"),
+        (active_palette["prime_hex"], "Prime Interconnection (Short column)"),
     ]
 else:
     site_legend_items = [
-        ("#FF6B9E", "EV Desert (>= 2.0 mi — Tall column)"),
-        ("#F5A623", "Moderate Gap (1.0–2.0 mi — Medium column)"),
-        ("#56B4E9", "Well-Served (< 1.0 mi — Short column)"),
+        (active_palette["critical_hex"], "EV Desert (>= 2.0 mi — Tall column)"),
+        (active_palette["moderate_hex"], "Moderate Gap (1.0–2.0 mi — Medium column)"),
+        (active_palette["prime_hex"], "Well-Served (< 1.0 mi — Short column)"),
     ]
 
 site_legend_html = "".join(
-    f"<div style='display:flex;align-items:center;gap:8px;margin:4px 0;'>"
-    f"<span style='display:inline-block;width:14px;height:14px;background:{hex_c};border:1px solid #f0f6fc;border-radius:2px;flex-shrink:0;'></span>"
+    f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
+    f"<span style='display:inline-block;width:0.875rem;height:0.875rem;background:{hex_c};border:1px solid #f0f6fc;border-radius:0.125rem;flex-shrink:0;'></span>"
     f"<span>{label}</span></div>"
     for hex_c, label in site_legend_items
 )
 
 st.markdown(f"""
-<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px 16px;margin-bottom:10px;color:#f0f6fc;font-size:13px;">
-  <div style="font-weight:700;margin-bottom:8px;letter-spacing:0.4px;">Map Legend — Encodings by Color, Line Width &amp; Marker Type</div>
-  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;">
+<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid {THEME_TOKENS['border_subtle']};border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.625rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
+  <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.025rem;">Map Legend — Encodings by Color, Line Width &amp; Marker Type</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:0.875rem;">
     <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Transmission Voltage Tiers (Line Width)</div>
-      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:7px;background:#FF6B9E;border-radius:2px;flex-shrink:0;"></span><span>&gt;= 500 kV (7 px thick line)</span></div>
-      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:4.5px;background:#F5A623;border-radius:2px;flex-shrink:0;"></span><span>230–499 kV (4.5 px medium line)</span></div>
-      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:2.5px;background:#56B4E9;border-radius:2px;flex-shrink:0;"></span><span>&lt; 230 kV (2.5 px thin line)</span></div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Transmission Voltage Tiers (Line Width)</div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.875rem;height:0.4375rem;background:{active_palette['critical_hex']};border-radius:0.125rem;flex-shrink:0;"></span><span>&gt;= 500 kV (7 px thick line)</span></div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.875rem;height:0.28125rem;background:{active_palette['moderate_hex']};border-radius:0.125rem;flex-shrink:0;"></span><span>230–499 kV (4.5 px medium line)</span></div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.875rem;height:0.15625rem;background:{active_palette['prime_hex']};border-radius:0.125rem;flex-shrink:0;"></span><span>&lt; 230 kV (2.5 px thin line)</span></div>
     </div>
     <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Candidate Gas Station Sites (Column Height)</div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Candidate Gas Station Sites (Column Height)</div>
       {site_legend_html}
     </div>
     <div>
-      <div style="font-weight:600;color:#c9d1d9;margin-bottom:4px;">Active DCFC Hubs &amp; Kinetic Arcs</div>
-      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:16px;height:16px;border:2.5px solid #56E39F;border-radius:50%;position:relative;flex-shrink:0;box-sizing:border-box;"><span style="display:block;width:6px;height:6px;background:#56E39F;border-radius:50%;margin:2.5px auto;"></span></span><span>Active DCFC Anchor Hub (flat core + stroked coverage ring)</span></div>
-      <div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="display:inline-block;width:30px;height:3px;background:linear-gradient(90deg,#FF6B9E,#56E39F);border-radius:2px;flex-shrink:0;"></span><span>Kinetic Deficit Arc (candidate site to nearest active DCFC hub)</span></div>
+      <div style="font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;">Active DCFC Hubs &amp; Kinetic Arcs</div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1rem;height:1rem;border:2.5px solid {active_palette['hub_hex']};border-radius:50%;position:relative;flex-shrink:0;box-sizing:border-box;"><span style="display:block;width:0.375rem;height:0.375rem;background:{active_palette['hub_hex']};border-radius:50%;margin:0.15625rem auto;"></span></span><span>Active DCFC Anchor Hub (flat core + stroked coverage ring)</span></div>
+      <div style="display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;"><span style="display:inline-block;width:1.875rem;height:0.1875rem;background:linear-gradient(90deg,{active_palette['critical_hex']},{active_palette['hub_hex']});border-radius:0.125rem;flex-shrink:0;"></span><span>Kinetic Deficit Arc (candidate site to nearest active DCFC hub)</span></div>
     </div>
   </div>
 </div>
 """, unsafe_allow_html=True)
 
 map_selection = st.pydeck_chart(r, width="stretch", height=600, on_select="rerun", selection_mode="single-object", key="national_map")
-st.markdown(build_map_legend_html(is_stress_mode), unsafe_allow_html=True)
+st.markdown(build_map_legend_html(is_stress_mode, basemap_style=basemap_style), unsafe_allow_html=True)
 
 # ---------------------------------------------------------
 # Accessible Visualization Summary & Companion Data Tables
