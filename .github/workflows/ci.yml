@@ -2,16 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-jobs:
-  verify-dependencies:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
     branches: [main]
   pull_request:
     branches: [main]
@@ -35,6 +25,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -57,27 +49,11 @@ jobs:
               assert '==' in stripped, f'Line {i} is not exact-pinned: {line}'
           print('requirements.txt format verified (LF + exact == pins)')
           "
-          cache: pip
-          cache-dependency-path: requirements.txt
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Verify syntax and direct dependency imports
-        run: |
-          python -m py_compile national_grid_simulator.py
-          python -c "
-          import folium
-          import numpy
-          import pandas
-          import psycopg2
-          import pydeck
-          import requests
-          import shapely
-          import streamlit
-          import streamlit_folium
           pip install ruff==0.17.6
 
       - name: Lint and format check with Ruff
@@ -85,27 +61,8 @@ jobs:
           ruff check .
           ruff format --check .
 
-  verify:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Verify syntax and dependency imports
-        run: |
-          python -m py_compile national_grid_simulator.py scripts/refresh_data.py
-      - name: Compile application entrypoint
-        run: python -m py_compile national_grid_simulator.py
+      - name: Compile application entrypoints
+        run: python -m py_compile national_grid_simulator.py scripts/refresh_data.py
 
       - name: Verify dependency imports
         run: |
@@ -115,13 +72,32 @@ jobs:
           import folium
           import pydeck
           import pandas
-          import shapely
-          import requests
-          import psycopg2
-          import numpy
           import numpy
           import shapely
           import requests
           import psycopg2
           print('All national_grid_simulator dependencies imported successfully')
           "
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest==9.2.0
+
+      - name: Run unit tests
+        run: pytest -v

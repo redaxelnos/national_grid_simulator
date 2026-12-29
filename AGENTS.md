@@ -68,6 +68,15 @@ print('All national_grid_simulator dependencies imported successfully')
 "
 ```
 
+### 5. Unit Test Suite
+
+Install the exact-pinned `pytest` version used in CI and run the full test suite (covering both `test_spatial_controls.py` and `tests/`):
+
+```bash
+pip install pytest==9.2.0
+pytest -v
+```
+
 ## Additional Local Code Quality Checks
 
 Run pre-commit hooks or auto-format with Ruff locally:
