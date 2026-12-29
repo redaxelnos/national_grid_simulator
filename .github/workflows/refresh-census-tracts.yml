@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   refresh-postgis-tracts:
     runs-on: ubuntu-latest
@@ -35,6 +39,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install runtime and ETL dependencies
         run: |
@@ -92,6 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -102,14 +108,14 @@ jobs:
           name: census-tracts-metadata
           path: data
 
-      - name: Commit updated vintage metadata
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet data/census_tracts_metadata.json; then
-            git add data/census_tracts_metadata.json
-            git commit -m "chore(data): update PostGIS census-tract vintage metadata"
-            git push
-          else
-            echo "No census-tract metadata changes detected."
-          fi
+      - name: Open Pull Request for updated vintage metadata
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(data): update PostGIS census-tract vintage metadata"
+          branch: "automated/refresh-census-tracts"
+          title: "chore(data): update PostGIS census-tract vintage metadata"
+          body: |
+            Automated monthly refresh of national CEJST and IRS 30C PostGIS census-tract vintage metadata.
+            Review `data/census_tracts_metadata.json` before merging.
+          add-paths: data/census_tracts_metadata.json
+          delete-branch: true

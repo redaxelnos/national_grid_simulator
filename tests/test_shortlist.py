@@ -25,6 +25,8 @@ from shortlist_utils import (  # noqa: E402
     export_shortlist_csv,
     export_shortlist_geojson,
     min_max_normalize,
+    sanitize_csv_cell,
+    sanitize_dataframe_for_csv,
 )
 
 
@@ -82,7 +84,11 @@ def test_min_max_normalize_handles_edge_cases():
     assert list(min_max_normalize(pd.Series([7.0, 7.0]), invert=True)) == [0.5, 0.5]
     assert list(min_max_normalize(pd.Series([np.nan, np.nan]))) == [0.5, 0.5]
     assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0])))) == [0.0, 0.5, 1.0]
-    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [1.0, 0.5, 0.0]
+    assert pytest.approx(list(min_max_normalize(pd.Series([0.0, 5.0, 10.0]), invert=True))) == [
+        1.0,
+        0.5,
+        0.0,
+    ]
 
 
 def test_suitability_scores_deterministic_and_sensitive_to_weights():
@@ -185,7 +191,11 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "Draw":
                 for kw in node.keywords:
-                    if kw.arg == "export" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    if (
+                        kw.arg == "export"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ):
                         draw_export_true = True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "dataframe":
                 kw_map = {kw.arg: kw.value for kw in node.keywords}
@@ -202,5 +212,131 @@ def test_national_simulator_app_wires_draw_export_dataframe_and_downloads():
                 download_buttons += 1
 
     assert draw_export_true, "Folium Draw control must set export=True"
-    assert dataframe_selectable, "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    assert dataframe_selectable, (
+        "st.dataframe must configure on_select='rerun' and selection_mode='single-row'"
+    )
     assert download_buttons >= 2, "Expected CSV and GeoJSON st.download_button widgets"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("=SUM(1,2)", "'=SUM(1,2)"),
+        ("+1+1", "'+1+1"),
+        ("-2+3", "'-2+3"),
+        ("@SUM(1,1)", "'@SUM(1,1)"),
+        ("\t=SUM(1,2)", "'\t=SUM(1,2)"),
+        ("\r=SUM(1,2)", "'\r'=SUM(1,2)"),
+        ("  =SUM(2,3) ", "'  =SUM(2,3) "),
+        (" \tStation", "' \tStation"),
+        ("Safe Hub\n=SUM(3,4)", "Safe Hub\n'=SUM(3,4)"),
+        ("Safe Hub\r\n  +1+1", "Safe Hub\r\n'  +1+1"),
+        ("-79.9959", "-79.9959"),
+        ("-42", "-42"),
+        ("Corridor Hub A", "Corridor Hub A"),
+        ("", ""),
+        (-79.9959, -79.9959),
+        (-5, -5),
+        (None, None),
+    ],
+)
+def test_sanitize_csv_cell_neutralizes_formulas_and_preserves_numbers(raw, expected):
+    assert sanitize_csv_cell(raw) == expected
+
+
+def test_sanitize_csv_cell_preserves_nan():
+    result = sanitize_csv_cell(np.nan)
+    assert isinstance(result, float) and np.isnan(result)
+
+
+def test_sanitize_dataframe_for_csv_preserves_input_dtypes_and_sanitizes_headers():
+    original = pd.DataFrame(
+        {
+            "=Header": ["=SUM(1,2)", None, "Safe"],
+            "source_lon": [-79.9959, -80.05, np.nan],
+            "rank": [1, 2, 3],
+        }
+    )
+    sanitized = sanitize_dataframe_for_csv(original)
+
+    assert list(original.columns) == ["=Header", "source_lon", "rank"]
+    assert original["=Header"].iloc[0] == "=SUM(1,2)"
+
+    assert list(sanitized.columns) == ["'=Header", "source_lon", "rank"]
+    assert sanitized["'=Header"].iloc[0] == "'=SUM(1,2)"
+    assert pd.isna(sanitized["'=Header"].iloc[1])
+    assert sanitized["'=Header"].iloc[2] == "Safe"
+    assert pd.api.types.is_float_dtype(sanitized["source_lon"])
+    assert pd.api.types.is_integer_dtype(sanitized["rank"])
+    assert sanitized["source_lon"].iloc[0] == -79.9959
+    assert pd.isna(sanitized["source_lon"].iloc[2])
+
+
+def test_export_shortlist_csv_neutralizes_formula_injection_and_preserves_geojson():
+    df = pd.DataFrame(
+        [
+            {
+                "site_name": "=SUM(1,2)",
+                "site_title": "  =SUM(2,3) ",
+                "status": "@SUM(1,1)",
+                "dist_miles": 6.5,
+                "trans_dist_miles": 0.3,
+                "real_grid_stress": 82.0,
+                "is_j40_dac": True,
+                "j40_status": "-2+3",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "nearest_charger": "Safe Hub\n=SUM(3,4)",
+                "insight": "+1+1",
+                "notes": None,
+            },
+            {
+                "site_name": "\t=HYPERLINK(1,2)",
+                "site_title": "Corridor Hub B",
+                "status": "Well-Served",
+                "dist_miles": 0.5,
+                "trans_dist_miles": 2.0,
+                "real_grid_stress": 95.0,
+                "is_j40_dac": False,
+                "j40_status": "No",
+                "source_lat": 40.5,
+                "source_lon": -80.05,
+                "nearest_charger": "North DCFC",
+                "insight": np.nan,
+                "notes": "-79.9959",
+            },
+        ]
+    )
+
+    ranked = compute_suitability_scores(df, DEFAULT_WEIGHTS)
+    csv_text = export_shortlist_csv(ranked).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+
+    assert len(rows) == 2
+    by_rank = {row["Rank"]: row for row in rows}
+    row1 = by_rank["1"]
+    row2 = by_rank["2"]
+
+    assert row1["Raw Site Name"] == "'=SUM(1,2)"
+    assert row1["Site Name"] == "'  =SUM(2,3) "
+    assert row1["Classification"] == "'@SUM(1,1)"
+    assert row1["Justice40 DAC Status"] == "'-2+3"
+    assert row1["Nearest Active DCFC Hub"] == "Safe Hub\n'=SUM(3,4)"
+    assert row1["Executive Insight"] == "'+1+1"
+    assert row1["Longitude"] == "-79.9959"
+    assert row1["Notes"] == ""
+
+    assert row2["Raw Site Name"] == "'\t=HYPERLINK(1,2)"
+    assert row2["Site Name"] == "Corridor Hub B"
+    assert row2["Executive Insight"] == ""
+    assert row2["Longitude"] == "-80.05"
+    assert row2["Notes"] == "-79.9959"
+
+    # GeoJSON must preserve raw unprefixed JSON string values.
+    fc = json.loads(export_shortlist_geojson(ranked).decode("utf-8"))
+    props1 = fc["features"][0]["properties"]
+    assert props1["site_name"] == "=SUM(1,2)"
+    assert props1["site_title"] == "  =SUM(2,3) "
+    assert props1["nearest_charger"] == "Safe Hub\n=SUM(3,4)"
+    assert props1["insight"] == "+1+1"
+    assert props1["notes"] is None

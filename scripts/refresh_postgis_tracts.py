@@ -39,9 +39,7 @@ CENSUS_2020_STATE_TRACTS_URL_TMPL = (
 CENSUS_2020_2010_REL_NATL_URL = (
     "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_natl.txt"
 )
-CENSUS_2020_2010_REL_STATE_URL_TMPL = (
-    "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st{state}.txt"
-)
+CENSUS_2020_2010_REL_STATE_URL_TMPL = "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st{state}.txt"
 CEJST_V1_FEATURE_URL = (
     "https://services.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/"
     "usa_november_2022/FeatureServer/0/query"
@@ -204,10 +202,14 @@ def fetch_census_tracts(
         gdf = gdf[gdf["county_fips"].isin(county_set)].copy()
 
     gdf["geometry"] = gdf.geometry.make_valid().apply(_to_multipolygon)
-    return gdf[["tract_geoid", "state_fips", "county_fips", "tract_name", "geometry"]].reset_index(drop=True)
+    return gdf[["tract_geoid", "state_fips", "county_fips", "tract_name", "geometry"]].reset_index(
+        drop=True
+    )
 
 
-def fetch_crosswalk(states: list[str] | None = None, counties: list[str] | None = None) -> pd.DataFrame:
+def fetch_crosswalk(
+    states: list[str] | None = None, counties: list[str] | None = None
+) -> pd.DataFrame:
     """Fetch official 2020-to-2010 Census Tract relationship file and pick primary 2010 tract."""
     states = validate_state_fips(states)
     counties = validate_county_fips(counties)
@@ -283,8 +285,12 @@ def fetch_cejst_attributes(prefixes: list[str] | None = None) -> pd.DataFrame:
 
 def fetch_irs_30c_attributes(prefixes: list[str] | None = None) -> pd.DataFrame:
     where = _build_prefix_where("tract", prefixes)
-    nmtc_rows = query_arcgis_all(f"{ANL_30C_BASE_URL}/1/query", where=where, out_fields="tract,nmtc,nonurb")
-    nonurb_rows = query_arcgis_all(f"{ANL_30C_BASE_URL}/2/query", where=where, out_fields="tract,nmtc,nonurb")
+    nmtc_rows = query_arcgis_all(
+        f"{ANL_30C_BASE_URL}/1/query", where=where, out_fields="tract,nmtc,nonurb"
+    )
+    nonurb_rows = query_arcgis_all(
+        f"{ANL_30C_BASE_URL}/2/query", where=where, out_fields="tract,nmtc,nonurb"
+    )
     by_tract: dict[str, dict[str, bool]] = {}
     for row in nmtc_rows + nonurb_rows:
         geoid = str(row.get("tract", "")).zfill(11)
@@ -451,10 +457,21 @@ def upsert_to_postgis(gdf: gpd.GeoDataFrame, database_url: str, ddl_path: Path) 
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="Refresh national PostGIS census-tract eligibility table.")
-    parser.add_argument("--states", nargs="*", default=None, help="Optional 2-digit state FIPS filter (e.g. 42 06).")
-    parser.add_argument("--counties", nargs="*", default=None, help="Optional 5-digit county FIPS filter (e.g. 42003).")
-    parser.add_argument("--min-rows", type=int, default=1, help="Minimum expected validated tract rows.")
+    parser = argparse.ArgumentParser(
+        description="Refresh national PostGIS census-tract eligibility table."
+    )
+    parser.add_argument(
+        "--states", nargs="*", default=None, help="Optional 2-digit state FIPS filter (e.g. 42 06)."
+    )
+    parser.add_argument(
+        "--counties",
+        nargs="*",
+        default=None,
+        help="Optional 5-digit county FIPS filter (e.g. 42003).",
+    )
+    parser.add_argument(
+        "--min-rows", type=int, default=1, help="Minimum expected validated tract rows."
+    )
     parser.add_argument(
         "--metadata-out",
         type=Path,
@@ -499,7 +516,9 @@ def main() -> None:
     upserted = upsert_to_postgis(gdf, database_url=database_url, ddl_path=args.ddl_path)
     args.metadata_out.parent.mkdir(parents=True, exist_ok=True)
     args.metadata_out.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    print(f"Upserted {upserted} verified census tracts into PostGIS and updated {args.metadata_out}.")
+    print(
+        f"Upserted {upserted} verified census tracts into PostGIS and updated {args.metadata_out}."
+    )
 
 
 if __name__ == "__main__":
