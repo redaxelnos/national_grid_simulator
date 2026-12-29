@@ -186,6 +186,7 @@ MAX_HALO_CHARGERS = 1500
 MAX_SAFE_ARCS = 12000
 MAX_FORCED_ARCS = 5000
 DEFAULT_TOP_N_ARCS = 1000
+MAX_ARC_SPAN_MILES = 150.0
 LOD_CANDIDATE_RENDER_CAP = 4500
 LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
@@ -1358,6 +1359,32 @@ def _build_all_points_density_df(
     return pd.concat(frames, ignore_index=True)
 
 
+def _filter_valid_arc_endpoints(df: pd.DataFrame, max_span_miles: float = MAX_ARC_SPAN_MILES) -> pd.DataFrame:
+    required = {"source_lon", "source_lat", "target_lon", "target_lat"}
+    if df is None or df.empty or not required.issubset(df.columns):
+        return pd.DataFrame()
+
+    s_lon = pd.to_numeric(df["source_lon"], errors="coerce")
+    s_lat = pd.to_numeric(df["source_lat"], errors="coerce")
+    t_lon = pd.to_numeric(df["target_lon"], errors="coerce")
+    t_lat = pd.to_numeric(df["target_lat"], errors="coerce")
+
+    valid_mask = (
+        np.isfinite(s_lon)
+        & np.isfinite(s_lat)
+        & np.isfinite(t_lon)
+        & np.isfinite(t_lat)
+        & ((s_lon != 0.0) | (s_lat != 0.0))
+        & ((t_lon != 0.0) | (t_lat != 0.0))
+        & ((s_lon - t_lon).abs() + (s_lat - t_lat).abs() > 1e-4)
+    )
+    if "dist_miles" in df.columns:
+        dist = pd.to_numeric(df["dist_miles"], errors="coerce")
+        valid_mask = valid_mask & dist.notna() & (dist <= max_span_miles)
+
+    return df.loc[valid_mask].copy()
+
+
 def _append_guarded_arc_layer(
     layers: list[pdk.Layer],
     candidates_df: pd.DataFrame,
@@ -1378,13 +1405,17 @@ def _append_guarded_arc_layer(
         lod_notes["arcs_guarded"] = True
         return
 
+    arc_df = _filter_valid_arc_endpoints(candidates_df)
+    if arc_df.empty:
+        return
+
     sort_col = (
         "suitability_score"
-        if "suitability_score" in candidates_df.columns
+        if "suitability_score" in arc_df.columns
         else ("real_grid_stress" if is_stress_mode else "dist_miles")
     )
 
-    arc_df = candidates_df.sort_values(sort_col, ascending=False).copy()
+    arc_df = arc_df.sort_values(sort_col, ascending=False).copy()
     cap = min(max(1, int(top_n_arcs)), MAX_FORCED_ARCS) if force_arcs else max(1, int(top_n_arcs))
     if len(arc_df) > cap:
         arc_df = arc_df.iloc[:cap].copy()
@@ -1415,8 +1446,8 @@ def _append_guarded_arc_layer(
             width_max_pixels=5,
             get_height="arc_height",
             get_tilt=12,
-            pickable=True,
-            auto_highlight=True,
+            pickable=False,
+            auto_highlight=False,
         )
     )
     lod_notes["arcs_rendered"] = len(arc_df)
@@ -1584,8 +1615,8 @@ def build_viewport_deck_layers(
                     get_fill_color="pillar_color",
                     radius_units="meters",
                     get_radius=180,
-                    radius_min_pixels=2,
-                    radius_max_pixels=5,
+                    radius_min_pixels=4,
+                    radius_max_pixels=9,
                     pickable=True,
                     auto_highlight=False,
                 )
@@ -1601,8 +1632,8 @@ def build_viewport_deck_layers(
                     elevation_scale=1,
                     radius=45,
                     radius_scale=1,
-                    radius_min_pixels=3,
-                    radius_max_pixels=10,
+                    radius_min_pixels=4,
+                    radius_max_pixels=12,
                     disk_resolution=12,
                     get_fill_color="pillar_color",
                     extruded=True,
@@ -1640,8 +1671,8 @@ def build_viewport_deck_layers(
                     line_width_units="pixels",
                     radius_units="meters",
                     get_radius=350,
-                    radius_min_pixels=4,
-                    radius_max_pixels=6,
+                    radius_min_pixels=5,
+                    radius_max_pixels=11,
                     pickable=False,
                 )
             )
@@ -1658,8 +1689,8 @@ def build_viewport_deck_layers(
                 get_fill_color="color_core",
                 radius_units="meters",
                 get_radius=140,
-                radius_min_pixels=2,
-                radius_max_pixels=4,
+                radius_min_pixels=5,
+                radius_max_pixels=10,
                 pickable=True,
                 auto_highlight=False,
             )
@@ -1674,8 +1705,6 @@ def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str 
     sel_objects = map_selection.selection.get("objects", {})
     if sel_objects.get("candidate_sites"):
         return sel_objects["candidate_sites"][0], "candidate"
-    if sel_objects.get("charger_distance_arcs"):
-        return sel_objects["charger_distance_arcs"][0], "candidate"
     if sel_objects.get("charger_core"):
         return sel_objects["charger_core"][0], "charger"
     if sel_objects.get("all_points_hexagon"):
@@ -1966,7 +1995,7 @@ def render_app() -> None:
             [
                 "**EV Desert Pillars, Hubs & Impact Arcs**",
                 "* Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
-                f"* Impact arcs scale width, height, and opacity by priority and are guarded above {MAX_SAFE_ARCS:,} candidates (capped at {MAX_FORCED_ARCS:,} when forced).",
+                f"* Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
             ]
         )
         st.markdown("\n\n".join(methodology_blocks))
@@ -2314,7 +2343,7 @@ def render_app() -> None:
         )
 
     # ---------------------------------------------------------
-    # Dossier + One-Click Local Detail Zoom
+    # Dossier + One-Click Local Detail Zoom & Target Sanity Check
     # ---------------------------------------------------------
     st.markdown("---")
     st.subheader("📋 Site Due Diligence Dossier")
@@ -2345,6 +2374,10 @@ def render_app() -> None:
     elif selected_site:
         s_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
         s_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
+        t_lat = selected_site.get("target_lat")
+        t_lon = selected_site.get("target_lon")
+        nearest_name = normalize_text_field(selected_site.get("nearest_charger"), "Unknown Charger")
+
         z_col1, z_col2 = st.columns([1, 5])
         with z_col1:
             if st.button("🔎 Zoom to Detail", use_container_width=True):
@@ -2357,10 +2390,12 @@ def render_app() -> None:
         st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
         st.markdown(
             f"**Type:** `{site_type}` · **Coords:** `{s_lat:.5f}, {s_lon:.5f}` · "
-            f"**Nearest DCFC:** `{format_distance(selected_site.get('dist_miles'))} mi`"
+            f"**Nearest DCFC:** `{nearest_name}` (`{format_distance(selected_site.get('dist_miles'))} mi`)"
         )
+        if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
+            st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
     else:
-        st.info("Click a map marker, arc, hexagon bin, or table row to inspect site details and zoom to full local density.")
+        st.info("Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density.")
 
 
 if __name__ == "__main__":
