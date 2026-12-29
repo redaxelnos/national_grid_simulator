@@ -366,7 +366,11 @@ def test_row_cap_truncation_and_ev_network_and_width_preservation():
 
     assert observed_params["candidates"][1] == 3
     assert observed_params["chargers"][1] == 3
-    assert observed_params["transmission"][1] == 2
+    assert observed_params["transmission"] == (
+        '{"type":"Polygon","caps":true}',
+        ngs.DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+        2,
+    )
     assert tract_available is True
 
     assert len(df) == 2

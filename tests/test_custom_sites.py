@@ -1,0 +1,512 @@
+"""Unit and integration tests for Upload Custom Sites mode and PostGIS enrichment."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+import national_grid_simulator as ngs
+from custom_sites import (
+    AUTO_GENERATE_SITE_NAME,
+    CONUS_BOUNDS,
+    MAX_CUSTOM_UPLOAD_BYTES,
+    MAX_CUSTOM_UPLOAD_SITES,
+    SAMPLE_CUSTOM_SITES_CSV,
+    build_buffered_bounding_polygon,
+    compute_upload_fingerprint,
+    detect_column_mapping,
+    export_validation_issues_csv,
+    parse_uploaded_file,
+    serialize_custom_points_payload,
+    validate_custom_sites,
+)
+from grid_domain import CONTROL_UPLOAD_CUSTOM_SITES
+from shortlist_utils import (
+    DEFAULT_WEIGHTS,
+    compute_suitability_scores,
+    export_shortlist_csv,
+    export_shortlist_geojson,
+)
+from tract_eligibility import build_custom_sites_query
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _clear_streamlit_caches():
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    yield
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+
+# ---------------------------------------------------------
+# 1. File Parsing & Size Guardrails
+# ---------------------------------------------------------
+def test_parse_sample_csv_and_detect_columns() -> None:
+    parsed = parse_uploaded_file(SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"), "sample_custom_sites.csv")
+    assert parsed.error is None
+    assert parsed.file_format == "csv"
+    assert parsed.total_rows == 8
+    assert parsed.row_numbers == list(range(2, 10))
+
+    mapping = detect_column_mapping(list(parsed.df.columns))
+    assert mapping == {"site_name": "site_name", "lat": "lat", "lon": "lon"}
+
+
+def test_parse_csv_with_utf8_bom_and_whitespace_headers() -> None:
+    csv_text = "\ufeff Location Name , Latitude , Longitude \nColumbus Plaza,39.9612,-82.9988\n"
+    parsed = parse_uploaded_file(csv_text.encode("utf-8"), "sites.csv")
+    assert parsed.error is None
+    assert list(parsed.df.columns) == ["Location Name", "Latitude", "Longitude"]
+
+    mapping = detect_column_mapping(list(parsed.df.columns))
+    assert mapping["site_name"] == "Location Name"
+    assert mapping["lat"] == "Latitude"
+    assert mapping["lon"] == "Longitude"
+
+
+def test_parse_rejects_oversized_file_over_10mb() -> None:
+    oversized = b"a" * (MAX_CUSTOM_UPLOAD_BYTES + 1)
+    parsed = parse_uploaded_file(oversized, "huge.csv")
+    assert parsed.error is not None
+    assert "10 MB" in parsed.error
+
+
+def test_parse_empty_and_malformed_files() -> None:
+    empty_csv = parse_uploaded_file(b"   \n", "empty.csv")
+    assert empty_csv.error is not None
+
+    header_only = parse_uploaded_file(b"site_name,lat,lon\n", "header_only.csv")
+    assert header_only.error is not None
+
+    bad_json = parse_uploaded_file(b"{not valid json", "broken.geojson")
+    assert bad_json.error is not None
+    assert "Malformed GeoJSON" in bad_json.error
+
+    unsupported_geojson = parse_uploaded_file(
+        json.dumps({"type": "Polygon", "coordinates": []}).encode("utf-8"),
+        "poly.geojson",
+    )
+    assert unsupported_geojson.error is not None
+    assert "Unsupported GeoJSON type" in unsupported_geojson.error
+
+
+def test_parse_geojson_feature_collection_single_feature_and_point() -> None:
+    # FeatureCollection with valid Point (3D coord), null properties, and non-Point Polygon
+    fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"title": "Columbus Hub"},
+                "geometry": {"type": "Point", "coordinates": [-82.9988, 39.9612, 275.0]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"title": "Bad Polygon"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-83, 40], [-82, 40], [-82, 41], [-83, 40]]],
+                },
+            },
+            {
+                "type": "Feature",
+                "properties": None,
+                "geometry": {"type": "Point", "coordinates": [-81.5190, 41.0814]},
+            },
+        ],
+    }
+    parsed = parse_uploaded_file(json.dumps(fc).encode("utf-8"), "sites.geojson")
+    assert parsed.error is None
+    assert parsed.file_format == "geojson"
+    assert parsed.total_rows == 3
+    assert len(parsed.df) == 2
+    assert len(parsed.pre_parse_issues) == 1
+    assert parsed.pre_parse_issues[0]["row_number"] == 2
+    assert "Polygon" in parsed.pre_parse_issues[0]["reason"]
+
+    mapping = detect_column_mapping(
+        list(parsed.df.columns),
+        preferred_lat=parsed.preferred_lat_col,
+        preferred_lon=parsed.preferred_lon_col,
+    )
+    assert mapping["site_name"] == "title"
+    result = validate_custom_sites(parsed, mapping["site_name"], mapping["lat"], mapping["lon"])
+    assert result.valid_count == 2
+    assert result.skipped_count == 1
+    assert list(result.valid_df["site_name"]) == ["Columbus Hub", "Custom Site 3"]
+
+    # Standalone Point geometry
+    single_point = {"type": "Point", "coordinates": [-79.9840, 40.4515]}
+    parsed_pt = parse_uploaded_file(json.dumps(single_point).encode("utf-8"), "single.geojson")
+    assert parsed_pt.error is None
+    assert len(parsed_pt.df) == 1
+    pt_map = detect_column_mapping(
+        list(parsed_pt.df.columns),
+        preferred_lat=parsed_pt.preferred_lat_col,
+        preferred_lon=parsed_pt.preferred_lon_col,
+    )
+    assert pt_map["site_name"] == AUTO_GENERATE_SITE_NAME
+    pt_res = validate_custom_sites(parsed_pt, pt_map["site_name"], pt_map["lat"], pt_map["lon"])
+    assert pt_res.valid_count == 1
+    assert pt_res.valid_df.iloc[0]["site_name"] == "Custom Site 1"
+
+
+# ---------------------------------------------------------
+# 2. Row Validation, Swapped Coords, CONUS Bounds & 5k Cap
+# ---------------------------------------------------------
+def test_validate_flags_blank_swapped_nonfinite_and_out_of_conus_while_preserving_valid() -> None:
+    csv_text = "\n".join(
+        [
+            "location_id,latitude,lng",
+            "Columbus Retail Plaza,39.9612,-82.9988",  # row 2: valid
+            "Blank Lat,, -81.5190",  # row 3: missing lat
+            "Swapped Coords,-82.9988,39.9612",  # row 4: swapped lat/lon
+            "Outside CONUS London,51.5074,-0.1278",  # row 5: outside CONUS
+            "Non Numeric,abc,-80.0",  # row 6: non-numeric
+            "Infinite Coord,inf,-80.0",  # row 7: non-finite
+            "Akron West Crossing,41.0814,-81.5190",  # row 8: valid
+            ",40.4515,-79.9840",  # row 9: valid with blank name -> auto-named
+        ]
+    )
+    parsed = parse_uploaded_file(csv_text.encode("utf-8"), "mixed.csv")
+    mapping = detect_column_mapping(list(parsed.df.columns))
+    assert mapping == {"site_name": "location_id", "lat": "latitude", "lon": "lng"}
+
+    result = validate_custom_sites(parsed, mapping["site_name"], mapping["lat"], mapping["lon"])
+    assert result.valid_count == 3
+    assert result.skipped_count == 5
+    assert list(result.valid_df["site_name"]) == [
+        "Columbus Retail Plaza",
+        "Akron West Crossing",
+        "Custom Site 9",
+    ]
+
+    issues_by_row = {
+        int(row["row_number"]): row["reason"] for row in result.issues_df.to_dict(orient="records")
+    }
+    assert set(issues_by_row.keys()) == {3, 4, 5, 6, 7}
+    assert "Missing latitude" in issues_by_row[3]
+    assert "swapped" in issues_by_row[4].lower()
+    assert "continental U.S." in issues_by_row[5]
+    assert "Non-numeric" in issues_by_row[6]
+    assert "Non-numeric" in issues_by_row[7]
+
+    # Exportable CSV error report
+    report_bytes = export_validation_issues_csv(result.issues_df)
+    report_df = pd.read_csv(io.BytesIO(report_bytes))
+    assert len(report_df) == 5
+    assert "Row Number" in report_df.columns
+    assert "Validation Issue" in report_df.columns
+
+
+def test_validate_enforces_5000_site_cap() -> None:
+    rows = ["site_name,lat,lon"] + [
+        f"Site {i},{39.5 + (i % 100) * 0.01:.4f},{-83.5 + (i // 100) * 0.01:.4f}"
+        for i in range(MAX_CUSTOM_UPLOAD_SITES + 25)
+    ]
+    parsed = parse_uploaded_file("\n".join(rows).encode("utf-8"), "large.csv")
+    result = validate_custom_sites(parsed, "site_name", "lat", "lon")
+    assert result.valid_count == MAX_CUSTOM_UPLOAD_SITES
+    assert result.capped_count == 25
+    assert any("5,000-site cap" in w for w in result.warnings)
+
+
+def test_validate_same_lat_lon_column_warns_cleanly() -> None:
+    parsed = parse_uploaded_file(SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"), "sample.csv")
+    result = validate_custom_sites(parsed, "site_name", "lat", "lat")
+    assert result.valid_count == 0
+    assert any("same column" in w.lower() for w in result.warnings)
+
+
+def test_buffered_bounding_polygon_single_and_multi_point() -> None:
+    single = pd.DataFrame([{"site_name": "Solo", "lat": 40.4515, "lon": -79.9840}])
+    poly_single = build_buffered_bounding_polygon(single)
+    assert poly_single is not None
+    assert poly_single.is_valid
+    assert poly_single.area > 0
+    minx, miny, maxx, maxy = poly_single.bounds
+    assert minx < -79.9840 < maxx
+    assert miny < 40.4515 < maxy
+    assert minx >= CONUS_BOUNDS[0] and maxx <= CONUS_BOUNDS[2]
+    assert miny >= CONUS_BOUNDS[1] and maxy <= CONUS_BOUNDS[3]
+
+    assert (
+        build_buffered_bounding_polygon(pd.DataFrame(columns=["site_name", "lat", "lon"])) is None
+    )
+
+
+def test_upload_fingerprint_changes_with_content() -> None:
+    fp1 = compute_upload_fingerprint(b"a,b\n1,2\n", "one.csv")
+    fp2 = compute_upload_fingerprint(b"a,b\n3,4\n", "one.csv")
+    assert fp1 != fp2
+
+
+# ---------------------------------------------------------
+# 3. PostGIS Parameterized CTE Query & SQL Injection Safety
+# ---------------------------------------------------------
+def test_build_custom_sites_query_contract_and_read_only_guardrails() -> None:
+    sql_with_tracts = build_custom_sites_query(
+        include_tracts=True,
+        charger_columns={"station_name", "ports", "ev_network", "geom"},
+    )
+    assert "WITH uploaded_points AS" in sql_with_tracts
+    assert "jsonb_to_recordset(%s::jsonb)" in sql_with_tracts
+    assert "ST_SetSRID(ST_MakePoint(p.lon, p.lat), 4326)" in sql_with_tracts
+    assert "LIMIT %s" in sql_with_tracts
+    assert "FROM ev_chargers e_sub" in sql_with_tracts
+    assert "FROM transmission_lines t_sub" in sql_with_tracts
+    assert "LEFT JOIN LATERAL" in sql_with_tracts
+    assert "FROM census_tracts_eligibility t_elig" in sql_with_tracts
+    assert "ST_Intersects(c.geom, t_elig.geom)" in sql_with_tracts
+    assert "e_sub.ports AS nearest_charger_ports" in sql_with_tracts
+    assert "e_sub.ev_network AS nearest_charger_network" in sql_with_tracts
+
+    # Must never read from or mutate fuel_stations or perform DML
+    upper_sql = sql_with_tracts.upper()
+    assert "FUEL_STATIONS" not in upper_sql
+    for dml_kw in ("INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "TRUNCATE "):
+        assert dml_kw not in upper_sql
+
+    # Fallback without tracts table
+    sql_no_tracts = build_custom_sites_query(include_tracts=False, charger_columns=set())
+    assert "census_tracts_eligibility" not in sql_no_tracts
+    assert "NULL::text AS tract_geoid" in sql_no_tracts
+
+
+def test_serialize_custom_points_payload_handles_sql_injection_strings() -> None:
+    malicious_df = pd.DataFrame(
+        [
+            {
+                "site_name": "'; DROP TABLE fuel_stations; --",
+                "lat": 39.9612,
+                "lon": -82.9988,
+            }
+        ]
+    )
+    payload_str = serialize_custom_points_payload(malicious_df)
+    decoded = json.loads(payload_str)
+    assert len(decoded) == 1
+    assert decoded[0]["site_name"] == "'; DROP TABLE fuel_stations; --"
+    assert decoded[0]["lat"] == 39.9612
+    assert decoded[0]["lon"] == -82.9988
+
+
+# ---------------------------------------------------------
+# 4. Downstream Enrichment, Shortlist Ranking & Exports
+# ---------------------------------------------------------
+def test_custom_sites_pipeline_integrates_with_enrichment_scoring_and_exports() -> None:
+    postgis_enriched = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Retail Plaza",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "nearest_charger_ports": 8,
+                "nearest_charger_network": "Tesla",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 14.2,
+                "trans_dist_miles": 1.1,
+                "tract_geoid": "39049003700",
+                "is_j40_dac": True,
+                "j40_basis": "CEJST v1.0 DAC (Energy)",
+                "is_30c_eligible": True,
+                "section_30c_basis": "Low-Income Community (NMTC)",
+                "dataset_vintage": "CEJST v1.0",
+            },
+            {
+                "site_name": "Toledo Industrial Park",
+                "source_lon": -83.5379,
+                "source_lat": 41.6528,
+                "nearest_charger": "Toledo Plaza DCFC",
+                "nearest_charger_ports": 4,
+                "nearest_charger_network": "Electrify America",
+                "target_lon": -83.5100,
+                "target_lat": 41.6600,
+                "dist_miles": 3.5,
+                "trans_dist_miles": 2.8,
+                "tract_geoid": "39095000100",
+                "is_j40_dac": False,
+                "j40_basis": "Not Designated (CEJST v1.0)",
+                "is_30c_eligible": False,
+                "section_30c_basis": "Ineligible (Urban, Non-LIC)",
+                "dataset_vintage": "CEJST v1.0",
+            },
+        ]
+    )
+
+    fake_load_fetcher = lambda _code: (68.4, True, "EIA-930 PJM (2026-12-29T18)")  # noqa: E731
+    enriched, iso_loads, _metric_label, metric_val, tract_warnings = ngs.enrich_candidate_sites(
+        df=postgis_enriched,
+        is_stress_mode=False,
+        j40_filter=False,
+        tract_table_available=True,
+        load_fetcher=fake_load_fetcher,
+    )
+    assert tract_warnings == []
+    assert len(enriched) == 2
+    assert metric_val == 2
+    assert "PJM" in iso_loads
+
+    ranked = compute_suitability_scores(enriched, DEFAULT_WEIGHTS)
+    assert list(ranked["rank"]) == [1, 2]
+    assert ranked.iloc[0]["site_title"] == "Columbus Retail Plaza"
+    assert ranked.iloc[0]["suitability_score"] > ranked.iloc[1]["suitability_score"]
+
+    csv_bytes = export_shortlist_csv(ranked)
+    assert b"Columbus Retail Plaza" in csv_bytes
+    assert b"Suitability Score (0-100)" in csv_bytes
+
+    geojson_bytes = export_shortlist_geojson(ranked)
+    fc = json.loads(geojson_bytes.decode("utf-8"))
+    assert fc["type"] == "FeatureCollection"
+    assert len(fc["features"]) == 2
+    assert fc["features"][0]["properties"]["site_title"] == "Columbus Retail Plaza"
+
+
+# ---------------------------------------------------------
+# 5. End-to-End Streamlit AppTest for Upload Custom Sites
+# ---------------------------------------------------------
+def test_fetch_custom_sites_dataset_uses_parameterized_query_and_merges_target_hubs() -> None:
+    captured_calls: list[tuple[str, tuple]] = []
+
+    custom_rows = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Retail Plaza",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "nearest_charger_ports": 8,
+                "nearest_charger_network": "Tesla",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 14.2,
+                "trans_dist_miles": 1.1,
+                "tract_geoid": "39049003700",
+                "is_j40_dac": True,
+                "j40_basis": "CEJST v1.0 DAC",
+                "is_30c_eligible": True,
+                "section_30c_basis": "LIC",
+                "dataset_vintage": "CEJST v1.0",
+            }
+        ]
+    )
+    nearby_chargers = pd.DataFrame(
+        [
+            {
+                "station_name": "Nearby Regional Hub",
+                "ports": 6,
+                "ev_network": "EVgo",
+                "lon": -83.0200,
+                "lat": 39.9500,
+            }
+        ]
+    )
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self.description: list[tuple[str]] | None = None
+            self._rows: list[tuple] = []
+
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str, params=None) -> None:
+            if "information_schema.columns" in sql:
+                self.description = [("column_name",)]
+                self._rows = [("station_name",), ("ports",), ("ev_network",)]
+                return
+            captured_calls.append((sql, params))
+            if "jsonb_to_recordset" in sql:
+                self.description = [(col,) for col in custom_rows.columns]
+                self._rows = [tuple(row) for row in custom_rows.itertuples(index=False, name=None)]
+            else:
+                self.description = [(col,) for col in nearby_chargers.columns]
+                self._rows = [
+                    tuple(row) for row in nearby_chargers.itertuples(index=False, name=None)
+                ]
+
+        def fetchall(self) -> list[tuple]:
+            return list(self._rows)
+
+    class _FakeConn:
+        closed = 0
+        autocommit = True
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+        def rollback(self) -> None:
+            return None
+
+    class _FakePool:
+        maxconn = 4
+
+        def getconn(self) -> _FakeConn:
+            return _FakeConn()
+
+        def putconn(self, conn: _FakeConn, close: bool = False) -> None:
+            return None
+
+    points_json = serialize_custom_points_payload(
+        pd.DataFrame([{"site_name": "Columbus Retail Plaza", "lat": 39.9612, "lon": -82.9988}])
+    )
+    poly_json = json.dumps(
+        build_buffered_bounding_polygon(
+            pd.DataFrame([{"site_name": "Columbus Retail Plaza", "lat": 39.9612, "lon": -82.9988}])
+        ).__geo_interface__
+    )
+
+    with patch.object(ngs, "get_db_pool", return_value=_FakePool()):
+        df, chargers_df, tract_ok, trunc = ngs.fetch_custom_sites_dataset(points_json, poly_json)
+
+    assert tract_ok is True
+    assert trunc == []
+    assert len(df) == 1
+    assert len(chargers_df) == 2  # nearby hub + merged nearest target charger
+    custom_calls = [
+        (sql, params) for sql, params in captured_calls if "jsonb_to_recordset(%s::jsonb)" in sql
+    ]
+    assert len(custom_calls) == 1
+    first_sql, first_params = custom_calls[0]
+    assert "fuel_stations" not in first_sql.lower()
+    assert first_params == (points_json, MAX_CUSTOM_UPLOAD_SITES)
+
+
+def test_app_selection_mode_includes_upload_custom_sites_and_shows_prompt() -> None:
+    app_path = str(REPO_ROOT / "national_grid_simulator.py")
+    at = AppTest.from_file(app_path, default_timeout=30)
+    at.secrets["DATABASE_URL"] = "postgresql://mock"
+    at.secrets["EIA_API_KEY"] = "mock"
+
+    with (
+        patch.object(
+            ngs, "fetch_iso_full_dataset", return_value=(pd.DataFrame(), pd.DataFrame(), True, [])
+        ),
+        patch.object(ngs, "fetch_transmission_lines", return_value=(pd.DataFrame(), [])),
+        patch.object(ngs, "fetch_real_time_grid_load", return_value=(68.4, True, "EIA-930 PJM")),
+    ):
+        at.run()
+        assert not at.exception
+
+        mode_radio = next(r for r in at.sidebar.radio if r.label == "Selection Mode")
+        assert CONTROL_UPLOAD_CUSTOM_SITES in mode_radio.options
+
+        mode_radio.set_value(CONTROL_UPLOAD_CUSTOM_SITES).run()
+        assert not at.exception
+        assert any("Upload a CSV or GeoJSON file" in info.value for info in at.info)
