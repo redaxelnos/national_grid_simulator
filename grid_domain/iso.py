@@ -265,15 +265,21 @@ _ALL_MAX_Y = max(entry[3] for entry in _ISO_ENTRIES)
 
 
 def _to_float_or_nan(value: Any) -> float:
-    """Convert a single coordinate value to float, returning NaN on non-numeric inputs."""
+    """Convert a single value to float, returning NaN on missing or non-numeric inputs."""
+    if value is None:
+        return math.nan
     try:
         return float(value)
     except (TypeError, ValueError):
         return math.nan
 
 
-def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
-    """Convert an iterable of coordinates into a 1D float64 array without raising on bad entries."""
+def _coerce_float_array(
+    values: Iterable[Any],
+    *,
+    error_message: str = "Input sequences must be one-dimensional.",
+) -> np.ndarray:
+    """Convert an iterable of values into a 1D float64 array without raising on bad entries."""
     seq = (
         values
         if isinstance(values, (np.ndarray, list, tuple)) or hasattr(values, "__array__")
@@ -284,8 +290,16 @@ def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
     except (TypeError, ValueError):
         arr = np.fromiter((_to_float_or_nan(v) for v in seq), dtype=np.float64)
     if arr.ndim != 1:
-        raise ValueError("Coordinate sequences must be one-dimensional.")
+        raise ValueError(error_message)
     return arr
+
+
+def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
+    """Convert an iterable of coordinates into a 1D float64 array without raising on bad entries."""
+    return _coerce_float_array(
+        values,
+        error_message="Coordinate sequences must be one-dimensional.",
+    )
 
 
 def is_unmapped_iso(iso_code: str | None) -> bool:

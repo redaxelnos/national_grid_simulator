@@ -824,9 +824,14 @@ LIMIT %s;
 """
 
 
-def _build_chargers_query(charger_columns: set[str]) -> str:
+def _charger_column_flags(charger_columns: set[str] | None) -> tuple[bool, bool]:
     has_ports = (not charger_columns) or ("ports" in charger_columns)
-    has_network = "ev_network" in charger_columns
+    has_network = bool(charger_columns and "ev_network" in charger_columns)
+    return has_ports, has_network
+
+
+def _build_chargers_query(charger_columns: set[str]) -> str:
+    has_ports, has_network = _charger_column_flags(charger_columns)
     ports_expr = "ev_chargers.ports" if has_ports else "NULL::integer AS ports"
     network_expr = "ev_chargers.ev_network" if has_network else "NULL::text AS ev_network"
     return f"""
@@ -846,8 +851,7 @@ def _build_chargers_query(charger_columns: set[str]) -> str:
 
 
 def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
-    has_ports = (not charger_columns) or ("ports" in charger_columns)
-    has_network = "ev_network" in charger_columns
+    has_ports, has_network = _charger_column_flags(charger_columns)
     return DEFAULT_CANDIDATES_QUERY.format(
         sub_ports_col="e.nearest_charger_ports",
         sub_network_col="e.nearest_charger_network",
@@ -942,128 +946,188 @@ def _get_read_sql_connectable(fallback_conn: Any):
         yield fallback_conn
 
 
+def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            return operation()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            logger.warning(
+                "PostGIS %s query connection error on attempt %s; reconnecting.",
+                query_label,
+                attempt + 1,
+            )
+            reset_db_connection()
+    assert last_exc is not None
+    raise last_exc
+
+
+def _read_sql_with_tract_fallback(
+    sa_conn: Any,
+    primary_sql: str,
+    primary_params: tuple[Any, ...],
+    fallback_sql_builder: Callable[[], str],
+    fallback_params: tuple[Any, ...],
+) -> tuple[pd.DataFrame, bool]:
+    try:
+        df = pd.read_sql(primary_sql, sa_conn, params=primary_params)
+        return df, True
+    except Exception as tract_err:
+        if "census_tracts_eligibility" in str(tract_err).lower():
+            sa_conn.rollback()
+            fallback_sql = fallback_sql_builder()
+            df = pd.read_sql(fallback_sql, sa_conn, params=fallback_params)
+            return df, False
+        raise
+
+
+def _fetch_capped_chargers(
+    sa_conn: Any,
+    chargers_sql: str,
+    polygon_geojson: str,
+    charger_cap: int,
+    truncated: list[str],
+) -> pd.DataFrame:
+    chargers_df = pd.read_sql(
+        chargers_sql,
+        sa_conn,
+        params=(polygon_geojson, charger_cap + 1),
+    )
+    if len(chargers_df) > charger_cap:
+        truncated.append(f"EV chargers (capped at {charger_cap:,})")
+        chargers_df = chargers_df.iloc[:charger_cap].copy()
+    return chargers_df
+
+
+def _merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or not {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
+        return chargers_df
+
+    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+    if "nearest_charger_ports" in df.columns:
+        target_cols.append("nearest_charger_ports")
+    if "nearest_charger_network" in df.columns:
+        target_cols.append("nearest_charger_network")
+    target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
+    target_chargers = target_chargers.rename(
+        columns={
+            "nearest_charger": "station_name",
+            "nearest_charger_ports": "ports",
+            "nearest_charger_network": "ev_network",
+            "target_lon": "lon",
+            "target_lat": "lat",
+        }
+    )
+    if "ports" not in target_chargers.columns:
+        target_chargers["ports"] = None
+    if "ev_network" not in target_chargers.columns:
+        target_chargers["ev_network"] = None
+    return pd.concat(
+        [
+            chargers_df,
+            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
+        ],
+        ignore_index=True,
+    ).drop_duplicates(subset=["lon", "lat"], keep="first")
+
+
+def _resolve_dataset_isos(df: pd.DataFrame, chargers_df: pd.DataFrame) -> None:
+    if (
+        not df.empty
+        and not {"site_iso_code", "site_iso_name"}.issubset(df.columns)
+        and {"source_lon", "source_lat"}.issubset(df.columns)
+    ):
+        resolved_cand_isos = resolve_site_isos(df["source_lon"], df["source_lat"])
+        df["site_iso_code"] = [code for code, _ in resolved_cand_isos]
+        df["site_iso_name"] = [name for _, name in resolved_cand_isos]
+
+    if (
+        not chargers_df.empty
+        and not {"site_iso_code", "site_iso_name"}.issubset(chargers_df.columns)
+        and {"lon", "lat"}.issubset(chargers_df.columns)
+    ):
+        resolved_chg_isos = resolve_site_isos(chargers_df["lon"], chargers_df["lat"])
+        chargers_df["site_iso_code"] = [code for code, _ in resolved_chg_isos]
+        chargers_df["site_iso_name"] = [name for _, name in resolved_chg_isos]
+
+
+def _load_spatial_dataset(
+    *,
+    query_label: str,
+    polygon_geojson: str,
+    charger_cap: int,
+    load_candidates: Callable[[Any, set[str], list[str]], tuple[pd.DataFrame, bool]],
+    pre_resolve_isos: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+        with get_db_connection() as conn:
+            truncated: list[str] = []
+            charger_cols = get_ev_chargers_columns(conn)
+            chargers_sql = _build_chargers_query(charger_cols)
+
+            with _get_read_sql_connectable(conn) as sa_conn:
+                df, tract_table_available = load_candidates(sa_conn, charger_cols, truncated)
+                chargers_df = _fetch_capped_chargers(
+                    sa_conn,
+                    chargers_sql,
+                    polygon_geojson,
+                    charger_cap,
+                    truncated,
+                )
+
+            chargers_df = _merge_target_chargers(df, chargers_df)
+            if pre_resolve_isos:
+                _resolve_dataset_isos(df, chargers_df)
+
+            return df, chargers_df, tract_table_available, truncated
+
+    return _run_with_db_reconnect(query_label, _execute)
+
+
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_iso_full_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        try:
-            with get_db_connection() as conn:
-                truncated: list[str] = []
-                charger_cols = get_ev_chargers_columns(conn)
-                chargers_sql = _build_chargers_query(charger_cols)
-                tract_table_available = False
-
-                with _get_read_sql_connectable(conn) as sa_conn:
-                    df: pd.DataFrame
-                    if callable(build_candidates_query):
-                        try:
-                            tract_sql = (
-                                build_candidates_query(include_tracts=True).strip().rstrip(";")
-                            )
-                            if tract_sql.count("%s") == 1:
-                                bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                                df = pd.read_sql(
-                                    bounded_sql,
-                                    sa_conn,
-                                    params=(polygon_geojson, candidate_cap + 1),
-                                )
-                            else:
-                                df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
-                            tract_table_available = True
-                        except Exception as tract_err:
-                            if "census_tracts_eligibility" in str(tract_err).lower():
-                                sa_conn.rollback()
-                                fallback_sql = _build_fallback_candidates_query(charger_cols)
-                                df = pd.read_sql(
-                                    fallback_sql,
-                                    sa_conn,
-                                    params=(polygon_geojson, candidate_cap + 1),
-                                )
-                                tract_table_available = False
-                            else:
-                                raise
-                    else:
-                        fallback_sql = _build_fallback_candidates_query(charger_cols)
-                        df = pd.read_sql(
-                            fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1)
-                        )
-
-                    if len(df) > candidate_cap:
-                        truncated.append(f"candidate sites (capped at {candidate_cap:,})")
-                        df = df.iloc[:candidate_cap].copy()
-
-                    chargers_df = pd.read_sql(
-                        chargers_sql,
-                        sa_conn,
-                        params=(polygon_geojson, charger_cap + 1),
-                    )
-                    if len(chargers_df) > charger_cap:
-                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
-                        chargers_df = chargers_df.iloc[:charger_cap].copy()
-
-                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(
-                    df.columns
-                ):
-                    target_cols = ["nearest_charger", "target_lon", "target_lat"]
-                    if "nearest_charger_ports" in df.columns:
-                        target_cols.append("nearest_charger_ports")
-                    if "nearest_charger_network" in df.columns:
-                        target_cols.append("nearest_charger_network")
-                    target_chargers = (
-                        df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
-                    )
-                    target_chargers = target_chargers.rename(
-                        columns={
-                            "nearest_charger": "station_name",
-                            "nearest_charger_ports": "ports",
-                            "nearest_charger_network": "ev_network",
-                            "target_lon": "lon",
-                            "target_lat": "lat",
-                        }
-                    )
-                    if "ports" not in target_chargers.columns:
-                        target_chargers["ports"] = None
-                    if "ev_network" not in target_chargers.columns:
-                        target_chargers["ev_network"] = None
-                    chargers_df = pd.concat(
-                        [
-                            chargers_df,
-                            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
-                        ],
-                        ignore_index=True,
-                    ).drop_duplicates(subset=["lon", "lat"], keep="first")
-
-                if (
-                    not df.empty
-                    and not {"site_iso_code", "site_iso_name"}.issubset(df.columns)
-                    and {"source_lon", "source_lat"}.issubset(df.columns)
-                ):
-                    resolved_cand_isos = resolve_site_isos(df["source_lon"], df["source_lat"])
-                    df["site_iso_code"] = [code for code, _ in resolved_cand_isos]
-                    df["site_iso_name"] = [name for _, name in resolved_cand_isos]
-
-                if (
-                    not chargers_df.empty
-                    and not {"site_iso_code", "site_iso_name"}.issubset(chargers_df.columns)
-                    and {"lon", "lat"}.issubset(chargers_df.columns)
-                ):
-                    resolved_chg_isos = resolve_site_isos(chargers_df["lon"], chargers_df["lat"])
-                    chargers_df["site_iso_code"] = [code for code, _ in resolved_chg_isos]
-                    chargers_df["site_iso_name"] = [name for _, name in resolved_chg_isos]
-
-                return df, chargers_df, tract_table_available, truncated
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
-            last_exc = exc
-            logger.warning(
-                "PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1
+    def _load_candidates(
+        sa_conn: Any,
+        charger_cols: set[str],
+        truncated: list[str],
+    ) -> tuple[pd.DataFrame, bool]:
+        if callable(build_candidates_query):
+            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+            if tract_sql.count("%s") == 1:
+                primary_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
+                primary_params: tuple[Any, ...] = (polygon_geojson, candidate_cap + 1)
+            else:
+                primary_sql = tract_sql
+                primary_params = (polygon_geojson,)
+            df, tract_table_available = _read_sql_with_tract_fallback(
+                sa_conn,
+                primary_sql,
+                primary_params,
+                lambda: _build_fallback_candidates_query(charger_cols),
+                (polygon_geojson, candidate_cap + 1),
             )
-            reset_db_connection()
-    assert last_exc is not None
-    raise last_exc
+        else:
+            fallback_sql = _build_fallback_candidates_query(charger_cols)
+            df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
+            tract_table_available = False
+
+        if len(df) > candidate_cap:
+            truncated.append(f"candidate sites (capped at {candidate_cap:,})")
+            df = df.iloc[:candidate_cap].copy()
+        return df, tract_table_available
+
+    return _load_spatial_dataset(
+        query_label="site",
+        polygon_geojson=polygon_geojson,
+        charger_cap=charger_cap,
+        load_candidates=_load_candidates,
+        pre_resolve_isos=True,
+    )
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
@@ -1074,100 +1138,37 @@ def fetch_custom_sites_dataset(
     charger_cap: int = MAX_CHARGER_ROWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
     """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
-    last_exc: Exception | None = None
     safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
-    for attempt in range(2):
-        try:
-            engine = get_sqlalchemy_engine()
-            with get_db_connection() as conn:
-                truncated: list[str] = []
-                charger_cols = get_ev_chargers_columns(conn)
-                chargers_sql = _build_chargers_query(charger_cols)
-                tract_table_available = False
 
-                with engine.connect() as sa_conn:
-                    df: pd.DataFrame
-                    if callable(build_custom_sites_query):
-                        try:
-                            custom_sql = build_custom_sites_query(
-                                include_tracts=True,
-                                charger_columns=charger_cols,
-                            )
-                            df = pd.read_sql(
-                                custom_sql,
-                                sa_conn,
-                                params=(points_json, safe_candidate_cap),
-                            )
-                            tract_table_available = True
-                        except Exception as tract_err:
-                            if "census_tracts_eligibility" in str(tract_err).lower():
-                                sa_conn.rollback()
-                                fallback_sql = build_custom_sites_query(
-                                    include_tracts=False,
-                                    charger_columns=charger_cols,
-                                )
-                                df = pd.read_sql(
-                                    fallback_sql,
-                                    sa_conn,
-                                    params=(points_json, safe_candidate_cap),
-                                )
-                                tract_table_available = False
-                            else:
-                                raise
-                    else:
-                        raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+    def _load_candidates(
+        sa_conn: Any,
+        charger_cols: set[str],
+        _truncated: list[str],
+    ) -> tuple[pd.DataFrame, bool]:
+        if not callable(build_custom_sites_query):
+            raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+        custom_sql = build_custom_sites_query(
+            include_tracts=True,
+            charger_columns=charger_cols,
+        )
+        return _read_sql_with_tract_fallback(
+            sa_conn,
+            custom_sql,
+            (points_json, safe_candidate_cap),
+            lambda: build_custom_sites_query(
+                include_tracts=False,
+                charger_columns=charger_cols,
+            ),
+            (points_json, safe_candidate_cap),
+        )
 
-                    chargers_df = pd.read_sql(
-                        chargers_sql,
-                        sa_conn,
-                        params=(polygon_geojson, charger_cap + 1),
-                    )
-                    if len(chargers_df) > charger_cap:
-                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
-                        chargers_df = chargers_df.iloc[:charger_cap].copy()
-
-                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(
-                    df.columns
-                ):
-                    target_cols = ["nearest_charger", "target_lon", "target_lat"]
-                    if "nearest_charger_ports" in df.columns:
-                        target_cols.append("nearest_charger_ports")
-                    if "nearest_charger_network" in df.columns:
-                        target_cols.append("nearest_charger_network")
-                    target_chargers = (
-                        df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
-                    )
-                    target_chargers = target_chargers.rename(
-                        columns={
-                            "nearest_charger": "station_name",
-                            "nearest_charger_ports": "ports",
-                            "nearest_charger_network": "ev_network",
-                            "target_lon": "lon",
-                            "target_lat": "lat",
-                        }
-                    )
-                    if "ports" not in target_chargers.columns:
-                        target_chargers["ports"] = None
-                    if "ev_network" not in target_chargers.columns:
-                        target_chargers["ev_network"] = None
-                    chargers_df = pd.concat(
-                        [
-                            chargers_df,
-                            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
-                        ],
-                        ignore_index=True,
-                    ).drop_duplicates(subset=["lon", "lat"], keep="first")
-
-                return df, chargers_df, tract_table_available, truncated
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
-            last_exc = exc
-            logger.warning(
-                "PostGIS custom-site query connection error on attempt %s; reconnecting.",
-                attempt + 1,
-            )
-            reset_db_connection()
-    assert last_exc is not None
-    raise last_exc
+    return _load_spatial_dataset(
+        query_label="custom-site",
+        polygon_geojson=polygon_geojson,
+        charger_cap=charger_cap,
+        load_candidates=_load_candidates,
+        pre_resolve_isos=False,
+    )
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
@@ -1176,31 +1177,23 @@ def fetch_transmission_lines(
     transmission_cap: int = MAX_TRANSMISSION_ROWS,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
 ) -> tuple[pd.DataFrame, list[str]]:
-    last_exc: Exception | None = None
     tolerance = max(0.0, float(simplify_tolerance))
-    for attempt in range(2):
-        try:
-            with get_db_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        TRANSMISSION_QUERY,
-                        (polygon_geojson, tolerance, transmission_cap + 1),
-                    )
-                    rows = cur.fetchall()
-            truncated: list[str] = []
-            if len(rows) > transmission_cap:
-                truncated.append(f"transmission lines (capped at {transmission_cap:,})")
-                rows = rows[:transmission_cap]
-            return extract_transmission_paths(rows), truncated
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
-            last_exc = exc
-            logger.warning(
-                "PostGIS transmission query connection error on attempt %s; reconnecting.",
-                attempt + 1,
-            )
-            reset_db_connection()
-    assert last_exc is not None
-    raise last_exc
+
+    def _execute() -> tuple[pd.DataFrame, list[str]]:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    TRANSMISSION_QUERY,
+                    (polygon_geojson, tolerance, transmission_cap + 1),
+                )
+                rows = cur.fetchall()
+        truncated: list[str] = []
+        if len(rows) > transmission_cap:
+            truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+            rows = rows[:transmission_cap]
+        return extract_transmission_paths(rows), truncated
+
+    return _run_with_db_reconnect("transmission", _execute)
 
 
 # ---------------------------------------------------------
