@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -490,6 +491,61 @@ def _append_guarded_arc_layer(
     lod_notes["arcs_rendered"] = len(arc_layer_df)
 
 
+def _append_pinned_sites_highlight_layer(
+    layers: list[pdk.Layer],
+    pinned_sites: Sequence[Mapping[str, Any]] | None,
+    lod_notes: dict[str, Any],
+) -> None:
+    """Append a distinct high-contrast ring overlay for all pinned comparison finalists."""
+    if not pinned_sites:
+        return
+
+    rows: list[dict[str, Any]] = []
+    for idx, site in enumerate(pinned_sites, start=1):
+        raw_lat = site.get("source_lat", site.get("lat"))
+        raw_lon = site.get("source_lon", site.get("lon"))
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            continue
+        rows.append(
+            {
+                "source_lon": lon,
+                "source_lat": lat,
+                "site_title": str(site.get("site_title", f"Finalist #{idx}")),
+                "pin_order": idx,
+            }
+        )
+
+    if not rows:
+        return
+
+    pinned_df = pd.DataFrame(rows)
+    layers.append(
+        pdk.Layer(
+            "ScatterplotLayer",
+            id="pinned_comparison_sites",
+            data=pinned_df,
+            get_position=["source_lon", "source_lat"],
+            filled=False,
+            stroked=True,
+            get_line_color=[0, 255, 136, 255],
+            get_line_width=3.5,
+            line_width_units="pixels",
+            radius_units="meters",
+            get_radius=450,
+            radius_min_pixels=11,
+            radius_max_pixels=22,
+            pickable=False,
+            auto_highlight=False,
+        )
+    )
+    lod_notes["pinned_rendered"] = len(pinned_df)
+
+
 def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -507,6 +563,7 @@ def build_viewport_deck_layers(
     uncapped_all_points: bool = False,
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
+    pinned_sites: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
     lod_notes: dict[str, Any] = {
@@ -515,6 +572,7 @@ def build_viewport_deck_layers(
         "transmission_rendered": 0,
         "arcs_rendered": 0,
         "arcs_sampled": 0,
+        "pinned_rendered": 0,
         "bucketed": False,
         "arcs_guarded": False,
         "halos_guarded": False,
@@ -609,6 +667,7 @@ def build_viewport_deck_layers(
             top_n_arcs=top_n_arcs,
             is_stress_mode=is_stress_mode,
         )
+        _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
         return layers, lod_notes
 
     # Point/Column views (bucketed LOD default or uncapped all points)
@@ -769,6 +828,7 @@ def build_viewport_deck_layers(
             )
         )
 
+    _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
     return layers, lod_notes
 
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import html
+import math
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import pandas as pd
@@ -10,6 +12,20 @@ import streamlit as st
 
 from a11y_helpers import render_accessible_table, render_heading
 from grid_domain import render_site_dossier
+from shortlist_utils import (
+    COMPARISON_BASKET_STATE_KEY,
+    COMPARISON_WARNING_STATE_KEY,
+    MAX_COMPARISON_SITES,
+    basket_to_dataframe,
+    compute_comparison_best_flags,
+    export_shortlist_csv,
+    export_shortlist_geojson,
+    format_coordinates,
+    is_site_pinned,
+    make_site_key,
+    pin_site_to_basket,
+    unpin_site_from_basket,
+)
 from simulator.data_access import (
     HAS_TRACT_LOOKUP,
     _safe_float,
@@ -93,6 +109,244 @@ def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
         )
 
 
+def _extract_selected_table_rows(selection_obj: Any) -> list[int]:
+    """Extract selected row indices from a Streamlit dataframe selection state."""
+    if selection_obj is None:
+        return []
+    selection = (
+        selection_obj.get("selection")
+        if isinstance(selection_obj, Mapping)
+        else getattr(selection_obj, "selection", None)
+    )
+    if not isinstance(selection, Mapping):
+        return []
+    raw_rows = selection.get("rows", [])
+    rows: list[int] = []
+    for item in raw_rows:
+        try:
+            rows.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def _lookup_ranked_site(
+    site: Mapping[str, Any],
+    ranked_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """Enrich a clicked map candidate site with its current ranked_df metrics if available."""
+    base = dict(site)
+    if ranked_df is None or ranked_df.empty:
+        return base
+    target_key = make_site_key(base)
+    for record in ranked_df.to_dict(orient="records"):
+        if make_site_key(record) == target_key:
+            merged = dict(base)
+            merged.update(record)
+            return merged
+    return base
+
+
+def _format_metric_number(value: Any, decimals: int = 1, suffix: str = "") -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if not math.isfinite(num):
+        return "N/A"
+    return f"{num:.{decimals}f}{suffix}"
+
+
+def _build_comparison_card_html(
+    site: Mapping[str, Any],
+    best_flags: Mapping[str, set[str]],
+    fallback_rank: int,
+) -> str:
+    """Build accessible WCAG 2.2 AA HTML for a single pinned finalist comparison card."""
+    site_key = make_site_key(site)
+    raw_rank = site.get("rank")
+    try:
+        rank_label = (
+            f"#{int(raw_rank)}"
+            if raw_rank is not None and pd.notna(raw_rank)
+            else f"#{fallback_rank}"
+        )
+    except (TypeError, ValueError):
+        rank_label = f"#{fallback_rank}"
+
+    site_title = html.escape(str(site.get("site_title", "Unknown Site")))
+    status_text = html.escape(str(site.get("status", "N/A")))
+    j40_text = html.escape(str(site.get("j40_status", "No")))
+    nearest_hub = html.escape(normalize_text_field(site.get("nearest_charger"), "Unknown Charger"))
+    coords_text = html.escape(
+        format_coordinates(
+            site.get("source_lat", site.get("lat")),
+            site.get("source_lon", site.get("lon")),
+        )
+    )
+
+    suitability_str = _format_metric_number(site.get("suitability_score"), decimals=1)
+    dist_str = _format_metric_number(site.get("dist_miles"), decimals=2, suffix=" mi")
+    trans_str = _format_metric_number(site.get("trans_dist_miles"), decimals=2, suffix=" mi")
+    stress_str = _format_metric_number(site.get("real_grid_stress"), decimals=1)
+
+    rows: list[tuple[str, str, bool]] = [
+        (
+            "Suitability Score",
+            suitability_str,
+            site_key in best_flags.get("suitability_score", set()),
+        ),
+        ("Classification", status_text, False),
+        ("EV Desert / Nearest DCFC", dist_str, site_key in best_flags.get("dist_miles", set())),
+        ("Transmission Gap", trans_str, site_key in best_flags.get("trans_dist_miles", set())),
+        ("Grid Stress Index", stress_str, site_key in best_flags.get("real_grid_stress", set())),
+        ("Justice40 DAC", j40_text, site_key in best_flags.get("is_j40_dac", set())),
+        ("Nearest DCFC Hub", nearest_hub, False),
+        ("Coordinates", coords_text, False),
+    ]
+
+    row_html_parts: list[str] = []
+    for label, value, is_best in rows:
+        value_cls = (
+            "comparison-metric-value comparison-metric-best"
+            if is_best
+            else "comparison-metric-value"
+        )
+        best_marker = " ★" if is_best else ""
+        row_html_parts.append(
+            "<div class='comparison-metric-row'>"
+            f"<span class='comparison-metric-label'>{html.escape(label)}</span>"
+            f"<span class='{value_cls}'>{value}{best_marker}</span>"
+            "</div>"
+        )
+
+    return (
+        "<div class='comparison-card' role='region' "
+        f"aria-label='Comparison card for {site_title}'>"
+        "<div class='comparison-card-header'>"
+        f"<span class='comparison-rank-badge'>{html.escape(rank_label)}</span>"
+        f"<span class='comparison-site-title'>{site_title}</span>"
+        "</div>" + "".join(row_html_parts) + "</div>"
+    )
+
+
+def _render_comparison_panel(
+    basket: list[dict[str, Any]],
+    primary_iso_code: str,
+) -> None:
+    """Render the Side-by-Side Site Comparison matrix and curated export toolbar."""
+    st.markdown("---")
+    count = len(basket)
+    basket_df = basket_to_dataframe(basket)
+
+    def _build_cmp_csv_payload() -> bytes:
+        return export_shortlist_csv(basket_df) if not basket_df.empty else b""
+
+    def _build_cmp_geojson_payload() -> bytes:
+        return (
+            export_shortlist_geojson(basket_df)
+            if not basket_df.empty
+            else b'{"type":"FeatureCollection","features":[]}'
+        )
+
+    title_col, csv_col, geo_col, clear_col = st.columns([3.2, 1.3, 1.4, 0.9])
+    with title_col:
+        st.markdown(
+            f"### ⚖️ Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)"
+            f"<span class='comparison-count-pill'>{count} of {MAX_COMPARISON_SITES} finalists pinned</span>",
+            unsafe_allow_html=True,
+        )
+    with csv_col:
+        st.download_button(
+            "⬇️ Export Comparison CSV",
+            data=_build_cmp_csv_payload,
+            file_name=f"site_comparison_{primary_iso_code.lower()}.csv",
+            mime="text/csv",
+            on_click="ignore",
+            disabled=basket_df.empty,
+            width="stretch",
+            type="primary" if not basket_df.empty else "secondary",
+            key="comparison_download_csv",
+        )
+    with geo_col:
+        st.download_button(
+            "🗺️ Export Comparison GeoJSON",
+            data=_build_cmp_geojson_payload,
+            file_name=f"site_comparison_{primary_iso_code.lower()}.geojson",
+            mime="application/geo+json",
+            on_click="ignore",
+            disabled=basket_df.empty,
+            width="stretch",
+            key="comparison_download_geojson",
+        )
+    with clear_col:
+        if st.button(
+            "Clear All",
+            disabled=count == 0,
+            width="stretch",
+            key="comparison_clear_all",
+        ):
+            st.session_state[COMPARISON_BASKET_STATE_KEY] = []
+            st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+            st.rerun()
+
+    warning_msg = st.session_state.get(COMPARISON_WARNING_STATE_KEY)
+    if warning_msg:
+        st.warning(f"⚠️ {warning_msg}")
+
+    if count == 0:
+        st.info(
+            "Pin 2 to 5 candidate sites using **Pin Selected Rows** above or **Pin to Compare** "
+            "in the Site Due Diligence Dossier to compare finalists side by side and export curated packets."
+        )
+        return
+
+    if count == 1:
+        st.caption(
+            "1 finalist pinned - pin at least 1 more site (2-5 finalists) to highlight best-in-row metrics side by side."
+        )
+    else:
+        st.caption(
+            "Best-performing value in each metric row is highlighted in emerald with ★ "
+            "(highest Suitability Score & EV Desert distance, lowest Transmission Gap & Grid Stress, Justice40 DAC eligible)."
+        )
+
+    best_flags = compute_comparison_best_flags(basket)
+    card_cols = st.columns(count)
+    for idx, (col, site) in enumerate(zip(card_cols, basket, strict=True)):
+        site_key = make_site_key(site)
+        s_lat = site.get("source_lat", site.get("lat"))
+        s_lon = site.get("source_lon", site.get("lon"))
+        with col:
+            st.markdown(
+                _build_comparison_card_html(site, best_flags, fallback_rank=idx + 1),
+                unsafe_allow_html=True,
+            )
+            btn_zoom_col, btn_rm_col = st.columns(2)
+            with btn_zoom_col:
+                if st.button(
+                    "🔎 Zoom",
+                    key=f"cmp_zoom_{idx}",
+                    width="stretch",
+                ):
+                    try:
+                        st.session_state["lod_focus_point"] = (float(s_lat), float(s_lon))
+                    except (TypeError, ValueError):
+                        pass
+                    st.rerun()
+            with btn_rm_col:
+                if st.button(
+                    "Remove",
+                    key=f"cmp_remove_{idx}",
+                    width="stretch",
+                ):
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
+                        basket, site_key
+                    )
+                    st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    st.rerun()
+
+
 def render_dossier_section(
     *,
     selected_site: dict[str, Any] | None,
@@ -107,6 +361,7 @@ def render_dossier_section(
     live_lookup_enabled: bool,
     summary_iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]],
+    comparison_basket: list[dict[str, Any]] | None = None,
     st_mod: Any = None,
 ) -> None:
     """Render the Site Due Diligence Dossier and synchronized keyboard selector."""
@@ -118,10 +373,14 @@ def render_dossier_section(
 
     site_catalog, site_labels, site_centers = build_site_catalog(ranked_df, chargers_df)
 
-    if selected_site is None and table_selection and getattr(table_selection, "selection", None):
-        rows = table_selection.selection.get("rows", [])
-        if rows and 0 <= rows[0] < len(ranked_df):
-            selected_site = ranked_df.iloc[rows[0]].to_dict()
+    if selected_site is None:
+        rows = [
+            idx
+            for idx in _extract_selected_table_rows(table_selection)
+            if 0 <= idx < len(ranked_df)
+        ]
+        if rows:
+            selected_site = ranked_df.iloc[rows[-1]].to_dict()
             site_type = "candidate"
 
     pointer_selected_id: str | None = None
@@ -188,6 +447,39 @@ def render_dossier_section(
 
     render_heading("Selected Site Briefing & Financial Model", level=3, visual_level=4)
     render_heading("Interconnection & Credit Summary", level=4, visual_level="compact")
+
+    if selected_site is not None and site_type == "candidate" and comparison_basket is not None:
+        enriched_selected = _lookup_ranked_site(selected_site, ranked_df)
+        active_key = make_site_key(enriched_selected)
+        currently_pinned = is_site_pinned(comparison_basket, enriched_selected)
+        basket_count = len(comparison_basket)
+        toggle_label = (
+            f"📌 Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            if currently_pinned
+            else f"📌 Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+        )
+        pin_toggle_col, _ = s.columns([1.8, 4.2])
+        with pin_toggle_col:
+            if s.button(
+                toggle_label,
+                key="dossier_pin_toggle_btn",
+                width="stretch",
+                type="secondary" if currently_pinned else "primary",
+            ):
+                if currently_pinned:
+                    s.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
+                        comparison_basket, active_key
+                    )
+                    s.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                else:
+                    updated_basket, _status, limit_warning = pin_site_to_basket(
+                        comparison_basket,
+                        enriched_selected,
+                        max_sites=MAX_COMPARISON_SITES,
+                    )
+                    s.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+                    s.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+                s.rerun()
 
     render_site_dossier(
         selected_site=selected_site,

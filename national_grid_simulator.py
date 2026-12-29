@@ -83,9 +83,14 @@ from grid_domain import (
     resolve_site_isos as resolve_site_isos,
 )
 from shortlist_utils import (
+    COMPARISON_BASKET_STATE_KEY,
+    COMPARISON_WARNING_STATE_KEY,
+    MAX_COMPARISON_SITES,
     SHORTLIST_DISPLAY_COLUMNS,
     export_shortlist_csv,
     export_shortlist_geojson,
+    pin_sites_to_basket,
+    sync_basket_with_ranked_df,
 )
 from shortlist_utils import (
     compute_suitability_scores as compute_suitability_scores,
@@ -251,6 +256,9 @@ from simulator import (
     _append_guarded_arc_layer as _append_guarded_arc_layer,
 )
 from simulator import (
+    _append_pinned_sites_highlight_layer as _append_pinned_sites_highlight_layer,
+)
+from simulator import (
     _bucket_points_for_lod as _bucket_points_for_lod,
 )
 from simulator import (
@@ -260,16 +268,25 @@ from simulator import (
     _build_chargers_query as _build_chargers_query,
 )
 from simulator import (
+    _build_comparison_card_html as _build_comparison_card_html,
+)
+from simulator import (
     _build_fallback_candidates_query as _build_fallback_candidates_query,
 )
 from simulator import (
     _determine_location_zoom as _determine_location_zoom,
 )
 from simulator import (
+    _extract_selected_table_rows as _extract_selected_table_rows,
+)
+from simulator import (
     _fetch_eia_cached as _fetch_eia_cached,
 )
 from simulator import (
     _filter_valid_arc_endpoints as _filter_valid_arc_endpoints,
+)
+from simulator import (
+    _format_metric_number as _format_metric_number,
 )
 from simulator import (
     _get_eia_http_session as _get_eia_http_session,
@@ -293,6 +310,9 @@ from simulator import (
     _iso_loads_from_key as _iso_loads_from_key,
 )
 from simulator import (
+    _lookup_ranked_site as _lookup_ranked_site,
+)
+from simulator import (
     _normalize_line_coords as _normalize_line_coords,
 )
 from simulator import (
@@ -300,6 +320,9 @@ from simulator import (
 )
 from simulator import (
     _redact_api_error as _redact_api_error,
+)
+from simulator import (
+    _render_comparison_panel as _render_comparison_panel,
 )
 from simulator import (
     _safe_float as _safe_float,
@@ -425,6 +448,9 @@ def render_app() -> None:
     mount_live_region("national-capex-status", politeness="polite")
 
     st.title("⚡ Nationwide EV Grid Command & Corridor Reach Simulator")
+
+    st.session_state.setdefault(COMPARISON_BASKET_STATE_KEY, [])
+    st.session_state.setdefault(COMPARISON_WARNING_STATE_KEY, None)
 
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls (always rendered)
@@ -656,6 +682,11 @@ def render_app() -> None:
         if not df.empty
         else pd.DataFrame()
     )
+    comparison_basket = sync_basket_with_ranked_df(
+        st.session_state.get(COMPARISON_BASKET_STATE_KEY, []),
+        ranked_df,
+    )
+    st.session_state[COMPARISON_BASKET_STATE_KEY] = comparison_basket
     chargers_df = _enrich_active_chargers_cached(
         chg_dataset_key,
         effective_cand_cap,
@@ -769,6 +800,7 @@ def render_app() -> None:
         uncapped_all_points=sidebar_state.uncapped_all_points,
         force_arcs=sidebar_state.force_arcs,
         focus_point=focus_point,
+        pinned_sites=comparison_basket,
     )
 
     guard_bits: list[str] = []
@@ -835,6 +867,7 @@ def render_app() -> None:
             show_chargers=show_chargers,
             show_transmission=sidebar_state.show_transmission,
             render_mode=effective_render_mode,
+            pinned_count=len(comparison_basket),
         ),
         unsafe_allow_html=True,
     )
@@ -857,7 +890,13 @@ def render_app() -> None:
     # Ranked Candidate Shortlist Table & Exports (Full ISO Store)
     # ---------------------------------------------------------
     st.markdown("---")
-    header_col, csv_col, geojson_col = st.columns([3, 1, 1])
+    pre_selected_rows = [
+        idx
+        for idx in _extract_selected_table_rows(st.session_state.get("national_shortlist_table"))
+        if 0 <= idx < len(ranked_df)
+    ]
+
+    header_col, pin_col, csv_col, geojson_col = st.columns([2.6, 1.2, 1.1, 1.1])
     with header_col:
         render_heading(
             f"Ranked Candidate Shortlist ({len(ranked_df):,} sites)",
@@ -865,6 +904,29 @@ def render_app() -> None:
             visual_level=3,
             emoji="🏆",
         )
+
+    with pin_col:
+        pin_label = (
+            f"📌 Pin Selected Rows ({len(pre_selected_rows)})"
+            if pre_selected_rows
+            else "📌 Pin Selected Rows"
+        )
+        if st.button(
+            pin_label,
+            disabled=ranked_df.empty or not pre_selected_rows,
+            width="stretch",
+            type="primary" if pre_selected_rows else "secondary",
+            key="pin_selected_rows_btn",
+        ):
+            selected_records = [ranked_df.iloc[idx].to_dict() for idx in pre_selected_rows]
+            updated_basket, _counts, limit_warning = pin_sites_to_basket(
+                comparison_basket,
+                selected_records,
+                max_sites=MAX_COMPARISON_SITES,
+            )
+            st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+            st.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+            st.rerun()
 
     def _build_csv_payload() -> bytes:
         return export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
@@ -907,10 +969,15 @@ def render_app() -> None:
             width="stretch",
             hide_index=True,
             on_select="rerun",
-            selection_mode="single-row",
+            selection_mode="multi-row",
             key="national_shortlist_table",
         )
         render_accessible_candidates_table(ranked_df)
+
+    # ---------------------------------------------------------
+    # Side-by-Side Site Comparison Basket & Curated Exports
+    # ---------------------------------------------------------
+    _render_comparison_panel(comparison_basket, primary_iso_code)
 
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
@@ -929,6 +996,7 @@ def render_app() -> None:
         live_lookup_enabled=sidebar_state.live_lookup_enabled,
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
+        comparison_basket=comparison_basket,
         st_mod=st,
     )
 
