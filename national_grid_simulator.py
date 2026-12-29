@@ -210,7 +210,7 @@ STYLE_MAP = {
 PDK_STYLE_MAP = {
     "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
     "Positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-    "Dark Matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+    "Dark Matter": "dark",
 }
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -1311,16 +1311,10 @@ def create_folium_map(
     }
 
     if tile_proxy_url:
-        tile_url = tile_proxy_url.replace("{style}", style_slug)
-        tiles_arg: Any = tile_url
+        tiles_arg: Any = tile_proxy_url.replace("{style}", style_slug)
         attr_arg = "&copy; CARTO"
     else:
-        xyz_map = {
-            "voyager": "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
-            "positron": "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-            "darkmatter": "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-        }
-        tiles_arg = xyz_map.get(style_slug, folium_builtin_tiles["darkmatter"])
+        tiles_arg = folium_builtin_tiles.get(style_slug, "CartoDB dark_matter")
         attr_arg = "&copy; OpenStreetMap contributors &copy; CARTO"
 
     m = folium.Map(
@@ -2040,7 +2034,7 @@ def render_app() -> None:
     }
 
     r = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
+        map_style=PDK_STYLE_MAP.get(basemap_style, "dark"),
         layers=layers,
         initial_view_state=view_state,
         tooltip=tooltip,
