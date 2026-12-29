@@ -179,6 +179,7 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_CANDIDATE_ROWS = 5000
 MAX_CHARGER_ROWS = 5000
 MAX_TRANSMISSION_ROWS = 2500
+MAX_HALO_CHARGERS = 1500
 SPATIAL_CACHE_TTL = 3600
 SPATIAL_CACHE_MAX_ENTRIES = 32
 
@@ -1419,18 +1420,19 @@ def build_pydeck_layers(
         )
 
     if show_chargers and not chargers_df.empty:
-        halo_df = chargers_df.copy()
-        if "color_halo" in halo_df.columns:
-            halo_df["color_halo"] = halo_df["color_halo"].apply(
-                lambda c: [c[0], c[1], c[2], 170] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-            )
         core_df = chargers_df.copy()
         if "color_core" in core_df.columns:
             core_df["color_core"] = core_df["color_core"].apply(
                 lambda c: [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
             )
-        layers.extend(
-            [
+
+        if len(core_df) <= MAX_HALO_CHARGERS:
+            halo_df = chargers_df.copy()
+            if "color_halo" in halo_df.columns:
+                halo_df["color_halo"] = halo_df["color_halo"].apply(
+                    lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
+                )
+            layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
                     id="charger_halo",
@@ -1441,27 +1443,29 @@ def build_pydeck_layers(
                     get_line_color="color_halo",
                     get_line_width=1.5,
                     line_width_units="pixels",
-                    get_radius=8,
-                    radius_units="pixels",
-                    radius_min_pixels=5,
-                    radius_max_pixels=12,
+                    radius_units="meters",
+                    get_radius=350,
+                    radius_min_pixels=4,
+                    radius_max_pixels=6,
                     pickable=False,
-                ),
-                pdk.Layer(
-                    "ScatterplotLayer",
-                    id="charger_core",
-                    data=core_df,
-                    get_position=["lon", "lat"],
-                    filled=True,
-                    get_fill_color="color_core",
-                    get_radius=4,
-                    radius_units="pixels",
-                    radius_min_pixels=2,
-                    radius_max_pixels=7,
-                    pickable=True,
-                    auto_highlight=False,
-                ),
-            ]
+                )
+            )
+
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                id="charger_core",
+                data=core_df,
+                get_position=["lon", "lat"],
+                filled=True,
+                get_fill_color="color_core",
+                radius_units="meters",
+                get_radius=140,
+                radius_min_pixels=2,
+                radius_max_pixels=4,
+                pickable=True,
+                auto_highlight=False,
+            )
         )
 
     return layers
