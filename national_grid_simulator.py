@@ -1848,7 +1848,7 @@ def render_app() -> None:
                 "Search Address, City, or ZIP",
                 placeholder="e.g., Pittsburgh, PA or 15206",
             )
-            search_submitted = st.form_submit_button("🔍 Go to Location", use_container_width=True)
+            search_submitted = st.form_submit_button("🔍 Go to Location", width="stretch")
 
         if search_submitted:
             if not location_query.strip():
@@ -1873,7 +1873,7 @@ def render_app() -> None:
         map_center = list(st.session_state["draw_map_center"])
         map_zoom = st.session_state["draw_map_zoom"]
 
-        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
+        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
             reset_drawn_boundary_state(st.session_state)
             st.rerun()
 
@@ -2056,7 +2056,7 @@ def render_app() -> None:
     show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {"1", "true", "yes", "on"}
     if show_eia_debug:
         with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
+            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
@@ -2316,7 +2316,7 @@ def render_app() -> None:
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_csv",
         )
     with geojson_col:
@@ -2326,7 +2326,7 @@ def render_app() -> None:
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_geojson",
         )
 
@@ -2360,7 +2360,7 @@ def render_app() -> None:
         h_count = len(selected_site.get("points") or [])
         z_col1, z_col2 = st.columns([1, 5])
         with z_col1:
-            if st.button("🔎 Zoom to Bin", use_container_width=True):
+            if st.button("🔎 Zoom to Bin", width="stretch"):
                 st.session_state["lod_focus_point"] = (h_lat, h_lon)
                 st.rerun()
         with z_col2:
@@ -2380,7 +2380,7 @@ def render_app() -> None:
 
         z_col1, z_col2 = st.columns([1, 5])
         with z_col1:
-            if st.button("🔎 Zoom to Detail", use_container_width=True):
+            if st.button("🔎 Zoom to Detail", width="stretch"):
                 st.session_state["lod_focus_point"] = (s_lat, s_lon)
                 st.rerun()
         with z_col2:
