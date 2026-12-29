@@ -31,6 +31,24 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
 from streamlit_folium import st_folium
 
+from a11y_controls import (
+    focus_map_on,
+    render_coordinate_boundary_form,
+    render_map_navigation_controls,
+    render_synced_selectbox,
+    sync_selection_from_map,
+)
+from a11y_helpers import (
+    decorative_icon,
+    flush_live_announcement,
+    inject_a11y_styles,
+    mount_live_region,
+    queue_live_announcement,
+    render_accessible_table,
+    render_heading,
+    render_semantic_list,
+    render_viz_summary,
+)
 from custom_sites import (
     AUTO_GENERATE_SITE_NAME,
     MAX_CUSTOM_UPLOAD_SITES,
@@ -213,22 +231,11 @@ try:
 except ImportError:
     _ui_theme = None
 
-try:
-    import a11y_helpers as _a11y_helpers
-except ImportError:
-    _a11y_helpers = None
-
-try:
-    import a11y_controls as _a11y_controls
-except ImportError:
-    _a11y_controls = None
-
 warnings.filterwarnings(
     "ignore",
     message="pandas only supports SQLAlchemy connectable",
     category=UserWarning,
 )
-
 
 # ---------------------------------------------------------
 # Logging & Typed Status Envelope
@@ -482,25 +489,11 @@ def _safe_inject_theme() -> None:
             fn(include_iso_badge=True)
         except TypeError:
             fn()
-    a11y_styles = getattr(_a11y_helpers, "inject_a11y_styles", None)
-    if callable(a11y_styles):
-        try:
-            a11y_styles(theme="dark")
-        except TypeError:
-            a11y_styles()
+    inject_a11y_styles(theme="dark")
 
 
 def _safe_render_viz_summary(title: str, text: str) -> None:
-    fn = getattr(_a11y_helpers, "render_viz_summary", None)
-    if callable(fn):
-        try:
-            fn(title, text, region_label=title)
-            return
-        except TypeError:
-            fn(title, text)
-            return
-    with st.expander(title, expanded=False):
-        st.write(text)
+    render_viz_summary(title, text, region_label=title)
 
 
 # ---------------------------------------------------------
@@ -2566,7 +2559,19 @@ def render_app() -> None:
         unsafe_allow_html=True,
     )
 
-    st.title("⚡ Nationwide EV Grid Command & Corridor Reach Simulator")
+    render_heading(
+        "Nationwide EV Grid Command & Corridor Reach Simulator",
+        level=1,
+        emoji="⚡",
+    )
+    alert_live_region = mount_live_region("national-alert-status", politeness="assertive")
+    kpi_live_region = mount_live_region("national-kpi-status", politeness="polite")
+    briefing_live_region = mount_live_region("national-briefing-status", politeness="polite")
+    capex_live_region = mount_live_region("national-capex-status", politeness="polite")
+    nat_alert_region = mount_live_region("national-render-alert-status", politeness="assertive")
+    national_shortlist_region = mount_live_region("national-shortlist-status", politeness="polite")
+    flush_live_announcement(national_shortlist_region, "national_pending_shortlist_status")
+    flush_live_announcement(nat_alert_region, "national_pending_alert_status")
 
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls
@@ -2578,7 +2583,7 @@ def render_app() -> None:
     st.session_state.setdefault(COMPARISON_BASKET_STATE_KEY, [])
     st.session_state.setdefault(COMPARISON_WARNING_STATE_KEY, None)
 
-    st.sidebar.header("🎯 Spatial Boundary Tool")
+    render_heading("Spatial Boundary Tool", level=2, emoji="🎯", sidebar=True)
     input_mode = st.sidebar.radio(
         "Selection Mode",
         [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY, CONTROL_UPLOAD_CUSTOM_SITES],
@@ -2609,14 +2614,14 @@ def render_app() -> None:
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
     elif input_mode == CONTROL_CUSTOM_BOUNDARY:
         st.sidebar.markdown(
-            "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
+            "Draw a polygon or rectangle on the map or use the **Keyboard & Coordinate Boundary Input** form below."
         )
         with st.sidebar.form("location_search_form"):
             location_query = st.text_input(
                 "Search Address, City, or ZIP",
                 placeholder="e.g., Pittsburgh, PA or 15206",
             )
-            search_submitted = st.form_submit_button("🔍 Go to Location", width="stretch")
+            search_submitted = st.form_submit_button("Go to Location", width="stretch")
 
         if search_submitted:
             if not location_query.strip():
@@ -2636,13 +2641,17 @@ def render_app() -> None:
                     )
 
         if st.session_state.get("draw_search_label"):
-            st.sidebar.caption(f"📍 Centered on: {st.session_state['draw_search_label']}")
+            st.sidebar.caption(f"Centered on: {st.session_state['draw_search_label']}")
 
         map_center = list(st.session_state["draw_map_center"])
         map_zoom = st.session_state["draw_map_zoom"]
 
-        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
+        if st.sidebar.button("Reset / Clear Drawn Boundary", width="stretch"):
             reset_drawn_boundary_state(st.session_state)
+            queue_live_announcement(
+                "national_pending_alert_status",
+                "Drawn boundary cleared. Select a region or define a new custom boundary.",
+            )
             st.rerun()
     else:
         uploaded_file = st.sidebar.file_uploader(
@@ -2787,7 +2796,7 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🌐 Map Rendering Mode")
+    render_heading("Map Rendering Mode", level=2, emoji="🌐", sidebar=True)
     render_mode = st.sidebar.radio(
         "Layer Mode",
         RENDER_MODES,
@@ -2828,7 +2837,7 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("📊 Infrastructure Layer Focus")
+    render_heading("Infrastructure Layer Focus", level=2, emoji="📊", sidebar=True)
     layer_focus = st.sidebar.radio(
         "Comparative View Mode",
         [
@@ -2836,11 +2845,16 @@ def render_app() -> None:
             "Candidate Gas Station Retrofits Only",
             "Existing EV Charging Hubs Only",
         ],
+        help="Compare candidate gas station retrofits against existing active EV fast-charging stations.",
     )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🗺️ Map Overlays")
-    show_transmission = st.sidebar.checkbox(CONTROL_SHOW_TRANSMISSION, value=True)
+    render_heading("Map Overlays", level=2, emoji="🗺️", sidebar=True)
+    show_transmission = st.sidebar.checkbox(
+        CONTROL_SHOW_TRANSMISSION,
+        value=True,
+        help="Display high-voltage transmission corridors within the active boundary.",
+    )
     basemap_style = st.sidebar.selectbox(
         "Basemap Style",
         ["Positron", "Voyager", "Dark Matter"],
@@ -2849,11 +2863,15 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🕹️ Visual Engine Modes")
-    visual_mode = st.sidebar.radio("3D Map Visualization Mode", VISUAL_MODES)
+    render_heading("Visual Engine Modes", level=2, emoji="🕹️", sidebar=True)
+    visual_mode = st.sidebar.radio(
+        "3D Map Visualization Mode",
+        VISUAL_MODES,
+        help="Switch between distance to the nearest fast charger and the unified 0 to 100 Grid Stress Index.",
+    )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("⚖️ Equity & Policy Filters")
+    render_heading("Equity & Policy Filters", level=2, emoji="⚖️", sidebar=True)
     env_lookup_disabled = is_lookup_disabled_by_env() if HAS_TRACT_LOOKUP else True
     live_lookup_enabled = st.sidebar.checkbox(
         "Enable On-Demand Census/ArcGIS Tract Lookup",
@@ -2867,7 +2885,7 @@ def render_app() -> None:
     )
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🏆 Suitability Ranking Weights")
+    render_heading("Suitability Ranking Weights", level=2, emoji="🏆", sidebar=True)
     w_ev_desert = st.sidebar.slider(
         "EV Desert Distance Weight", 0, 100, int(DEFAULT_WEIGHTS["ev_desert"]), step=5
     )
@@ -2884,7 +2902,7 @@ def render_app() -> None:
     }
 
     st.sidebar.markdown("---")
-    st.sidebar.header("📐 Spatial Parameters")
+    render_heading("Spatial Parameters", level=2, emoji="📐", sidebar=True)
     show_arcs = st.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
     camera_pitch = st.sidebar.slider("Camera Pitch", 30, 60, 52, step=1)
     camera_bearing = st.sidebar.slider("Camera Rotation", -180, 180, -22, step=2)
@@ -2907,30 +2925,34 @@ def render_app() -> None:
     # Interactive Folium Map (Custom Drawing Mode)
     # ---------------------------------------------------------
     if input_mode == CONTROL_CUSTOM_BOUNDARY:
-        coord_form_fn = getattr(_a11y_controls, "render_coordinate_boundary_form", None)
-        if callable(coord_form_fn):
-            form_polygon = coord_form_fn(
-                state_key="drawn_polygon_geojson",
-                source_key="custom_boundary_source",
-                map_key_prefix="boundary_map_view",
+        form_polygon = render_coordinate_boundary_form(
+            state_key="drawn_polygon_geojson",
+            source_key="custom_boundary_source",
+            map_key_prefix="boundary_map_view",
+        )
+        if form_polygon is not None:
+            form_geojson = (
+                form_polygon
+                if isinstance(form_polygon, dict)
+                else getattr(form_polygon, "__geo_interface__", None)
             )
-            if form_polygon is not None:
-                form_geojson = (
-                    form_polygon
-                    if isinstance(form_polygon, dict)
-                    else getattr(form_polygon, "__geo_interface__", None)
-                )
-                validated_form_polygon, form_validation_error = validate_custom_polygon(
-                    form_geojson
-                )
-                if form_validation_error or validated_form_polygon is None:
-                    st.warning(
-                        f"⚠️ Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
-                    )
-                    st.session_state.pop("drawn_polygon_geojson", None)
-                    st.stop()
-                active_polygon = validated_form_polygon
+            validated_form_polygon, form_validation_error = validate_custom_polygon(form_geojson)
+            if form_validation_error or validated_form_polygon is None:
+                err_msg = form_validation_error or "Boundary validation failed."
+                st.warning(f"Invalid custom boundary: {err_msg}")
+                alert_live_region.announce(f"Invalid custom boundary: {err_msg}")
+                st.session_state.pop("drawn_polygon_geojson", None)
+                st.stop()
+            active_polygon = validated_form_polygon
 
+        boundary_lat, boundary_lon, boundary_zoom = render_map_navigation_controls(
+            key_prefix="boundary_map_view",
+            default_lat=float(map_center[0]),
+            default_lon=float(map_center[1]),
+            default_zoom=float(map_zoom),
+            context_key=f"custom:{st.session_state['draw_reset_nonce']}:{st.session_state.get('draw_search_label')}",
+            label="Boundary Map Navigation Controls (Keyboard & Single-Pointer)",
+        )
         saved_geojson = st.session_state.get("drawn_polygon_geojson")
         validated_saved_polygon = None
         saved_validation_error = None
@@ -2942,15 +2964,20 @@ def render_app() -> None:
             if validated_saved_polygon is not None and not saved_validation_error
             else None
         )
-        m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=map_saved_geojson)
+        m = create_folium_map(
+            basemap_style,
+            [boundary_lat, boundary_lon],
+            round(boundary_zoom),
+            saved_geojson=map_saved_geojson,
+        )
         draw_map_key = f"interactive_map_{basemap_style}_{st.session_state['draw_reset_nonce']}"
 
         draw_output = st_folium(
             m,
             width="100%",
             height=400,
-            center=tuple(map_center),
-            zoom=map_zoom,
+            center=(boundary_lat, boundary_lon),
+            zoom=round(boundary_zoom),
             key=draw_map_key,
         )
         if draw_output and draw_output.get("last_active_drawing"):
@@ -2958,9 +2985,9 @@ def render_app() -> None:
             if geom_dict:
                 validated_polygon, validation_error = validate_custom_polygon(geom_dict)
                 if validation_error or validated_polygon is None:
-                    st.warning(
-                        f"⚠️ Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
-                    )
+                    err_msg = validation_error or "Boundary validation failed."
+                    st.warning(f"Invalid custom boundary: {err_msg}")
+                    alert_live_region.announce(f"Invalid custom boundary: {err_msg}")
                     st.stop()
                 st.session_state["drawn_polygon_geojson"] = validated_polygon.__geo_interface__
                 active_polygon = validated_polygon
@@ -2981,17 +3008,18 @@ def render_app() -> None:
         if input_mode == CONTROL_UPLOAD_CUSTOM_SITES:
             if custom_upload_filename is None:
                 st.info(
-                    "👆 Upload a CSV or GeoJSON file of candidate sites in the sidebar "
+                    "Upload a CSV or GeoJSON file of candidate sites in the sidebar "
                     "(or download the sample CSV template) to enrich and rank your portfolio."
                 )
             else:
                 st.warning(
-                    f"⚠️ No valid continental U.S. candidate sites were found in `{custom_upload_filename}`. "
+                    f"No valid continental U.S. candidate sites were found in `{custom_upload_filename}`. "
                     "Adjust the column mapping or inspect the skipped rows report in the sidebar."
                 )
         else:
             st.info(
-                "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
+                "Select a regional balancing authority from the sidebar, draw a custom boundary "
+                "on the map, or enter coordinates in the **Keyboard & Coordinate Boundary Input** form above to evaluate sites."
             )
         st.stop()
 
@@ -3094,11 +3122,19 @@ def render_app() -> None:
                 )
             else:
                 logger.exception("Regional spatial database query failed")
-                st.error("Unable to query the regional spatial database.")
-            if st.button("🔄 Retry Connection", key="retry_db_connection"):
+                st.error(
+                    "**Unable to Query the Regional Spatial Database**\n\n"
+                    "The simulator could not connect to or retrieve spatial records from PostGIS. "
+                    "Verify `DATABASE_URL` and confirm `fuel_stations`, `ev_chargers`, and `transmission_lines` are reachable."
+                )
+            if st.button("Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
                 st.cache_resource.clear()
                 st.cache_data.clear()
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    "Retrying regional spatial database connection.",
+                )
                 st.rerun()
             st.stop()
 
@@ -3110,10 +3146,18 @@ def render_app() -> None:
         )
 
     if truncated_layers:
-        st.warning("⚠️ Hit safety ceiling: " + ", ".join(truncated_layers) + ".")
+        trunc_msg = (
+            "Results were truncated to protect database and browser performance: "
+            + ", ".join(truncated_layers)
+            + ". Draw a smaller custom boundary for full regional detail."
+        )
+        st.warning(trunc_msg)
+        alert_live_region.announce(trunc_msg)
 
     if df.empty and chargers_df.empty:
-        st.warning("No sites found within the active boundary.")
+        empty_sites_msg = "No sites found within the active boundary. Try selecting a different region or expanding your custom boundary."
+        st.warning(empty_sites_msg)
+        alert_live_region.announce(empty_sites_msg)
         st.stop()
 
     # ---------------------------------------------------------
@@ -3208,6 +3252,20 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         active_isos = dict(get_iso_for_point(centroid.x, centroid.y))
 
+    st.sidebar.markdown("---")
+    st.sidebar.markdown(
+        f"{decorative_icon('⚡')} **Active Balancing Authorities:**",
+        unsafe_allow_html=True,
+    )
+    for code, name in active_isos.items():
+        load_val, is_live, _ = get_or_fetch_iso_load(
+            resolved_iso_loads, code, fetch_real_time_grid_load
+        )
+        load_tag = format_load_display(load_val, is_live, code)
+        st.sidebar.markdown(
+            f"<span class='iso-badge'>{name} <code>{code}</code> · {load_tag}</span>",
+            unsafe_allow_html=True,
+        )
     # ---------------------------------------------------------
     # Executive KPIs
     # ---------------------------------------------------------
@@ -3222,15 +3280,30 @@ def render_app() -> None:
         else:
             st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
     col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+    avg_kpi_display = (
+        format_stress_index(df["real_grid_stress"].mean())
+        if (is_stress_mode and not df.empty)
+        else ("N/A" if df.empty else f"{format_distance(df['dist_miles'].mean())} mi")
+    )
     col4.metric(
         KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
-        (
-            format_stress_index(df["real_grid_stress"].mean())
-            if (is_stress_mode and not df.empty)
-            else ("N/A" if df.empty else f"{format_distance(df['dist_miles'].mean())} mi")
-        ),
+        avg_kpi_display,
+    )
+    kpi_live_region.announce(
+        f"KPIs updated: {len(df):,} candidate sites, {metric_label}: {metric_val:,}, "
+        f"{len(chargers_df):,} active EV hubs, average: {avg_kpi_display}."
     )
 
+    # ---------------------------------------------------------
+    # Dynamic Telemetry Briefing Panel
+    # ---------------------------------------------------------
+    st.markdown("---")
+    render_heading(
+        "Active Selection & Telemetry Summary",
+        level=2,
+        visual_level=3,
+        emoji="📡",
+    )
     iso_summary_items = []
     summary_iso_loads = dict(resolved_iso_loads)
     for code, name in active_isos.items():
@@ -3240,6 +3313,56 @@ def render_app() -> None:
         iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
     iso_names_str = "; ".join(iso_summary_items)
 
+    filter_actions = [f"**Balancing Authorities in Selection:** {iso_names_str}"]
+    if layer_focus == "Comparative (Both Layers)":
+        filter_actions.append(
+            "**Infrastructure Layer:** Showing both candidate gas station retrofits and existing active fast-charging hubs."
+        )
+    elif layer_focus == "Candidate Gas Station Retrofits Only":
+        filter_actions.append(
+            "**Infrastructure Layer:** Showing candidate gas station conversion sites only."
+        )
+    else:
+        filter_actions.append(
+            "**Infrastructure Layer:** Showing existing active fast-charging hubs only."
+        )
+
+    if show_transmission:
+        filter_actions.append("**Map Overlay:** High-Voltage Transmission Lines enabled.")
+
+    if is_stress_mode:
+        filter_actions.append(
+            "**Visualization Mode:** *Grid Stress Index (0-100)* combining per-site balancing authority load with distance to the nearest transmission line."
+        )
+    else:
+        filter_actions.append(
+            "**Visualization Mode:** *Spatial Distance (Charger Gap)* showing distance in miles to the nearest active fast-charging hub."
+        )
+
+    if j40_filter and tract_table_available:
+        filter_actions.append(
+            f"**Equity Filter:** Filtered to Justice40 Disadvantaged Community sites ({DATASET_VINTAGE})."
+        )
+    else:
+        filter_actions.append(
+            "**Equity Filter:** Showing all candidate sites (on-demand tract lookup active on click)."
+        )
+
+    if show_arcs and layer_focus != "Existing EV Charging Hubs Only":
+        filter_actions.append(
+            "**Charger Distance Connections:** Enabled between each candidate site and its nearest active charging hub."
+        )
+    else:
+        filter_actions.append("**Charger Distance Connections:** Hidden for the current view.")
+
+    filter_actions.append(f"**Basemap:** {basemap_style} | **Render Mode:** {render_mode}")
+    render_semantic_list(filter_actions, intro="**Active Evaluation Settings:**")
+    briefing_live_region.announce(
+        f"Active evaluation settings updated for {iso_names_str}: {layer_focus}, "
+        f"{'Grid Stress Index' if is_stress_mode else 'Spatial Distance'}, "
+        f"Justice40 {'enabled' if j40_filter else 'disabled'}."
+    )
+    st.markdown("---")
     # ---------------------------------------------------------
     # PyDeck 3D Visualization Layer (Bucketed LOD Default)
     # ---------------------------------------------------------
@@ -3257,18 +3380,14 @@ def render_app() -> None:
     default_view_zoom = 10.5 if focus_point else dynamic_zoom
     nav_context_key = f"{primary_iso_code}:{len(polygon_str)}:{hash(polygon_str)}"
 
-    nav_controls_fn = getattr(_a11y_controls, "render_map_navigation_controls", None)
-    if callable(nav_controls_fn):
-        nav_lat, nav_lon, nav_zoom = nav_controls_fn(
-            key_prefix="national_map_view",
-            default_lat=default_view_lat,
-            default_lon=default_view_lon,
-            default_zoom=default_view_zoom,
-            context_key=nav_context_key,
-            label="Map Navigation Controls (Keyboard & Single-Pointer)",
-        )
-    else:
-        nav_lat, nav_lon, nav_zoom = default_view_lat, default_view_lon, default_view_zoom
+    nav_lat, nav_lon, nav_zoom = render_map_navigation_controls(
+        key_prefix="national_map_view",
+        default_lat=default_view_lat,
+        default_lon=default_view_lon,
+        default_zoom=default_view_zoom,
+        context_key=nav_context_key,
+        label="Map Navigation Controls (Keyboard & Single-Pointer)",
+    )
 
     effective_zoom = nav_zoom
     effective_render_mode = resolve_effective_render_mode(
@@ -3332,6 +3451,10 @@ def render_app() -> None:
                 st.session_state["national_map_view_lat"] = float(centroid.y)
                 st.session_state["national_map_view_lon"] = float(centroid.x)
                 st.session_state["national_map_view_zoom"] = float(dynamic_zoom)
+                queue_live_announcement(
+                    "national_pending_alert_status",
+                    "Reset map viewport to full ISO view.",
+                )
                 st.rerun()
     else:
         st.caption(map_status_caption)
@@ -3392,7 +3515,12 @@ def render_app() -> None:
 
     header_col, pin_col, csv_col, geojson_col = st.columns([2.6, 1.2, 1.1, 1.1])
     with header_col:
-        st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
+        render_heading(
+            f"Ranked Candidate Shortlist ({len(ranked_df):,} sites)",
+            level=2,
+            visual_level=3,
+            emoji="🏆",
+        )
 
     with pin_col:
         pin_label = (
@@ -3451,7 +3579,16 @@ def render_app() -> None:
         )
 
     table_selection = None
-    if not ranked_df.empty:
+    if ranked_df.empty:
+        empty_shortlist_msg = "No candidate sites match the active filters. Adjust your boundary or filters to view and export ranked candidates."
+        st.warning(empty_shortlist_msg)
+        nat_alert_region.announce(empty_shortlist_msg)
+        render_viz_summary(
+            "Ranked Candidate Shortlist Summary",
+            empty_shortlist_msg,
+            region_label="Ranked Candidate Shortlist Summary",
+        )
+    else:
         display_cols = [c for c in SHORTLIST_DISPLAY_COLUMNS if c in ranked_df.columns]
         table_selection = st.dataframe(
             ranked_df[display_cols],
@@ -3461,6 +3598,56 @@ def render_app() -> None:
             selection_mode="multi-row",
             key="national_shortlist_table",
         )
+        top_site = ranked_df.iloc[0]
+        shortlist_summary = (
+            f"Ranked candidate shortlist contains {len(ranked_df):,} site(s) in {primary_iso_code}. "
+            f"Top-ranked site: #{int(top_site['rank'])} {top_site['site_title']} "
+            f"(suitability score {float(top_site['suitability_score']):.1f}, "
+            f"classification: {top_site.get('status', 'Unknown')})."
+        )
+        render_viz_summary(
+            "Ranked Candidate Shortlist Summary",
+            shortlist_summary,
+            region_label="Ranked Candidate Shortlist Summary",
+        )
+        national_shortlist_region.announce(shortlist_summary)
+        with st.expander("Accessible Ranked Candidate Shortlist Table", expanded=False):
+            render_accessible_table(
+                ranked_df,
+                caption="Ranked Candidate Shortlist",
+                columns=display_cols,
+                column_labels={
+                    "rank": "Rank",
+                    "site_title": "Site Name",
+                    "suitability_score": "Suitability Score",
+                    "status": "Classification",
+                    "dist_miles": "Nearest DCFC (mi)",
+                    "trans_dist_miles": "Transmission Gap (mi)",
+                    "real_grid_stress": "Grid Stress",
+                    "j40_status": "Justice40 DAC",
+                    "source_lat": "Latitude",
+                    "source_lon": "Longitude",
+                    "nearest_charger": "Nearest Active DCFC",
+                },
+                formatters={
+                    "rank": lambda v: f"{int(v)}" if pd.notna(v) else "N/A",
+                    "suitability_score": lambda v: (
+                        f"{float(v):.1f}" if pd.notna(v) else "Unavailable"
+                    ),
+                    "dist_miles": lambda v: f"{float(v):.2f}" if pd.notna(v) else "Unavailable",
+                    "trans_dist_miles": lambda v: (
+                        f"{float(v):.2f}" if pd.notna(v) else "Unavailable"
+                    ),
+                    "real_grid_stress": lambda v: (
+                        f"{float(v):.1f}" if pd.notna(v) else "Unavailable"
+                    ),
+                    "source_lat": lambda v: f"{float(v):.5f}" if pd.notna(v) else "Unavailable",
+                    "source_lon": lambda v: f"{float(v):.5f}" if pd.notna(v) else "Unavailable",
+                },
+                page_size=15,
+                key_prefix="national_shortlist_a11y_table",
+                empty_message="No candidate sites match the active filters.",
+            )
 
     # ---------------------------------------------------------
     # Side-by-Side Site Comparison Basket & Curated Exports
@@ -3473,7 +3660,7 @@ def render_app() -> None:
     st.markdown("---")
     dossier_title_col, dossier_selector_col = st.columns([1.4, 2.0])
     with dossier_title_col:
-        st.subheader("📋 Site Due Diligence Dossier")
+        render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
 
     # Build unified catalog of candidate sites and active hubs for keyboard selection
     site_catalog: dict[str, tuple[dict[str, Any], str]] = {}
@@ -3538,26 +3725,22 @@ def render_app() -> None:
         if candidate_id in site_catalog:
             pointer_selected_id = candidate_id
 
-    sync_map_fn = getattr(_a11y_controls, "sync_selection_from_map", None)
-    synced_select_fn = getattr(_a11y_controls, "render_synced_selectbox", None)
-    focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
-
-    if callable(sync_map_fn) and site_catalog:
-        sync_map_fn(
+    if site_catalog:
+        sync_selection_from_map(
             state_prefix="national_site",
-            selector_key="national_site_selector",
+            selector_key="nat_keyboard_site_selector",
             map_selected_id=pointer_selected_id,
             valid_ids=site_catalog.keys(),
         )
     keyboard_selected_id: str | None = None
     with dossier_selector_col:
-        if callable(synced_select_fn) and site_catalog:
-            keyboard_selected_id = synced_select_fn(
+        if site_catalog:
+            keyboard_selected_id = render_synced_selectbox(
                 label="Site Selector (Keyboard & Screen Reader Alternative)",
                 options=list(site_catalog.keys()),
                 format_func=lambda sid: site_labels.get(sid, str(sid)),
                 state_prefix="national_site",
-                selector_key="national_site_selector",
+                selector_key="nat_keyboard_site_selector",
                 placeholder="Select a candidate site or active EV hub...",
                 help_text="Keyboard-accessible alternative to clicking 3D map markers.",
                 center_lookup=site_centers,
@@ -3575,9 +3758,17 @@ def render_app() -> None:
     ):
         selected_site, site_type = site_catalog[keyboard_selected_id]
 
+    if selected_site is not None:
+        selected_label = normalize_text_field(
+            selected_site.get("site_title")
+            or selected_site.get("site_name")
+            or selected_site.get("station_name"),
+            "Selected site",
+        )
+        capex_live_region.announce(f"Loaded Site Due Diligence Dossier for {selected_label}.")
+
     def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
-        if callable(focus_map_fn):
-            focus_map_fn("national_map_view", target_lat, target_lon, min_zoom=10.5)
+        focus_map_on("national_map_view", target_lat, target_lon, min_zoom=10.5)
 
     def _on_dossier_reset() -> None:
         clear_focus_state(st.session_state)
