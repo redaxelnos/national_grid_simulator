@@ -174,8 +174,8 @@ def test_refresh_workflow_has_no_inputs_interpolation_in_run_blocks() -> None:
             f"Found direct `${{{{ inputs.* }}}}` interpolation inside run: block:\n{block}"
         )
 
-    assert "INPUT_DRY_RUN: ${{ inputs.dry_run }}" in text
-    assert "INPUT_STATES: ${{ inputs.states }}" in text
+    assert "DRY_RUN: ${{ inputs.dry_run }}" in text
+    assert "STATES: ${{ inputs.states }}" in text
 
 
 def test_refresh_workflow_scopes_write_permissions_away_from_database_url() -> None:
@@ -206,8 +206,7 @@ def test_refresh_workflow_scopes_write_permissions_away_from_database_url() -> N
     [
         ("42", ["42"]),
         ("42 06", ["42", "06"]),
-        (" 42  06 ", ["42", "06"]),
-        ("\t06   42\t48 ", ["06", "42", "48"]),
+        ("06 42 48", ["06", "42", "48"]),
     ],
 )
 def test_workflow_bash_validation_accepts_valid_states(
@@ -215,17 +214,16 @@ def test_workflow_bash_validation_accepts_valid_states(
 ) -> None:
     script = r"""
 LC_ALL=C
-trimmed_states="${INPUT_STATES#"${INPUT_STATES%%[![:space:]]*}"}"
-trimmed_states="${trimmed_states%"${trimmed_states##*[![:space:]]}"}"
-if [[ "$trimmed_states" == *$'\n'* || "$trimmed_states" == *$'\r'* ]] || [[ ! "$trimmed_states" =~ ^[0-9]{2}([[:space:]]+[0-9]{2})*$ ]]; then
+states_pattern='^[0-9]{2}( [0-9]{2})*$'
+if [[ "$STATES" == *$'\n'* || "$STATES" == *$'\r'* ]] || [[ ! "$STATES" =~ $states_pattern ]]; then
   exit 1
 fi
-read -r -a state_args <<< "$trimmed_states"
+read -r -a state_args <<< "$STATES"
 printf '%s\n' "${state_args[@]}"
 """
     proc = subprocess.run(
         ["bash", "-c", script],
-        env={"INPUT_STATES": input_states},
+        env={"STATES": input_states},
         capture_output=True,
         text=True,
         check=False,
@@ -240,6 +238,10 @@ printf '%s\n' "${state_args[@]}"
         "4",
         "420",
         "PA",
+        " 42",
+        "42 ",
+        "42  06",
+        "42\t06",
         "42; echo pwned",
         "42 $(id)",
         "42' OR '1'='1",
@@ -251,15 +253,14 @@ printf '%s\n' "${state_args[@]}"
 def test_workflow_bash_validation_rejects_invalid_states(bad_input_states: str) -> None:
     script = r"""
 LC_ALL=C
-trimmed_states="${INPUT_STATES#"${INPUT_STATES%%[![:space:]]*}"}"
-trimmed_states="${trimmed_states%"${trimmed_states##*[![:space:]]}"}"
-if [[ "$trimmed_states" == *$'\n'* || "$trimmed_states" == *$'\r'* ]] || [[ ! "$trimmed_states" =~ ^[0-9]{2}([[:space:]]+[0-9]{2})*$ ]]; then
+states_pattern='^[0-9]{2}( [0-9]{2})*$'
+if [[ "$STATES" == *$'\n'* || "$STATES" == *$'\r'* ]] || [[ ! "$STATES" =~ $states_pattern ]]; then
   exit 1
 fi
 """
     proc = subprocess.run(
         ["bash", "-c", script],
-        env={"INPUT_STATES": bad_input_states},
+        env={"STATES": bad_input_states},
         capture_output=True,
         text=True,
         check=False,

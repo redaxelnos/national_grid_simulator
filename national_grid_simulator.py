@@ -30,6 +30,19 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
 from streamlit_folium import st_folium
 
+from custom_sites import (
+    AUTO_GENERATE_SITE_NAME,
+    MAX_CUSTOM_UPLOAD_SITES,
+    SAMPLE_CUSTOM_SITES_CSV,
+    ValidationResult,
+    build_buffered_bounding_polygon,
+    compute_upload_fingerprint,
+    detect_column_mapping,
+    export_validation_issues_csv,
+    parse_uploaded_file,
+    serialize_custom_points_payload,
+    validate_custom_sites,
+)
 from grid_domain import (
     ARC_TARGET_RGBA,
     BASELINE_REGION_LOAD_PCT,
@@ -37,7 +50,9 @@ from grid_domain import (
     CONTROL_SELECT_REGION,
     CONTROL_SHOW_ARCS,
     CONTROL_SHOW_TRANSMISSION,
+    CONTROL_UPLOAD_CUSTOM_SITES,
     DEFAULT_EIA_MAX_WORKERS,
+    DISTANCE_DESERT_THRESHOLD,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
     HUB_HALO_RGBA,
@@ -52,9 +67,9 @@ from grid_domain import (
     VISUAL_MODES,
     build_map_legend_html,
     build_tooltip_html,
-    classify_distance_tier,
-    classify_stress_tier,
-    compute_grid_stress,
+    classify_distance_tiers,
+    classify_stress_tiers,
+    compute_grid_stresses,
     create_eia_http_session,
     fetch_loads_for_iso_codes,
     format_distance,
@@ -62,9 +77,49 @@ from grid_domain import (
     get_iso_for_point,
     get_or_fetch_iso_load,
     is_unmapped_iso,
+    render_site_dossier,
     resolve_site_iso,
     resolve_site_isos,
     round_distance_columns,
+)
+from grid_domain import (
+    DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
+)
+from grid_domain import (
+    DEFAULT_NATIONAL_UTILITY_RATE_KWH as DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+)
+from grid_domain import (
+    DEFAULT_RETAIL_PRICE_KWH as DEFAULT_RETAIL_PRICE_KWH,
+)
+from grid_domain import (
+    HOURS_PER_YEAR as HOURS_PER_YEAR,
+)
+from grid_domain import (
+    ISO_COMMERCIAL_RATE_PRESETS as ISO_COMMERCIAL_RATE_PRESETS,
+)
+from grid_domain import (
+    MAX_UTILIZATION_PCT as MAX_UTILIZATION_PCT,
+)
+from grid_domain import (
+    MIN_UTILIZATION_PCT as MIN_UTILIZATION_PCT,
+)
+from grid_domain import (
+    POWER_OPTIONS as POWER_OPTIONS,
+)
+from grid_domain import (
+    STRESS_MODERATE_THRESHOLD as STRESS_MODERATE_THRESHOLD,
+)
+from grid_domain import (
+    calculate_capex as calculate_capex,
+)
+from grid_domain import (
+    calculate_national_section_30c_credit as calculate_national_section_30c_credit,
+)
+from grid_domain import (
+    calculate_payback_metrics as calculate_payback_metrics,
+)
+from grid_domain import (
+    estimate_national_site_defaults as estimate_national_site_defaults,
 )
 from shortlist_utils import (
     DEFAULT_WEIGHTS,
@@ -90,12 +145,14 @@ try:
     from tract_eligibility import (
         DEFAULT_VINTAGE,
         build_candidates_query,
+        build_custom_sites_query,
         load_tract_metadata,
         normalize_tract_eligibility,
     )
 except ImportError:
     DEFAULT_VINTAGE = "CEJST v1.0 / IRS 30C (2020 Tracts)"
     build_candidates_query = None
+    build_custom_sites_query = None
     load_tract_metadata = lambda: {"dataset_vintage": DEFAULT_VINTAGE}  # noqa: E731
     normalize_tract_eligibility = None
 
@@ -103,6 +160,8 @@ try:
     from tract_lookup import (
         TractLookupError,
         fetch_tract_geoid,
+        format_30c_status,
+        format_j40_status,
         is_lookup_disabled_by_env,
         load_eligibility_table,
         make_unverified_result,
@@ -113,6 +172,8 @@ try:
 except ImportError:
     HAS_TRACT_LOOKUP = False
     TractLookupError = Exception
+    format_30c_status = None
+    format_j40_status = None
 
 try:
     import ui_theme as _ui_theme
@@ -324,30 +385,6 @@ STREET_ADDRESS_CLASSES = {
     "leisure",
 }
 
-ISO_COMMERCIAL_RATE_PRESETS = {
-    "CISO": 0.26,
-    "ISNE": 0.24,
-    "NYIS": 0.22,
-    "PJM": 0.15,
-    "FPL": 0.14,
-    "AZPS": 0.14,
-    "MISO": 0.13,
-    "SOCO": 0.13,
-    "DUK": 0.12,
-    "ERCO": 0.12,
-    "TVA": 0.12,
-    "NWMT": 0.12,
-    "SWPP": 0.11,
-    "BPAT": 0.10,
-}
-
-DEFAULT_NATIONAL_UTILITY_RATE_KWH = 0.15
-DEFAULT_RETAIL_PRICE_KWH = 0.45
-DEFAULT_MONTHLY_OM_PER_PORT = 250.0
-MIN_UTILIZATION_PCT = 5.0
-MAX_UTILIZATION_PCT = 35.0
-HOURS_PER_YEAR = 8760.0
-
 
 # ---------------------------------------------------------
 # Secret, Formatting & Accessibility Wrappers
@@ -496,6 +533,13 @@ def _is_connection_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_conn_closed(conn: Any) -> bool:
+    closed = getattr(conn, "closed", 0)
+    if isinstance(closed, (int, bool)):
+        return bool(closed)
+    return False
+
+
 @contextmanager
 def get_db_connection():
     db_pool = get_db_pool()
@@ -504,7 +548,7 @@ def get_db_connection():
     try:
         for _ in range(DB_POOL_MAXCONN):
             candidate = db_pool.getconn()
-            if getattr(candidate, "closed", 0) == 0:
+            if not _is_conn_closed(candidate):
                 conn = candidate
                 break
             db_pool.putconn(candidate, close=True)
@@ -514,7 +558,7 @@ def get_db_connection():
             )
         yield conn
     except Exception as exc:
-        if _is_connection_error(exc) or (conn is not None and getattr(conn, "closed", 0) != 0):
+        if _is_connection_error(exc) or (conn is not None and _is_conn_closed(conn)):
             is_broken = True
         elif conn is not None:
             try:
@@ -524,7 +568,7 @@ def get_db_connection():
         raise
     finally:
         if conn is not None:
-            if getattr(conn, "closed", 0) != 0:
+            if _is_conn_closed(conn):
                 is_broken = True
             try:
                 db_pool.putconn(conn, close=is_broken)
@@ -930,6 +974,18 @@ def extract_transmission_paths(
     return trans_df
 
 
+@contextmanager
+def _get_read_sql_connectable(fallback_conn: Any):
+    try:
+        engine = get_sqlalchemy_engine()
+        with engine.connect() as sa_conn:
+            yield sa_conn
+            return
+    except TypeError:
+        # Mocked psycopg2 connections in unit/AppTest suites cannot be registered by SQLAlchemy.
+        yield fallback_conn
+
+
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_iso_full_dataset(
     polygon_geojson: str,
@@ -939,14 +995,13 @@ def fetch_iso_full_dataset(
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
-            engine = get_sqlalchemy_engine()
             with get_db_connection() as conn:
                 truncated: list[str] = []
                 charger_cols = get_ev_chargers_columns(conn)
                 chargers_sql = _build_chargers_query(charger_cols)
                 tract_table_available = False
 
-                with engine.connect() as sa_conn:
+                with _get_read_sql_connectable(conn) as sa_conn:
                     df: pd.DataFrame
                     if callable(build_candidates_query):
                         try:
@@ -1031,6 +1086,110 @@ def fetch_iso_full_dataset(
             last_exc = exc
             logger.warning(
                 "PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1
+            )
+            reset_db_connection()
+    assert last_exc is not None
+    raise last_exc
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_custom_sites_dataset(
+    points_json: str,
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
+    last_exc: Exception | None = None
+    safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+    for attempt in range(2):
+        try:
+            engine = get_sqlalchemy_engine()
+            with get_db_connection() as conn:
+                truncated: list[str] = []
+                charger_cols = get_ev_chargers_columns(conn)
+                chargers_sql = _build_chargers_query(charger_cols)
+                tract_table_available = False
+
+                with engine.connect() as sa_conn:
+                    df: pd.DataFrame
+                    if callable(build_custom_sites_query):
+                        try:
+                            custom_sql = build_custom_sites_query(
+                                include_tracts=True,
+                                charger_columns=charger_cols,
+                            )
+                            df = pd.read_sql(
+                                custom_sql,
+                                sa_conn,
+                                params=(points_json, safe_candidate_cap),
+                            )
+                            tract_table_available = True
+                        except Exception as tract_err:
+                            if "census_tracts_eligibility" in str(tract_err).lower():
+                                sa_conn.rollback()
+                                fallback_sql = build_custom_sites_query(
+                                    include_tracts=False,
+                                    charger_columns=charger_cols,
+                                )
+                                df = pd.read_sql(
+                                    fallback_sql,
+                                    sa_conn,
+                                    params=(points_json, safe_candidate_cap),
+                                )
+                                tract_table_available = False
+                            else:
+                                raise
+                    else:
+                        raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+
+                    chargers_df = pd.read_sql(
+                        chargers_sql,
+                        sa_conn,
+                        params=(polygon_geojson, charger_cap + 1),
+                    )
+                    if len(chargers_df) > charger_cap:
+                        truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                        chargers_df = chargers_df.iloc[:charger_cap].copy()
+
+                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(
+                    df.columns
+                ):
+                    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+                    if "nearest_charger_ports" in df.columns:
+                        target_cols.append("nearest_charger_ports")
+                    if "nearest_charger_network" in df.columns:
+                        target_cols.append("nearest_charger_network")
+                    target_chargers = (
+                        df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
+                    )
+                    target_chargers = target_chargers.rename(
+                        columns={
+                            "nearest_charger": "station_name",
+                            "nearest_charger_ports": "ports",
+                            "nearest_charger_network": "ev_network",
+                            "target_lon": "lon",
+                            "target_lat": "lat",
+                        }
+                    )
+                    if "ports" not in target_chargers.columns:
+                        target_chargers["ports"] = None
+                    if "ev_network" not in target_chargers.columns:
+                        target_chargers["ev_network"] = None
+                    chargers_df = pd.concat(
+                        [
+                            chargers_df,
+                            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
+                        ],
+                        ignore_index=True,
+                    ).drop_duplicates(subset=["lon", "lat"], keep="first")
+
+                return df, chargers_df, tract_table_available, truncated
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            logger.warning(
+                "PostGIS custom-site query connection error on attempt %s; reconnecting.",
+                attempt + 1,
             )
             reset_db_connection()
     assert last_exc is not None
@@ -1256,7 +1415,7 @@ def enrich_candidate_sites(
     if df is None or df.empty:
         return pd.DataFrame(), {}, metric_label, 0, tract_warnings
 
-    enriched = round_distance_columns(df.copy(), columns=("dist_miles", "trans_dist_miles"))
+    enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
 
     if callable(normalize_tract_eligibility) and tract_table_available:
         enriched, tract_warnings = normalize_tract_eligibility(
@@ -1282,28 +1441,23 @@ def enrich_candidate_sites(
 
     iso_loads = fetch_loads_for_iso_codes(enriched["site_iso_code"].tolist(), load_fetcher)
 
-    enriched["site_region_load"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][0])
-    enriched["site_load_is_live"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][1])
-    enriched["site_load_source"] = enriched["site_iso_code"].apply(lambda code: iso_loads[code][2])
-    enriched["site_load_display"] = [
-        format_load_display(load_pct, is_live, code)
-        for load_pct, is_live, code in zip(
-            enriched["site_region_load"],
-            enriched["site_load_is_live"],
-            enriched["site_iso_code"],
-            strict=True,
-        )
-    ]
+    load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
+    load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
+    load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_display_by_iso = {
+        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+    }
 
-    enriched["real_grid_stress"] = [
-        compute_grid_stress(dist, load_pct)
-        for dist, load_pct in zip(
-            enriched["trans_dist_miles"], enriched["site_region_load"], strict=True
-        )
-    ]
+    enriched["site_region_load"] = enriched["site_iso_code"].map(load_pct_by_iso)
+    enriched["site_load_is_live"] = enriched["site_iso_code"].map(load_live_by_iso)
+    enriched["site_load_source"] = enriched["site_iso_code"].map(load_source_by_iso)
+    enriched["site_load_display"] = enriched["site_iso_code"].map(load_display_by_iso)
+
+    enriched["real_grid_stress"] = compute_grid_stresses(
+        enriched["trans_dist_miles"],
+        enriched["site_region_load"],
+    )
     enriched["stress_display"] = enriched["real_grid_stress"].apply(format_stress_index)
-    enriched["dist_miles_str"] = enriched["dist_miles"].apply(format_distance)
-    enriched["trans_dist_miles_str"] = enriched["trans_dist_miles"].apply(format_distance)
 
     if j40_filter and tract_table_available:
         enriched = enriched[enriched["is_j40_dac"] == True].copy()  # noqa: E712
@@ -1313,26 +1467,23 @@ def enrich_candidate_sites(
 
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
-
-        def _apply_stress_tier(row):
-            tier = classify_stress_tier(row["real_grid_stress"], row["trans_dist_miles"])
-            return pd.Series([tier.status, tier.insight, tier.pillar_color, tier.arc_color])
-
-        enriched[["status", "insight", "pillar_color", "arc_color"]] = enriched.apply(
-            _apply_stress_tier, axis=1
+        stress_tiers = classify_stress_tiers(
+            enriched["real_grid_stress"],
+            enriched["trans_dist_miles"],
         )
+        enriched["status"] = stress_tiers["status"].to_numpy()
+        enriched["insight"] = stress_tiers["insight"].to_numpy()
+        enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
+        enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
         enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
-
-        def _apply_distance_tier(row):
-            tier = classify_distance_tier(row["dist_miles"])
-            return pd.Series([tier.status, tier.insight, tier.pillar_color, tier.arc_color])
-
-        enriched[["status", "insight", "pillar_color", "arc_color"]] = enriched.apply(
-            _apply_distance_tier, axis=1
-        )
-        metric_val = int((enriched["dist_miles"] >= 2.0).sum())
+        distance_tiers = classify_distance_tiers(enriched["dist_miles"])
+        enriched["status"] = distance_tiers["status"].to_numpy()
+        enriched["insight"] = distance_tiers["insight"].to_numpy()
+        enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
+        enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        metric_val = int((enriched["dist_miles"] >= DISTANCE_DESERT_THRESHOLD).sum())
 
     enriched["arc_target_color"] = [list(ARC_TARGET_RGBA)] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
@@ -1356,18 +1507,17 @@ def enrich_active_chargers(
     if missing_codes:
         iso_loads.update(fetch_loads_for_iso_codes(missing_codes, load_fetcher))
 
-    out["site_region_load"] = out["site_iso_code"].apply(lambda code: iso_loads[code][0])
-    out["site_load_is_live"] = out["site_iso_code"].apply(lambda code: iso_loads[code][1])
-    out["site_load_source"] = out["site_iso_code"].apply(lambda code: iso_loads[code][2])
-    out["site_load_display"] = [
-        format_load_display(load_pct, is_live, code)
-        for load_pct, is_live, code in zip(
-            out["site_region_load"],
-            out["site_load_is_live"],
-            out["site_iso_code"],
-            strict=True,
-        )
-    ]
+    load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
+    load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
+    load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_display_by_iso = {
+        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+    }
+
+    out["site_region_load"] = out["site_iso_code"].map(load_pct_by_iso)
+    out["site_load_is_live"] = out["site_iso_code"].map(load_live_by_iso)
+    out["site_load_source"] = out["site_iso_code"].map(load_source_by_iso)
+    out["site_load_display"] = out["site_iso_code"].map(load_display_by_iso)
 
     if "ev_network" in out.columns:
         out["ev_network"] = out["ev_network"].map(
@@ -2046,11 +2196,14 @@ def render_app() -> None:
     st.sidebar.header("🎯 Spatial Boundary Tool")
     input_mode = st.sidebar.radio(
         "Selection Mode",
-        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY],
+        [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY, CONTROL_UPLOAD_CUSTOM_SITES],
     )
 
     active_polygon = None
     selected_iso_info = None
+    custom_points_json: str | None = None
+    custom_validation_result: ValidationResult | None = None
+    custom_upload_filename: str | None = None
     map_center = list(DEFAULT_MAP_CENTER)
     map_zoom = DEFAULT_MAP_ZOOM
 
@@ -2068,7 +2221,7 @@ def render_app() -> None:
         map_center = list(selected_iso_info["center"])
         map_zoom = 6
         st.sidebar.success(f"⚡ Scope locked to **{selected_iso_info['name']}**.")
-    else:
+    elif input_mode == CONTROL_CUSTOM_BOUNDARY:
         st.sidebar.markdown(
             "Draw a polygon or rectangle anywhere in the U.S. on the interactive map below."
         )
@@ -2077,7 +2230,7 @@ def render_app() -> None:
                 "Search Address, City, or ZIP",
                 placeholder="e.g., Pittsburgh, PA or 15206",
             )
-            search_submitted = st.form_submit_button("🔍 Go to Location", use_container_width=True)
+            search_submitted = st.form_submit_button("🔍 Go to Location", width="stretch")
 
         if search_submitted:
             if not location_query.strip():
@@ -2102,9 +2255,144 @@ def render_app() -> None:
         map_center = list(st.session_state["draw_map_center"])
         map_zoom = st.session_state["draw_map_zoom"]
 
-        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", use_container_width=True):
+        if st.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
             reset_drawn_boundary_state(st.session_state)
             st.rerun()
+    else:
+        uploaded_file = st.sidebar.file_uploader(
+            "Upload Candidate Sites (CSV or GeoJSON)",
+            type=["csv", "geojson", "json"],
+            key="custom_sites_uploader",
+            help=(
+                f"Upload up to {MAX_CUSTOM_UPLOAD_SITES:,} candidate sites (max 10 MB). "
+                "Points are enriched read-only in PostGIS and never persisted."
+            ),
+        )
+        st.sidebar.download_button(
+            "⬇️ Download Sample CSV",
+            data=SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"),
+            file_name="sample_custom_sites.csv",
+            mime="text/csv",
+            key="download_sample_custom_sites_csv",
+            width="stretch",
+        )
+
+        if uploaded_file is not None:
+            custom_upload_filename = uploaded_file.name
+            file_bytes = uploaded_file.getvalue()
+            parsed_upload = parse_uploaded_file(file_bytes, uploaded_file.name)
+
+            if parsed_upload.error:
+                st.sidebar.error(parsed_upload.error)
+            else:
+                upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
+                st.sidebar.caption(
+                    f"📄 **{uploaded_file.name}** ({parsed_upload.total_rows:,} rows)"
+                )
+
+                available_cols = list(parsed_upload.df.columns)
+                detected = detect_column_mapping(
+                    available_cols,
+                    preferred_lat=parsed_upload.preferred_lat_col,
+                    preferred_lon=parsed_upload.preferred_lon_col,
+                )
+
+                name_options = [AUTO_GENERATE_SITE_NAME, *available_cols]
+                default_name_idx = (
+                    name_options.index(detected["site_name"])
+                    if detected["site_name"] in name_options
+                    else 0
+                )
+                selected_name_col = st.sidebar.selectbox(
+                    "Site Name Column",
+                    name_options,
+                    index=default_name_idx,
+                    key=f"custom_site_name_col_{upload_fp}",
+                )
+
+                lat_idx = (
+                    available_cols.index(detected["lat"])
+                    if detected["lat"] in available_cols
+                    else 0
+                )
+                lon_idx = (
+                    available_cols.index(detected["lon"])
+                    if detected["lon"] in available_cols
+                    else (1 if len(available_cols) > 1 else 0)
+                )
+                lat_col_ui, lon_col_ui = st.sidebar.columns(2)
+                with lat_col_ui:
+                    selected_lat_col = st.selectbox(
+                        "Latitude Column",
+                        available_cols,
+                        index=lat_idx,
+                        key=f"custom_lat_col_{upload_fp}",
+                    )
+                with lon_col_ui:
+                    selected_lon_col = st.selectbox(
+                        "Longitude Column",
+                        available_cols,
+                        index=lon_idx,
+                        key=f"custom_lon_col_{upload_fp}",
+                    )
+
+                custom_validation_result = validate_custom_sites(
+                    parsed_upload,
+                    name_col=selected_name_col,
+                    lat_col=selected_lat_col,
+                    lon_col=selected_lon_col,
+                    max_sites=MAX_CUSTOM_UPLOAD_SITES,
+                    conus_bounds=CONUS_BOUNDS,
+                )
+
+                for warn_msg in custom_validation_result.warnings:
+                    st.sidebar.warning(warn_msg)
+
+                if custom_validation_result.valid_count > 0:
+                    if custom_validation_result.skipped_count > 0:
+                        st.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready · "
+                            f"{custom_validation_result.skipped_count:,} row(s) skipped"
+                        )
+                    else:
+                        st.sidebar.success(
+                            f"✅ {custom_validation_result.valid_count:,} valid sites ready"
+                        )
+                    active_polygon = build_buffered_bounding_polygon(
+                        custom_validation_result.valid_df,
+                        conus_bounds=CONUS_BOUNDS,
+                    )
+                    custom_points_json = serialize_custom_points_payload(
+                        custom_validation_result.valid_df
+                    )
+                    if active_polygon is not None:
+                        map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
+                        map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+                else:
+                    st.sidebar.error(
+                        f"0 valid continental U.S. sites found "
+                        f"({custom_validation_result.skipped_count:,} row(s) skipped). "
+                        "Adjust column mapping or inspect skipped rows below."
+                    )
+
+                if custom_validation_result.skipped_count > 0:
+                    with st.sidebar.expander(
+                        f"⚠️ View issues ({custom_validation_result.skipped_count:,} skipped)",
+                        expanded=False,
+                    ):
+                        st.dataframe(
+                            custom_validation_result.issues_df,
+                            hide_index=True,
+                            width="stretch",
+                        )
+                        st.download_button(
+                            "⬇️ Download Validation Report (CSV)",
+                            data=export_validation_issues_csv(custom_validation_result.issues_df),
+                            file_name="custom_sites_validation_issues.csv",
+                            mime="text/csv",
+                            key=f"download_custom_issues_{upload_fp}",
+                            width="stretch",
+                        )
 
     full_iso_mode = st.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",
@@ -2181,7 +2469,7 @@ def render_app() -> None:
     st.sidebar.markdown("---")
     st.sidebar.header("⚖️ Equity & Policy Filters")
     env_lookup_disabled = is_lookup_disabled_by_env() if HAS_TRACT_LOOKUP else True
-    st.sidebar.checkbox(
+    live_lookup_enabled = st.sidebar.checkbox(
         "Enable On-Demand Census/ArcGIS Tract Lookup",
         value=not env_lookup_disabled,
         disabled=env_lookup_disabled,
@@ -2270,9 +2558,21 @@ def render_app() -> None:
                 active_polygon = validated_polygon
 
     if not active_polygon:
-        st.info(
-            "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
-        )
+        if input_mode == CONTROL_UPLOAD_CUSTOM_SITES:
+            if custom_upload_filename is None:
+                st.info(
+                    "👆 Upload a CSV or GeoJSON file of candidate sites in the sidebar "
+                    "(or download the sample CSV template) to enrich and rank your portfolio."
+                )
+            else:
+                st.warning(
+                    f"⚠️ No valid continental U.S. candidate sites were found in `{custom_upload_filename}`. "
+                    "Adjust the column mapping or inspect the skipped rows report in the sidebar."
+                )
+        else:
+            st.info(
+                "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
+            )
         st.stop()
 
     # ---------------------------------------------------------
@@ -2292,9 +2592,7 @@ def render_app() -> None:
     }
     if show_eia_debug:
         with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if st.button(
-                "🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True
-            ):
+            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
@@ -2323,13 +2621,26 @@ def render_app() -> None:
     trans_cap = FULL_ISO_TRANSMISSION_CAP if full_iso_mode else MAX_TRANSMISSION_ROWS
     truncated_layers: list[str] = []
 
-    with st.spinner(
-        "Loading regional charging stations, candidate sites, and transmission corridors..."
-    ):
+    spinner_label = (
+        "Enriching uploaded custom sites against EV chargers, transmission lines, and census tracts..."
+        if input_mode == CONTROL_UPLOAD_CUSTOM_SITES
+        else "Loading regional charging stations, candidate sites, and transmission corridors..."
+    )
+    with st.spinner(spinner_label):
         try:
-            cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
-            )
+            if input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None:
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_custom_sites_dataset(
+                        custom_points_json,
+                        polygon_str,
+                        candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                        charger_cap=chg_cap,
+                    )
+                )
+            else:
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
+                )
             df = cached_df.copy(deep=True)
             chargers_df = cached_chargers_df.copy(deep=True)
             truncated_layers.extend(site_trunc)
@@ -2356,6 +2667,13 @@ def render_app() -> None:
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
+
+    if custom_validation_result is not None and custom_validation_result.skipped_count > 0:
+        st.warning(
+            f"⚠️ **{custom_upload_filename}:** Scored {custom_validation_result.valid_count:,} valid site(s) "
+            f"and skipped {custom_validation_result.skipped_count:,} invalid row(s). "
+            "Open **View issues** in the sidebar to inspect row numbers or download the validation report."
+        )
 
     if truncated_layers:
         st.warning("⚠️ Hit safety ceiling: " + ", ".join(truncated_layers) + ".")
@@ -2440,7 +2758,25 @@ def render_app() -> None:
     centroid = active_polygon.centroid
     dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
     focus_point = st.session_state.get("lod_focus_point")
-    effective_zoom = 10.5 if focus_point else dynamic_zoom
+    default_view_lat = focus_point[0] if focus_point else centroid.y
+    default_view_lon = focus_point[1] if focus_point else centroid.x
+    default_view_zoom = 10.5 if focus_point else dynamic_zoom
+    nav_context_key = f"{primary_iso_code}:{len(polygon_str)}:{hash(polygon_str)}"
+
+    nav_controls_fn = getattr(_a11y_controls, "render_map_navigation_controls", None)
+    if callable(nav_controls_fn):
+        nav_lat, nav_lon, nav_zoom = nav_controls_fn(
+            key_prefix="national_map_view",
+            default_lat=default_view_lat,
+            default_lon=default_view_lon,
+            default_zoom=default_view_zoom,
+            context_key=nav_context_key,
+            label="Map Navigation Controls (Keyboard & Single-Pointer)",
+        )
+    else:
+        nav_lat, nav_lon, nav_zoom = default_view_lat, default_view_lon, default_view_zoom
+
+    effective_zoom = nav_zoom
     effective_render_mode = render_mode
 
     layers, lod_notes = build_viewport_deck_layers(
@@ -2488,8 +2824,8 @@ def render_app() -> None:
         )
 
     view_state = pdk.ViewState(
-        latitude=focus_point[0] if focus_point else centroid.y,
-        longitude=focus_point[1] if focus_point else centroid.x,
+        latitude=nav_lat,
+        longitude=nav_lon,
         zoom=effective_zoom,
         pitch=camera_pitch,
         bearing=camera_bearing,
@@ -2558,30 +2894,36 @@ def render_app() -> None:
     with header_col:
         st.subheader(f"🏆 Ranked Candidate Shortlist ({len(ranked_df):,} sites)")
 
-    csv_payload = export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
-    geojson_payload = (
-        export_shortlist_geojson(ranked_df)
-        if not ranked_df.empty
-        else b'{"type":"FeatureCollection","features":[]}'
-    )
+    def _build_csv_payload() -> bytes:
+        return export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
+
+    def _build_geojson_payload() -> bytes:
+        return (
+            export_shortlist_geojson(ranked_df)
+            if not ranked_df.empty
+            else b'{"type":"FeatureCollection","features":[]}'
+        )
+
     with csv_col:
         st.download_button(
             "⬇️ Export Ranked CSV",
-            data=csv_payload,
+            data=_build_csv_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
+            on_click="ignore",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_csv",
         )
     with geojson_col:
         st.download_button(
             "🗺️ Export GeoJSON",
-            data=geojson_payload,
+            data=_build_geojson_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
+            on_click="ignore",
             disabled=ranked_df.empty,
-            use_container_width=True,
+            width="stretch",
             key="national_download_geojson",
         )
 
@@ -2598,10 +2940,51 @@ def render_app() -> None:
         )
 
     # ---------------------------------------------------------
-    # Dossier + One-Click Local Detail Zoom & Target Sanity Check
+    # Site Due Diligence Dossier & Synced Keyboard Selector
     # ---------------------------------------------------------
     st.markdown("---")
-    st.subheader("📋 Site Due Diligence Dossier")
+    dossier_title_col, dossier_selector_col = st.columns([1.4, 2.0])
+    with dossier_title_col:
+        st.subheader("📋 Site Due Diligence Dossier")
+
+    # Build unified catalog of candidate sites and active hubs for keyboard selection
+    site_catalog: dict[str, tuple[dict[str, Any], str]] = {}
+    site_labels: dict[str, str] = {}
+    site_centers: dict[str, tuple[float, float]] = {}
+
+    if not ranked_df.empty:
+        for idx, row in ranked_df.iterrows():
+            row_dict = row.to_dict()
+            s_title = normalize_text_field(
+                row_dict.get("site_title") or row_dict.get("site_name"),
+                f"Candidate Site #{idx}",
+            )
+            s_lat = _safe_float(row_dict.get("source_lat"), 0.0)
+            s_lon = _safe_float(row_dict.get("source_lon"), 0.0)
+            status_txt = normalize_text_field(row_dict.get("status"), "Candidate")
+            site_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
+            if site_id not in site_catalog:
+                site_catalog[site_id] = (row_dict, "candidate")
+                site_labels[site_id] = f"{s_title} — {status_txt}"
+                site_centers[site_id] = (s_lat, s_lon)
+
+    if not chargers_df.empty:
+        for idx, row in chargers_df.iterrows():
+            row_dict = row.to_dict()
+            c_title = normalize_text_field(
+                row_dict.get("site_title") or row_dict.get("station_name"),
+                f"Active Hub #{idx}",
+            )
+            c_lat = _safe_float(row_dict.get("lat"), 0.0)
+            c_lon = _safe_float(row_dict.get("lon"), 0.0)
+            net_txt = normalize_text_field(row_dict.get("ev_network"), "Unspecified Network")
+            ports_txt = normalize_text_field(row_dict.get("ports_display"), "Active Hub")
+            site_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
+            if site_id not in site_catalog:
+                site_catalog[site_id] = (row_dict, "charger")
+                site_labels[site_id] = f"{c_title} — {net_txt} ({ports_txt})"
+                site_centers[site_id] = (c_lat, c_lon)
+
     selected_site, site_type = parse_map_selection(map_selection)
     if selected_site is None and table_selection and getattr(table_selection, "selection", None):
         rows = table_selection.selection.get("rows", [])
@@ -2609,50 +2992,81 @@ def render_app() -> None:
             selected_site = ranked_df.iloc[rows[0]].to_dict()
             site_type = "candidate"
 
-    if selected_site and site_type == "hexagon":
-        pos = selected_site.get("position") or [0.0, 0.0]
-        h_lon, h_lat = float(pos[0]), float(pos[1])
-        h_count = len(selected_site.get("points") or [])
-        z_col1, z_col2 = st.columns([1, 5])
-        with z_col1:
-            if st.button("🔎 Zoom to Bin", use_container_width=True):
-                st.session_state["lod_focus_point"] = (h_lat, h_lon)
-                st.rerun()
-        with z_col2:
-            if focus_point and st.button("🌐 Reset ISO View"):
-                st.session_state.pop("lod_focus_point", None)
-                st.rerun()
-        st.markdown(f"### Aggregated Hexagon Bin ({h_count:,} points)")
-        st.markdown(
-            f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to individual clickable stations and local arcs."
+    pointer_selected_id: str | None = None
+    if selected_site is not None and site_type in {"candidate", "charger"}:
+        p_title = normalize_text_field(
+            selected_site.get("site_title")
+            or selected_site.get("site_name")
+            or selected_site.get("station_name"),
+            "",
         )
-    elif selected_site:
-        s_lat = float(selected_site.get("source_lat", selected_site.get("lat", 0.0)))
-        s_lon = float(selected_site.get("source_lon", selected_site.get("lon", 0.0)))
-        t_lat = selected_site.get("target_lat")
-        t_lon = selected_site.get("target_lon")
-        nearest_name = normalize_text_field(selected_site.get("nearest_charger"), "Unknown Charger")
+        p_lat = _safe_float(selected_site.get("source_lat", selected_site.get("lat")), 0.0)
+        p_lon = _safe_float(selected_site.get("source_lon", selected_site.get("lon")), 0.0)
+        candidate_id = f"{site_type}:{p_title}:{p_lat:.5f}:{p_lon:.5f}"
+        if candidate_id in site_catalog:
+            pointer_selected_id = candidate_id
 
-        z_col1, z_col2 = st.columns([1, 5])
-        with z_col1:
-            if st.button("🔎 Zoom to Detail", use_container_width=True):
-                st.session_state["lod_focus_point"] = (s_lat, s_lon)
-                st.rerun()
-        with z_col2:
-            if focus_point and st.button("🌐 Reset ISO View"):
-                st.session_state.pop("lod_focus_point", None)
-                st.rerun()
-        st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
-        st.markdown(
-            f"**Type:** `{site_type}` · **Coords:** `{s_lat:.5f}, {s_lon:.5f}` · "
-            f"**Nearest DCFC:** `{nearest_name}` (`{format_distance(selected_site.get('dist_miles'))} mi`)"
+    sync_map_fn = getattr(_a11y_controls, "sync_selection_from_map", None)
+    synced_select_fn = getattr(_a11y_controls, "render_synced_selectbox", None)
+    focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
+
+    if callable(sync_map_fn) and site_catalog:
+        sync_map_fn(
+            state_prefix="national_site",
+            selector_key="national_site_selector",
+            map_selected_id=pointer_selected_id,
+            valid_ids=site_catalog.keys(),
         )
-        if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
-            st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
-    else:
-        st.info(
-            "Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density."
-        )
+    keyboard_selected_id: str | None = None
+    with dossier_selector_col:
+        if callable(synced_select_fn) and site_catalog:
+            keyboard_selected_id = synced_select_fn(
+                label="Site Selector (Keyboard & Screen Reader Alternative)",
+                options=list(site_catalog.keys()),
+                format_func=lambda sid: site_labels.get(sid, str(sid)),
+                state_prefix="national_site",
+                selector_key="national_site_selector",
+                placeholder="Select a candidate site or active EV hub...",
+                help_text="Keyboard-accessible alternative to clicking 3D map markers.",
+                center_lookup=site_centers,
+                map_key_prefix="national_map_view",
+                focus_min_zoom=10.5,
+            )
+
+    if selected_site is None and keyboard_selected_id and keyboard_selected_id in site_catalog:
+        selected_site, site_type = site_catalog[keyboard_selected_id]
+    elif (
+        st.session_state.get("national_site_source") == "selector"
+        and keyboard_selected_id
+        and keyboard_selected_id in site_catalog
+        and pointer_selected_id != keyboard_selected_id
+    ):
+        selected_site, site_type = site_catalog[keyboard_selected_id]
+
+    def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
+        if callable(focus_map_fn):
+            focus_map_fn("national_map_view", target_lat, target_lon, min_zoom=10.5)
+
+    def _on_dossier_reset() -> None:
+        st.session_state["national_map_view_lat"] = float(centroid.y)
+        st.session_state["national_map_view_lon"] = float(centroid.x)
+        st.session_state["national_map_view_zoom"] = float(dynamic_zoom)
+
+    render_site_dossier(
+        selected_site=selected_site,
+        site_type=site_type,
+        focus_point=focus_point,
+        tract_table_available=tract_table_available,
+        live_lookup_enabled=live_lookup_enabled,
+        verify_tract_fn=verify_site_tract if HAS_TRACT_LOOKUP else None,
+        format_j40_fn=format_j40_status if HAS_TRACT_LOOKUP else None,
+        format_30c_fn=format_30c_status if HAS_TRACT_LOOKUP else None,
+        iso_loads=iso_loads,
+        load_fetcher=fetch_real_time_grid_load,
+        ranked_df=ranked_df,
+        on_zoom_to_point=_on_dossier_zoom,
+        on_reset_view=_on_dossier_reset,
+    )
 
 
 if __name__ == "__main__":
