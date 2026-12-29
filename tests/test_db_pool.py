@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,12 +12,15 @@ import psycopg2.extensions
 import psycopg2.pool
 import pytest
 import streamlit as st
+from psycopg2 import extensions as pg_extensions
 from streamlit.testing.v1 import AppTest
+
+import db_pool
 
 APP_FILE = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
 
-class FakeCursor:
+class AppFakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.closed = False
@@ -55,9 +59,7 @@ class FakeCursor:
                 ("dist_miles",),
                 ("trans_dist_miles",),
             ]
-            self._rows = [
-                ("Test Station", -79.5, 40.0, "Test Charger", -79.4, 40.1, 2.5, 1.2)
-            ]
+            self._rows = [("Test Station", -79.5, 40.0, "Test Charger", -79.4, 40.1, 2.5, 1.2)]
         elif "FROM ev_chargers" in query:
             self.description = [
                 ("station_name",),
@@ -96,7 +98,7 @@ class FakeCursor:
             self.conn.cursors_closed += 1
 
 
-class FakeConnection:
+class AppFakeConnection:
     def __init__(self, dsn=None):
         self.dsn = dsn
         self.closed = 0
@@ -107,15 +109,13 @@ class FakeConnection:
         self.fail_on_query_num = None
         self.fail_transmission_error = None
         self._cursors = []
-        self.info = SimpleNamespace(
-            transaction_status=psycopg2.extensions.TRANSACTION_STATUS_IDLE
-        )
+        self.info = SimpleNamespace(transaction_status=psycopg2.extensions.TRANSACTION_STATUS_IDLE)
 
     def cursor(self):
         if self.closed:
             raise psycopg2.InterfaceError("connection already closed")
         self.cursors_created += 1
-        cur = FakeCursor(self)
+        cur = AppFakeCursor(self)
         self._cursors.append(cur)
         return cur
 
@@ -162,7 +162,7 @@ def test_concurrent_sessions_receive_distinct_connections():
     lock = threading.Lock()
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         with lock:
             connections.append(conn)
         return conn
@@ -179,7 +179,7 @@ def test_concurrent_sessions_receive_distinct_connections():
                     checked_out_ids.append(id(conn))
                 # Hold all connections simultaneously to prove isolation
                 barrier.wait(timeout=5)
-        except Exception as exc:
+        except (RuntimeError, psycopg2.Error, threading.BrokenBarrierError) as exc:
             with lock:
                 errors.append(exc)
 
@@ -204,7 +204,7 @@ def test_broken_connection_evicted_on_operational_and_wrapped_errors():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -243,7 +243,7 @@ def test_non_connection_error_rolls_back_and_reuses_connection():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -269,7 +269,7 @@ def test_stale_closed_connection_in_pool_is_discarded_on_checkout():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -278,7 +278,7 @@ def test_stale_closed_connection_in_pool_is_discarded_on_checkout():
         patch.object(st, "secrets", {"DATABASE_URL": "postgresql://fake/db"}),
     ):
         # Simulate the idle connection in the pool being closed externally
-        pool = ns["get_db_pool"]()
+        ns["get_db_pool"]()
         stale_conn = connections[0]
         stale_conn.closed = 2
 
@@ -293,7 +293,7 @@ def test_pool_exhaustion_raises_pool_error_cleanly():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -316,7 +316,7 @@ def test_apptest_sessions_cursor_cleanup_and_disconnect_recovery():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -376,9 +376,7 @@ def test_apptest_sessions_cursor_cleanup_and_disconnect_recovery():
 
 
 def test_apptest_handles_pool_error_without_unbound_local_error():
-    fake_response = SimpleNamespace(
-        json=lambda: {"response": {"data": []}}
-    )
+    fake_response = SimpleNamespace(json=lambda: {"response": {"data": []}})
 
     class ExhaustedPool:
         def getconn(self):
@@ -415,7 +413,7 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = FakeConnection(*args, **kwargs)
+        conn = AppFakeConnection(*args, **kwargs)
         conn.fail_transmission_error = psycopg2.ProgrammingError("invalid geometry")
         connections.append(conn)
         return conn
@@ -445,15 +443,6 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
         assert connections[0].closed == 0
         assert connections[0].rollbacks == 1
         assert connections[0].cursors_created == connections[0].cursors_closed
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from unittest.mock import patch
-
-import psycopg2
-import pytest
-from psycopg2 import extensions as pg_extensions
-
-import db_pool
 
 
 class FakeCursor:
@@ -520,9 +509,7 @@ class FakeConnection:
         self.fail_rollback = fail_rollback
         self.autocommit = autocommit
         self.status = pg_extensions.STATUS_READY
-        self.info = SimpleNamespace(
-            transaction_status=pg_extensions.TRANSACTION_STATUS_IDLE
-        )
+        self.info = SimpleNamespace(transaction_status=pg_extensions.TRANSACTION_STATUS_IDLE)
         self.rollback_calls = 0
         self.executed_queries: list[str] = []
         self.cursors: list[FakeCursor] = []
