@@ -9,10 +9,11 @@ import os
 import sys
 import time
 import warnings
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Callable, Generic, TypeVar
+from enum import StrEnum
+from typing import Any, Generic, TypeVar
 
 import folium
 import numpy as np
@@ -208,7 +209,7 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 
 
-class DataStatus(str, Enum):
+class DataStatus(StrEnum):
     LIVE = "LIVE"
     DEGRADED = "DEGRADED"
     UNAVAILABLE = "UNAVAILABLE"

@@ -16,7 +16,7 @@ import json
 import os
 import tempfile
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import geopandas as gpd
@@ -324,7 +324,7 @@ def build_tracts_dataframe(
         "irs_30c_vintage": IRS_30C_VINTAGE,
         "census_vintage": CENSUS_VINTAGE,
         "scope": {"states": states or "ALL", "counties": counties or "ALL"},
-        "refreshed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "refreshed_at_utc": datetime.now(UTC).isoformat(),
         "sources": {
             "census_tracts": CENSUS_2020_US_TRACTS_URL,
             "census_crosswalk": CENSUS_2020_2010_REL_NATL_URL,
