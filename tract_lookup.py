@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 from ev_grid_shared import tract_lookup as _impl
 
 DEFAULT_LOOKUP_PATH = Path(__file__).resolve().parent / "data" / "tract_eligibility.csv.gz"
 
 
-def load_eligibility_table(path: Optional[Union[str, Path]] = None) -> dict[str, dict[str, Any]]:
+def load_eligibility_table(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
     return _impl.load_eligibility_table(DEFAULT_LOOKUP_PATH if path is None else path)
 
 
@@ -26,3 +26,7 @@ def lookup_tract_eligibility(lat: float, lon: float, **kwargs: Any) -> _impl.Tra
 
 def __getattr__(name: str) -> Any:
     return getattr(_impl, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(dir(_impl)))
