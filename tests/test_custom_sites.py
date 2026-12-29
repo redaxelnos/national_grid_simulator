@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import psycopg2
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -622,3 +623,210 @@ def test_app_selection_mode_includes_upload_custom_sites_and_shows_prompt() -> N
         mode_radio.set_value(CONTROL_UPLOAD_CUSTOM_SITES).run()
         assert not at.exception
         assert any("Upload a CSV or GeoJSON file" in info.value for info in at.info)
+
+
+def _make_mock_db_handles():
+    fake_sa_conn = MagicMock()
+    fake_sa_conn.__enter__.return_value = fake_sa_conn
+    fake_engine = MagicMock()
+    fake_engine.connect.return_value = fake_sa_conn
+
+    fake_cursor = MagicMock()
+    fake_cursor.__enter__.return_value = fake_cursor
+    fake_cursor.fetchall.return_value = [("station_name",), ("ports",), ("ev_network",)]
+    fake_db_conn = MagicMock()
+    fake_db_conn.__enter__.return_value = fake_db_conn
+    fake_db_conn.cursor.return_value = fake_cursor
+    return fake_engine, fake_sa_conn, fake_db_conn
+
+
+def test_fetch_iso_and_custom_datasets_rollback_on_missing_tract_table() -> None:
+    sample_row = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Site",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "nearest_charger_ports": 8,
+                "nearest_charger_network": "Tesla",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 1.5,
+                "trans_dist_miles": 0.9,
+            }
+        ]
+    )
+    nearby_chargers = pd.DataFrame(
+        [
+            {
+                "station_name": "Nearby Hub",
+                "ports": 4,
+                "ev_network": "EVgo",
+                "lon": -83.0200,
+                "lat": 39.9500,
+            }
+        ]
+    )
+    poly_json = json.dumps(
+        build_buffered_bounding_polygon(
+            pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+        ).__geo_interface__
+    )
+    points_json = serialize_custom_points_payload(
+        pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+    )
+
+    # 1. fetch_iso_full_dataset rolls back, falls back, and pre-resolves ISOs
+    iso_engine, iso_sa_conn, iso_db_conn = _make_mock_db_handles()
+    iso_sqls: list[str] = []
+
+    def iso_read_sql(sql, conn, params=None):
+        iso_sqls.append(sql)
+        if "census_tracts_eligibility" in sql:
+            raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+        if "FROM fuel_stations" in sql:
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=iso_engine),
+        patch.object(ngs, "get_db_connection", return_value=iso_db_conn),
+        patch("pandas.read_sql", side_effect=iso_read_sql),
+    ):
+        iso_df, iso_chargers, iso_tract_ok, iso_trunc = ngs.fetch_iso_full_dataset(poly_json)
+
+    assert iso_tract_ok is False
+    assert iso_trunc == []
+    iso_sa_conn.rollback.assert_called_once()
+    assert len(iso_sqls) == 3
+    assert "census_tracts_eligibility" not in iso_sqls[1]
+    assert {"site_iso_code", "site_iso_name"}.issubset(iso_df.columns)
+    assert {"site_iso_code", "site_iso_name"}.issubset(iso_chargers.columns)
+
+    # 2. fetch_custom_sites_dataset rolls back, falls back, and keeps its return schema
+    custom_engine, custom_sa_conn, custom_db_conn = _make_mock_db_handles()
+    custom_sqls: list[str] = []
+
+    def custom_read_sql(sql, conn, params=None):
+        custom_sqls.append(sql)
+        if "census_tracts_eligibility" in sql:
+            raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+        if "jsonb_to_recordset" in sql:
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=custom_engine),
+        patch.object(ngs, "get_db_connection", return_value=custom_db_conn),
+        patch("pandas.read_sql", side_effect=custom_read_sql),
+    ):
+        custom_df, custom_chargers, custom_tract_ok, custom_trunc = ngs.fetch_custom_sites_dataset(
+            points_json, poly_json
+        )
+
+    assert custom_tract_ok is False
+    assert custom_trunc == []
+    custom_sa_conn.rollback.assert_called_once()
+    assert len(custom_sqls) == 3
+    assert "census_tracts_eligibility" not in custom_sqls[1]
+    assert "site_iso_code" not in custom_df.columns
+    assert "site_iso_code" not in custom_chargers.columns
+
+
+def test_fetch_iso_and_custom_datasets_reconnect_retries() -> None:
+    sample_row = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Site",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 1.5,
+                "trans_dist_miles": 0.9,
+            }
+        ]
+    )
+    nearby_chargers = pd.DataFrame(
+        [
+            {
+                "station_name": "Nearby Hub",
+                "ports": 4,
+                "ev_network": "EVgo",
+                "lon": -83.02,
+                "lat": 39.95,
+            }
+        ]
+    )
+    poly_json = json.dumps(
+        build_buffered_bounding_polygon(
+            pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+        ).__geo_interface__
+    )
+    points_json = serialize_custom_points_payload(
+        pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+    )
+
+    # 1. OperationalError on attempt 1 -> reset_db_connection + succeeds on attempt 2
+    engine1, _, db_conn1 = _make_mock_db_handles()
+    iso_attempts = {"count": 0}
+
+    def iso_flaky_read_sql(sql, conn, params=None):
+        if "FROM fuel_stations" in sql:
+            iso_attempts["count"] += 1
+            if iso_attempts["count"] == 1:
+                raise psycopg2.OperationalError("server closed connection")
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine1),
+        patch.object(ngs, "get_db_connection", return_value=db_conn1),
+        patch.object(ngs, "reset_db_connection") as mock_reset_iso,
+        patch("pandas.read_sql", side_effect=iso_flaky_read_sql),
+    ):
+        iso_df, _, tract_ok, _ = ngs.fetch_iso_full_dataset(poly_json)
+
+    assert len(iso_df) == 1
+    assert tract_ok is True
+    mock_reset_iso.assert_called_once()
+
+    # 2. InterfaceError on attempt 1 for custom sites -> reset_db_connection + succeeds on attempt 2
+    engine2, _, db_conn2 = _make_mock_db_handles()
+    custom_attempts = {"count": 0}
+
+    def custom_flaky_read_sql(sql, conn, params=None):
+        if "jsonb_to_recordset" in sql:
+            custom_attempts["count"] += 1
+            if custom_attempts["count"] == 1:
+                raise psycopg2.InterfaceError("connection already closed")
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine2),
+        patch.object(ngs, "get_db_connection", return_value=db_conn2),
+        patch.object(ngs, "reset_db_connection") as mock_reset_custom,
+        patch("pandas.read_sql", side_effect=custom_flaky_read_sql),
+    ):
+        custom_df, _, custom_tract_ok, _ = ngs.fetch_custom_sites_dataset(points_json, poly_json)
+
+    assert len(custom_df) == 1
+    assert custom_tract_ok is True
+    mock_reset_custom.assert_called_once()
+
+    # 3. Persistent OperationalError exhausts 2 attempts and re-raises
+    st.cache_data.clear()
+    engine3, _, db_conn3 = _make_mock_db_handles()
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine3),
+        patch.object(ngs, "get_db_connection", return_value=db_conn3),
+        patch.object(ngs, "reset_db_connection") as mock_reset_fail,
+        patch("pandas.read_sql", side_effect=psycopg2.OperationalError("still down")),
+        pytest.raises(psycopg2.OperationalError, match="still down"),
+    ):
+        ngs.fetch_iso_full_dataset(poly_json)
+
+    assert mock_reset_fail.call_count == 2

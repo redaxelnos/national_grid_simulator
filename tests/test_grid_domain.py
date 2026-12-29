@@ -992,3 +992,27 @@ def test_enrich_candidate_sites_structural_regression_no_axis1_apply_or_duplicat
         assert fn_src.count('["site_iso_code"].map(') >= 4, (
             f"{fn_name} must map all 4 ISO load columns via .map(...)"
         )
+
+
+def test_float_coercion_helpers_preserve_1d_error_messages_and_none_handling():
+    """Shared float coercion helpers preserve module-specific 1D ValueError text and None -> NaN."""
+    import math
+
+    from grid_domain import iso as iso_mod
+    from grid_domain import metrics as metrics_mod
+
+    assert math.isnan(iso_mod._to_float_or_nan(None))
+    assert math.isnan(metrics_mod._to_float_or_nan(None))
+    assert math.isnan(iso_mod._to_float_or_nan("not-a-number"))
+
+    with pytest.raises(ValueError, match=r"^Coordinate sequences must be one-dimensional\.$"):
+        resolve_site_isos([[-79.9959, -86.1581]], [[40.4406, 39.7684]])
+
+    with pytest.raises(ValueError, match=r"^Input sequences must be one-dimensional\.$"):
+        compute_grid_stresses([[1.0, 2.0]])
+
+    with pytest.raises(ValueError, match=r"^Input sequences must be one-dimensional\.$"):
+        classify_stress_tiers([[70.0, 80.0]], [[1.0, 2.0]])
+
+    with pytest.raises(ValueError, match=r"^Input sequences must be one-dimensional\.$"):
+        classify_distance_tiers([[1.0, 2.0]])
