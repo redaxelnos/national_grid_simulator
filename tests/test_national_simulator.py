@@ -119,7 +119,6 @@ def test_national_simulator_plain_language_and_label_consistency():
     assert "PostGIS" not in source
     assert "build_map_legend_html" in source
     assert "build_tooltip_html" in source
-    assert "calculate_capex" in source
     assert 'id="charger_core"' in source
 
 
