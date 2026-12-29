@@ -2,36 +2,36 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-from enum import Enum
 import json
 import logging
 import math
 import os
 import sys
 import time
-from typing import Any, Callable, Generic, TypeVar
 import warnings
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Generic, TypeVar
 
 import folium
-from folium.plugins import Draw
 import numpy as np
 import pandas as pd
 import psycopg2
-from psycopg2.pool import ThreadedConnectionPool
 import pydeck as pdk
 import requests
+import streamlit as st
+from folium.plugins import Draw
+from psycopg2.pool import ThreadedConnectionPool
 from shapely.geometry import MultiPolygon, Polygon, box, shape
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
-import streamlit as st
 from streamlit_folium import st_folium
 
 from grid_domain import (
     ARC_TARGET_RGBA,
-    ARCHITECTURES,
     BASELINE_REGION_LOAD_PCT,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
@@ -47,15 +47,11 @@ from grid_domain import (
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     MODE_STRESS_INDEX,
-    POWER_OPTIONS,
     SHARED_METHODOLOGY_SECTIONS,
     STRESS_CRITICAL_THRESHOLD,
-    STRESS_MODERATE_THRESHOLD,
-    UNMAPPED_ISO_CODE,
     VISUAL_MODES,
     build_map_legend_html,
     build_tooltip_html,
-    calculate_capex,
     classify_distance_tier,
     classify_stress_tier,
     compute_grid_stress,
@@ -114,6 +110,7 @@ try:
         make_unverified_result,
         resolve_tract_from_geoid,
     )
+
     HAS_TRACT_LOOKUP = True
 except ImportError:
     HAS_TRACT_LOOKUP = False
@@ -152,7 +149,7 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 
 
-class DataStatus(str, Enum):
+class DataStatus(StrEnum):
     LIVE = "LIVE"
     DEGRADED = "DEGRADED"
     UNAVAILABLE = "UNAVAILABLE"
@@ -215,8 +212,7 @@ def _iso_bounds(info: dict[str, Any]) -> tuple[float, float, float, float]:
 
 
 MAX_CUSTOM_POLYGON_AREA_DEG2 = max(
-    (b[2] - b[0]) * (b[3] - b[1])
-    for b in (_iso_bounds(info) for info in ISO_FOOTPRINTS.values())
+    (b[2] - b[0]) * (b[3] - b[1]) for b in (_iso_bounds(info) for info in ISO_FOOTPRINTS.values())
 )
 
 STYLE_MAP = {
@@ -234,12 +230,29 @@ PDK_STYLE_MAP: dict[str, str] = {
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 NOMINATIM_HEADERS = {"User-Agent": "NationalEVGridSimulator/1.0"}
 STREET_ADDRESS_TYPES = {
-    "house", "building", "road", "street", "residential", "apartments",
-    "commercial", "industrial", "retail", "amenity", "shop", "office",
-    "address", "yes",
+    "house",
+    "building",
+    "road",
+    "street",
+    "residential",
+    "apartments",
+    "commercial",
+    "industrial",
+    "retail",
+    "amenity",
+    "shop",
+    "office",
+    "address",
+    "yes",
 }
 STREET_ADDRESS_CLASSES = {
-    "building", "highway", "amenity", "shop", "office", "tourism", "leisure",
+    "building",
+    "highway",
+    "amenity",
+    "shop",
+    "office",
+    "tourism",
+    "leisure",
 }
 
 ISO_COMMERCIAL_RATE_PRESETS = {
@@ -427,7 +440,9 @@ def get_db_connection():
                 break
             db_pool.putconn(candidate, close=True)
         if conn is None:
-            raise psycopg2.InterfaceError("Unable to acquire an open database connection from pool.")
+            raise psycopg2.InterfaceError(
+                "Unable to acquire an open database connection from pool."
+            )
         yield conn
     except Exception as exc:
         if _is_connection_error(exc) or (conn is not None and getattr(conn, "closed", 0) != 0):
@@ -558,7 +573,10 @@ def validate_custom_polygon(geom_dict: Any):
 
     geom_type = geom_dict.get("type")
     if geom_type not in ("Polygon", "MultiPolygon"):
-        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom_type}')."
+        return (
+            None,
+            f"Only Polygon or MultiPolygon boundaries are supported (received '{geom_type}').",
+        )
 
     _, precheck_err = _validate_geojson_coordinates(geom_dict, MAX_CUSTOM_POLYGON_VERTICES)
     if precheck_err:
@@ -570,7 +588,10 @@ def validate_custom_polygon(geom_dict: Any):
         return None, "Could not parse drawn geometry into a valid polygon."
 
     if not isinstance(geom, (Polygon, MultiPolygon)):
-        return None, f"Only Polygon or MultiPolygon boundaries are supported (received '{geom.geom_type}')."
+        return (
+            None,
+            f"Only Polygon or MultiPolygon boundaries are supported (received '{geom.geom_type}').",
+        )
 
     if geom.is_empty:
         return None, "Drawn polygon is empty. Please draw a closed area on the map."
@@ -592,7 +613,10 @@ def validate_custom_polygon(geom_dict: Any):
                     return None, "Drawn polygon contains non-finite coordinates."
 
     if not geom.is_valid:
-        return None, "Drawn polygon is invalid or self-intersecting. Please draw a simple closed boundary."
+        return (
+            None,
+            "Drawn polygon is invalid or self-intersecting. Please draw a simple closed boundary.",
+        )
 
     if geom.area <= 0:
         return None, "Drawn polygon must enclose a non-zero area."
@@ -755,8 +779,12 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
     return DEFAULT_CANDIDATES_QUERY.format(
         sub_ports_col="e.nearest_charger_ports",
         sub_network_col="e.nearest_charger_network",
-        sub_ports_expr="e_sub.ports AS nearest_charger_ports" if has_ports else "NULL::integer AS nearest_charger_ports",
-        sub_network_expr="e_sub.ev_network AS nearest_charger_network" if has_network else "NULL::text AS nearest_charger_network",
+        sub_ports_expr="e_sub.ports AS nearest_charger_ports"
+        if has_ports
+        else "NULL::integer AS nearest_charger_ports",
+        sub_network_expr="e_sub.ev_network AS nearest_charger_network"
+        if has_network
+        else "NULL::text AS nearest_charger_network",
     )
 
 
@@ -822,10 +850,16 @@ def fetch_iso_full_dataset(
                     df: pd.DataFrame
                     if callable(build_candidates_query):
                         try:
-                            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+                            tract_sql = (
+                                build_candidates_query(include_tracts=True).strip().rstrip(";")
+                            )
                             if tract_sql.count("%s") == 1:
                                 bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                                df = pd.read_sql(bounded_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
+                                df = pd.read_sql(
+                                    bounded_sql,
+                                    sa_conn,
+                                    params=(polygon_geojson, candidate_cap + 1),
+                                )
                             else:
                                 df = pd.read_sql(tract_sql, sa_conn, params=(polygon_geojson,))
                             tract_table_available = True
@@ -833,13 +867,19 @@ def fetch_iso_full_dataset(
                             if "census_tracts_eligibility" in str(tract_err).lower():
                                 sa_conn.rollback()
                                 fallback_sql = _build_fallback_candidates_query(charger_cols)
-                                df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
+                                df = pd.read_sql(
+                                    fallback_sql,
+                                    sa_conn,
+                                    params=(polygon_geojson, candidate_cap + 1),
+                                )
                                 tract_table_available = False
                             else:
                                 raise
                     else:
                         fallback_sql = _build_fallback_candidates_query(charger_cols)
-                        df = pd.read_sql(fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1))
+                        df = pd.read_sql(
+                            fallback_sql, sa_conn, params=(polygon_geojson, candidate_cap + 1)
+                        )
 
                     if len(df) > candidate_cap:
                         truncated.append(f"candidate sites (capped at {candidate_cap:,})")
@@ -854,16 +894,16 @@ def fetch_iso_full_dataset(
                         truncated.append(f"EV chargers (capped at {charger_cap:,})")
                         chargers_df = chargers_df.iloc[:charger_cap].copy()
 
-                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
+                if not df.empty and {"nearest_charger", "target_lon", "target_lat"}.issubset(
+                    df.columns
+                ):
                     target_cols = ["nearest_charger", "target_lon", "target_lat"]
                     if "nearest_charger_ports" in df.columns:
                         target_cols.append("nearest_charger_ports")
                     if "nearest_charger_network" in df.columns:
                         target_cols.append("nearest_charger_network")
                     target_chargers = (
-                        df[target_cols]
-                        .drop_duplicates(subset=["target_lon", "target_lat"])
-                        .copy()
+                        df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
                     )
                     target_chargers = target_chargers.rename(
                         columns={
@@ -879,14 +919,19 @@ def fetch_iso_full_dataset(
                     if "ev_network" not in target_chargers.columns:
                         target_chargers["ev_network"] = None
                     chargers_df = pd.concat(
-                        [chargers_df, target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]]],
+                        [
+                            chargers_df,
+                            target_chargers[["station_name", "ports", "ev_network", "lon", "lat"]],
+                        ],
                         ignore_index=True,
                     ).drop_duplicates(subset=["lon", "lat"], keep="first")
 
                 return df, chargers_df, tract_table_available, truncated
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             last_exc = exc
-            logger.warning("PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1)
+            logger.warning(
+                "PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1
+            )
             reset_db_connection()
     assert last_exc is not None
     raise last_exc
@@ -911,7 +956,10 @@ def fetch_transmission_lines(
             return extract_transmission_paths(rows), truncated
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             last_exc = exc
-            logger.warning("PostGIS transmission query connection error on attempt %s; reconnecting.", attempt + 1)
+            logger.warning(
+                "PostGIS transmission query connection error on attempt %s; reconnecting.",
+                attempt + 1,
+            )
             reset_db_connection()
     assert last_exc is not None
     raise last_exc
@@ -925,7 +973,9 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
-def probe_eia_endpoint(respondent: str, timeout: tuple[float, float] = (5.0, 25.0)) -> dict[str, Any]:
+def probe_eia_endpoint(
+    respondent: str, timeout: tuple[float, float] = (5.0, 25.0)
+) -> dict[str, Any]:
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     cleaned_key = (eia_key or "").strip()
     info: dict[str, Any] = {
@@ -978,7 +1028,13 @@ def probe_eia_endpoint(respondent: str, timeout: tuple[float, float] = (5.0, 25.
             else:
                 info["error"] = _redact_api_error(str(exc), cleaned_key)
 
-            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or status in (429, 500, 502, 503, 504)
+            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or status in (
+                429,
+                500,
+                502,
+                503,
+                504,
+            )
             if retryable and attempt < len(backoffs):
                 time.sleep(backoffs[attempt])
                 continue
@@ -1209,7 +1265,9 @@ def enrich_active_chargers(
     ]
 
     if "ev_network" in out.columns:
-        out["ev_network"] = out["ev_network"].map(lambda v: normalize_text_field(v, "Unspecified Network"))
+        out["ev_network"] = out["ev_network"].map(
+            lambda v: normalize_text_field(v, "Unspecified Network")
+        )
     else:
         out["ev_network"] = "Unspecified Network"
 
@@ -1300,9 +1358,9 @@ def _bucket_points_for_lod(
     work = df.copy()
     if focus_point is not None:
         f_lat, f_lon = focus_point
-        local_mask = (
-            (work[lat_col] - f_lat).abs() <= 0.65
-        ) & ((work[lon_col] - f_lon).abs() <= 0.65)
+        local_mask = ((work[lat_col] - f_lat).abs() <= 0.65) & (
+            (work[lon_col] - f_lon).abs() <= 0.65
+        )
         local_df = work[local_mask]
         if len(local_df) >= 25:
             return local_df.iloc[:max_rows].copy(), True
@@ -1359,7 +1417,9 @@ def _build_all_points_density_df(
     return pd.concat(frames, ignore_index=True)
 
 
-def _filter_valid_arc_endpoints(df: pd.DataFrame, max_span_miles: float = MAX_ARC_SPAN_MILES) -> pd.DataFrame:
+def _filter_valid_arc_endpoints(
+    df: pd.DataFrame, max_span_miles: float = MAX_ARC_SPAN_MILES
+) -> pd.DataFrame:
     required = {"source_lon", "source_lat", "target_lon", "target_lat"}
     if df is None or df.empty or not required.issubset(df.columns):
         return pd.DataFrame()
@@ -1395,9 +1455,18 @@ def _append_guarded_arc_layer(
     top_n_arcs: int = DEFAULT_TOP_N_ARCS,
     is_stress_mode: bool = True,
 ) -> None:
-    if not (show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty):
+    if not (
+        show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty
+    ):
         return
-    required = {"source_lon", "source_lat", "target_lon", "target_lat", "arc_color", "arc_target_color"}
+    required = {
+        "source_lon",
+        "source_lat",
+        "target_lon",
+        "target_lat",
+        "arc_color",
+        "arc_target_color",
+    }
     if not required.issubset(candidates_df.columns):
         return
 
@@ -1423,12 +1492,16 @@ def _append_guarded_arc_layer(
 
     scores = pd.to_numeric(arc_df[sort_col], errors="coerce").fillna(0.0)
     s_min, s_max = float(scores.min()), float(scores.max())
-    norm = (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
+    norm = (
+        (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
+    )
 
     arc_df["arc_width"] = (1.1 + norm * 3.9).round(2)
     arc_df["arc_height"] = (0.35 + norm * 0.90).round(2)
     arc_df["arc_color"] = [
-        [c[0], c[1], c[2], int(70 + n * 145)] if isinstance(c, (list, tuple)) and len(c) >= 3 else [255, 107, 158, 180]
+        [c[0], c[1], c[2], int(70 + n * 145)]
+        if isinstance(c, (list, tuple)) and len(c) >= 3
+        else [255, 107, 158, 180]
         for c, n in zip(arc_df["arc_color"], norm, strict=True)
     ]
 
@@ -1579,7 +1652,9 @@ def build_viewport_deck_layers(
             lat_col="source_lat",
             lon_col="source_lon",
             max_rows=LOD_CANDIDATE_RENDER_CAP,
-            priority_col="real_grid_stress" if "real_grid_stress" in candidates_df.columns else None,
+            priority_col="real_grid_stress"
+            if "real_grid_stress" in candidates_df.columns
+            else None,
             focus_point=focus_point,
         )
         charger_render, chg_bucketed = _bucket_points_for_lod(
@@ -2041,7 +2116,9 @@ def render_app() -> None:
                 active_polygon = validated_polygon
 
     if not active_polygon:
-        st.info("👆 Select a regional balancing authority or draw a custom boundary to evaluate sites.")
+        st.info(
+            "👆 Select a regional balancing authority or draw a custom boundary to evaluate sites."
+        )
         st.stop()
 
     # ---------------------------------------------------------
@@ -2053,10 +2130,17 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
-    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     if show_eia_debug:
         with st.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if st.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True):
+            if st.button(
+                "🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", use_container_width=True
+            ):
                 _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)
@@ -2085,10 +2169,12 @@ def render_app() -> None:
     trans_cap = FULL_ISO_TRANSMISSION_CAP if full_iso_mode else MAX_TRANSMISSION_ROWS
     truncated_layers: list[str] = []
 
-    with st.spinner("Loading regional charging stations, candidate sites, and transmission corridors..."):
+    with st.spinner(
+        "Loading regional charging stations, candidate sites, and transmission corridors..."
+    ):
         try:
-            cached_df, cached_chargers_df, tract_table_available, site_trunc = fetch_iso_full_dataset(
-                polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap
+            cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
             )
             df = cached_df.copy(deep=True)
             chargers_df = cached_chargers_df.copy(deep=True)
@@ -2104,7 +2190,9 @@ def render_app() -> None:
                 trans_df = pd.DataFrame()
         except Exception as exc:
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
-                st.error("Database Configuration Required: set `DATABASE_URL` in Streamlit secrets.")
+                st.error(
+                    "Database Configuration Required: set `DATABASE_URL` in Streamlit secrets."
+                )
             else:
                 logger.exception("Regional spatial database query failed")
                 st.error("Unable to query the regional spatial database.")
@@ -2136,7 +2224,9 @@ def render_app() -> None:
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
 
-    ranked_df = compute_suitability_scores(df, shortlist_weights) if not df.empty else pd.DataFrame()
+    ranked_df = (
+        compute_suitability_scores(df, shortlist_weights) if not df.empty else pd.DataFrame()
+    )
     chargers_df = enrich_active_chargers(
         chargers_df=chargers_df,
         iso_loads=iso_loads,
@@ -2144,9 +2234,13 @@ def render_app() -> None:
     )
 
     if not df.empty:
-        active_isos: dict[str, str] = dict(zip(df["site_iso_code"], df["site_iso_name"], strict=True))
+        active_isos: dict[str, str] = dict(
+            zip(df["site_iso_code"], df["site_iso_name"], strict=True)
+        )
     elif not chargers_df.empty:
-        active_isos = dict(zip(chargers_df["site_iso_code"], chargers_df["site_iso_name"], strict=True))
+        active_isos = dict(
+            zip(chargers_df["site_iso_code"], chargers_df["site_iso_name"], strict=True)
+        )
     else:
         centroid = active_polygon.centroid
         active_isos = dict(get_iso_for_point(centroid.x, centroid.y))
@@ -2159,7 +2253,9 @@ def render_app() -> None:
     with col2:
         if metric_val > 0:
             with st.container(key="critical_kpi_alert"):
-                st.metric(metric_label, f"{metric_val:,}", delta="Action required", delta_color="inverse")
+                st.metric(
+                    metric_label, f"{metric_val:,}", delta="Action required", delta_color="inverse"
+                )
         else:
             st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
     col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
@@ -2181,7 +2277,10 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # PyDeck 3D Visualization Layer (Bucketed LOD Default)
     # ---------------------------------------------------------
-    show_candidates = layer_focus in ["Comparative (Both Layers)", "Candidate Gas Station Retrofits Only"]
+    show_candidates = layer_focus in [
+        "Comparative (Both Layers)",
+        "Candidate Gas Station Retrofits Only",
+    ]
     show_chargers = layer_focus in ["Comparative (Both Layers)", "Existing EV Charging Hubs Only"]
 
     centroid = active_polygon.centroid
@@ -2277,7 +2376,9 @@ def render_app() -> None:
     )
 
     st.markdown(
-        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs and not lod_notes["arcs_guarded"]),
+        build_map_legend_html(
+            is_stress_mode=is_stress_mode, show_arcs=show_arcs and not lod_notes["arcs_guarded"]
+        ),
         unsafe_allow_html=True,
     )
 
@@ -2395,7 +2496,9 @@ def render_app() -> None:
         if t_lat is not None and t_lon is not None and pd.notna(t_lat) and pd.notna(t_lon):
             st.caption(f"Arc target sanity check: `{float(t_lat):.5f}, {float(t_lon):.5f}`")
     else:
-        st.info("Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density.")
+        st.info(
+            "Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density."
+        )
 
 
 if __name__ == "__main__":
