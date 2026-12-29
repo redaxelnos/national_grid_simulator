@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import sys
+import time
 import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -687,10 +688,10 @@ def _get_eia_http_session() -> requests.Session:
 
 def probe_eia_endpoint(
     respondent: str,
-    timeout: float = 12.0,
+    timeout: float | tuple[float, float] = (5.0, 25.0),
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
-    """Run a non-cached diagnostic probe against EIA v2 without leaking secrets."""
+    """Run a non-cached diagnostic probe against EIA v2 with bounded retries."""
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     cleaned_key = (eia_key or "").strip()
     info: dict[str, Any] = {
@@ -699,6 +700,7 @@ def probe_eia_endpoint(
         "key_present": bool(cleaned_key and cleaned_key != "YOUR_EIA_API_KEY_HERE"),
         "key_len": len(cleaned_key),
         "http_status": None,
+        "attempts": 0,
         "row_count": 0,
         "paired_periods": 0,
         "latest_period": None,
@@ -722,19 +724,37 @@ def probe_eia_endpoint(
         ("length", "48"),
     ]
     http_session = session if session is not None else _get_eia_http_session()
-    try:
-        resp = http_session.get(url, params=params, timeout=timeout)
-        info["http_status"] = resp.status_code
-        resp.raise_for_status()
-        payload = resp.json()
-    except (requests.RequestException, ValueError, TypeError) as exc:
-        detail = getattr(exc, "response", None)
-        if detail is not None:
-            info["http_status"] = getattr(detail, "status_code", info["http_status"])
-            info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
-        else:
-            info["error"] = _redact_api_error(str(exc), cleaned_key)
-        return info
+    payload: Any = None
+    backoffs = (0.75, 1.5)
+    for attempt in range(len(backoffs) + 1):
+        info["attempts"] = attempt + 1
+        try:
+            resp = http_session.get(url, params=params, timeout=timeout)
+            info["http_status"] = resp.status_code
+            resp.raise_for_status()
+            payload = resp.json()
+            info["error"] = None
+            break
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            detail = getattr(exc, "response", None)
+            status = getattr(detail, "status_code", None) if detail is not None else None
+            if status is not None:
+                info["http_status"] = status
+                info["error"] = _redact_api_error(getattr(detail, "text", str(exc)), cleaned_key)
+            else:
+                info["error"] = _redact_api_error(str(exc), cleaned_key)
+
+            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or status in (
+                429,
+                500,
+                502,
+                503,
+                504,
+            )
+            if retryable and attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            return info
 
     if isinstance(payload, dict) and payload.get("error"):
         err = payload["error"]
@@ -773,8 +793,8 @@ def probe_eia_endpoint(
 
 
 @st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
-def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    """Fetch live EIA-930 demand/forecast load ratio directly from EIA v2."""
+def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
+    """Cached EIA-930 v2 fetch without session_state side effects."""
     probe = probe_eia_endpoint(respondent, session=_get_eia_http_session())
     if probe["computed_load_pct"] is not None and not probe["error"]:
         return (
@@ -787,6 +807,26 @@ def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
     logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
     return BASELINE_REGION_LOAD_PCT, False, source
+
+
+def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
+    """Fetch live EIA-930 load with last-known-good session fallback before 70.0% baseline."""
+    load_pct, is_live, source = _fetch_eia_cached(respondent)
+    try:
+        last_good = st.session_state.setdefault("eia_last_good", {})
+    except (AttributeError, RuntimeError, KeyError):
+        return load_pct, is_live, source
+
+    if is_live:
+        last_good[respondent] = (load_pct, source)
+        return load_pct, True, source
+
+    cached_good = last_good.get(respondent)
+    if cached_good:
+        stale_pct, stale_source = cached_good
+        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
+
+    return load_pct, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:

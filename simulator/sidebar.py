@@ -22,8 +22,8 @@ from grid_domain import (
     get_or_fetch_iso_load,
 )
 from simulator.data_access import (
+    _fetch_eia_cached,
     _get_secret,
-    fetch_real_time_grid_load,
     geocode_location,
     probe_eia_endpoint,
 )
@@ -262,8 +262,8 @@ def render_sidebar_telemetry_status(
                 key="refresh_eia_cache_btn",
                 use_container_width=True,
             ):
-                if hasattr(fetch_real_time_grid_load, "clear"):
-                    fetch_real_time_grid_load.clear()
+                if hasattr(_fetch_eia_cached, "clear"):
+                    _fetch_eia_cached.clear()
                 st.rerun()
             probe_res = probe_eia_endpoint(primary_code)
             st.json(
@@ -273,6 +273,7 @@ def render_sidebar_telemetry_status(
                     "key_present": probe_res["key_present"],
                     "key_len": probe_res["key_len"],
                     "http_status": probe_res["http_status"],
+                    "attempts": probe_res.get("attempts", 0),
                     "row_count": probe_res["row_count"],
                     "paired_periods": probe_res["paired_periods"],
                     "latest_period": probe_res["latest_period"],

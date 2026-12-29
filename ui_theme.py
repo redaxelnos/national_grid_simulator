@@ -129,9 +129,14 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
     }}
 
     [data-testid="stDeckGlJsonChart"],
-    [data-testid="stDeckGlJsonChart"] iframe {{
+    [data-testid="stDeckGlJsonChart"] iframe,
+    iframe[title="streamlit_folium.st_folium"],
+    .leaflet-container,
+    .leaflet-tile-pane {{
         color-scheme: normal;
-        background-color: var(--grid-bg-primary);
+        filter: none !important;
+        mix-blend-mode: normal !important;
+        background-color: var(--grid-bg-primary) !important;
     }}
 
     [data-testid="stMetricValue"],

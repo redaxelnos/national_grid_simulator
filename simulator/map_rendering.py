@@ -30,9 +30,9 @@ STYLE_MAP: dict[str, str] = {
 }
 
 PDK_STYLE_MAP: dict[str, str] = {
-    "Voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
-    "Positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-    "Dark Matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+    "Voyager": "road",
+    "Positron": "light",
+    "Dark Matter": "dark",
 }
 
 
@@ -384,21 +384,25 @@ def render_3d_telemetry_map(
         show_arcs=show_arcs,
     )
 
-    deck = pdk.Deck(
-        map_style=PDK_STYLE_MAP.get(basemap_style, PDK_STYLE_MAP["Dark Matter"]),
-        initial_view_state=pdk.ViewState(
+    deck_kwargs: dict[str, Any] = {
+        "map_style": PDK_STYLE_MAP.get(basemap_style, "dark"),
+        "initial_view_state": pdk.ViewState(
             latitude=view_lat,
             longitude=view_lon,
             zoom=view_zoom,
             pitch=45,
             bearing=0,
         ),
-        layers=layers,
-        tooltip={
+        "layers": layers,
+        "tooltip": {
             "html": build_tooltip_html(include_iso_telemetry=True),
             "style": get_pydeck_tooltip_style(),
         },
-    )
+    }
+    try:
+        deck = pdk.Deck(map_provider="carto", **deck_kwargs)
+    except TypeError:
+        deck = pdk.Deck(**deck_kwargs)
 
     selection_event = st.pydeck_chart(
         deck,
