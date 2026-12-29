@@ -1364,6 +1364,8 @@ def _append_guarded_arc_layer(
     show_candidates: bool,
     force_arcs: bool,
     lod_notes: dict[str, Any],
+    top_n_arcs: int = 350,
+    is_stress_mode: bool = True,
 ) -> None:
     if not (show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty):
         return
@@ -1375,20 +1377,29 @@ def _append_guarded_arc_layer(
         lod_notes["arcs_guarded"] = True
         return
 
-    arc_df = candidates_df
-    if len(arc_df) > MAX_FORCED_ARCS:
-        sort_col = "real_grid_stress" if "real_grid_stress" in arc_df.columns else "dist_miles"
-        arc_df = (
-            arc_df.sort_values(sort_col, ascending=False)
-            if sort_col in arc_df.columns
-            else arc_df
-        ).iloc[:MAX_FORCED_ARCS]
+    sort_col = (
+        "suitability_score"
+        if "suitability_score" in candidates_df.columns
+        else ("real_grid_stress" if is_stress_mode else "dist_miles")
+    )
+
+    arc_df = candidates_df.sort_values(sort_col, ascending=False).copy()
+    cap = min(max(1, int(top_n_arcs)), MAX_FORCED_ARCS) if force_arcs else max(1, int(top_n_arcs))
+    if len(arc_df) > cap:
+        arc_df = arc_df.iloc[:cap].copy()
         lod_notes["arcs_sampled"] = len(arc_df)
 
-    arc_df = arc_df.copy()
-    arc_df["arc_color"] = arc_df["arc_color"].apply(
-        lambda c: [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-    )
+    scores = pd.to_numeric(arc_df[sort_col], errors="coerce").fillna(0.0)
+    s_min, s_max = float(scores.min()), float(scores.max())
+    norm = (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
+
+    arc_df["arc_width"] = (1.2 + norm * 4.3).round(2)
+    arc_df["arc_height"] = (0.35 + norm * 0.95).round(2)
+    arc_df["arc_color"] = [
+        [c[0], c[1], c[2], int(75 + n * 145)] if isinstance(c, (list, tuple)) and len(c) >= 3 else [255, 107, 158, 180]
+        for c, n in zip(arc_df["arc_color"], norm, strict=True)
+    ]
+
     layers.append(
         pdk.Layer(
             "ArcLayer",
@@ -1398,9 +1409,13 @@ def _append_guarded_arc_layer(
             get_target_position=["target_lon", "target_lat"],
             get_source_color="arc_color",
             get_target_color="arc_target_color",
-            get_width=1.5,
-            get_tilt=10,
-            pickable=False,
+            get_width="arc_width",
+            width_min_pixels=1,
+            width_max_pixels=6,
+            get_height="arc_height",
+            get_tilt=12,
+            pickable=True,
+            auto_highlight=True,
         )
     )
     lod_notes["arcs_rendered"] = len(arc_df)
@@ -1419,6 +1434,7 @@ def build_viewport_deck_layers(
     is_stress_mode: bool,
     hex_radius_m: int = 1800,
     hex_elevation_scale: float = 8.0,
+    top_n_arcs: int = 350,
     uncapped_all_points: bool = False,
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
@@ -1515,6 +1531,8 @@ def build_viewport_deck_layers(
             show_candidates=show_candidates,
             force_arcs=force_arcs,
             lod_notes=lod_notes,
+            top_n_arcs=top_n_arcs,
+            is_stress_mode=is_stress_mode,
         )
         return layers, lod_notes
 
@@ -1548,6 +1566,8 @@ def build_viewport_deck_layers(
         show_candidates=show_candidates,
         force_arcs=force_arcs,
         lod_notes=lod_notes,
+        top_n_arcs=top_n_arcs,
+        is_stress_mode=is_stress_mode,
     )
 
     if show_candidates and cand_render is not None and not cand_render.empty:
@@ -1651,6 +1671,8 @@ def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str 
     sel_objects = map_selection.selection.get("objects", {})
     if sel_objects.get("candidate_sites"):
         return sel_objects["candidate_sites"][0], "candidate"
+    if sel_objects.get("charger_distance_arcs"):
+        return sel_objects["charger_distance_arcs"][0], "candidate"
     if sel_objects.get("charger_core"):
         return sel_objects["charger_core"][0], "charger"
     if sel_objects.get("all_points_hexagon"):
@@ -1851,6 +1873,14 @@ def render_app() -> None:
         value=8.0,
         step=1.0,
     )
+    top_n_arcs = st.sidebar.slider(
+        "Top-N Impact Arcs",
+        min_value=50,
+        max_value=2500,
+        value=350,
+        step=50,
+        help="Draws the highest-priority corridors first, weighted by suitability/stress for width, height, and opacity.",
+    )
     uncapped_all_points = st.sidebar.checkbox(
         "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
         value=False,
@@ -1933,8 +1963,8 @@ def render_app() -> None:
             [
                 "**Full-Dataset WebGL Modes**",
                 "* `HexagonLayer (All Points)` and `HeatmapLayer (All Points)` aggregate every fetched candidate site and EV hub without dropping rows.",
-                "* Safe guards automatically disable `ArcLayer` above 5,000 candidates (unless sampled via override) and `charger_halo` above 1,500 hubs.",
-                "* Clicking a hexagon bin summarizes the cell; click **Zoom to Detail** to switch to individual clickable stations and local arcs.",
+                "* Impact arcs scale width, height, and opacity by priority and are guarded above 5,000 candidates unless overridden.",
+                "* Clicking a hexagon bin summarizes the cell; click **Zoom to Bin** to switch to individual clickable stations and local arcs.",
             ]
         )
         st.markdown("\n\n".join(methodology_blocks))
@@ -2146,6 +2176,7 @@ def render_app() -> None:
         is_stress_mode=is_stress_mode,
         hex_radius_m=hex_radius_m,
         hex_elevation_scale=hex_elevation_scale,
+        top_n_arcs=top_n_arcs,
         uncapped_all_points=uncapped_all_points,
         force_arcs=force_arcs,
         focus_point=focus_point,
@@ -2155,7 +2186,7 @@ def render_app() -> None:
     if lod_notes["arcs_guarded"]:
         guard_bits.append(f"ArcLayer auto-guarded above {MAX_SAFE_ARCS:,} candidates")
     elif lod_notes["arcs_sampled"]:
-        guard_bits.append(f"ArcLayer sampled to top {lod_notes['arcs_sampled']:,}")
+        guard_bits.append(f"ArcLayer showing top {lod_notes['arcs_sampled']:,} impact arcs")
     if lod_notes["halos_guarded"]:
         guard_bits.append(f"halos auto-guarded above {MAX_HALO_CHARGERS:,} hubs")
     guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
@@ -2184,16 +2215,32 @@ def render_app() -> None:
         bearing=camera_bearing,
     )
 
-    tooltip = {
-        "html": build_tooltip_html(include_iso_telemetry=True),
-        "style": {
-            "backgroundColor": "rgba(13, 17, 23, 0.96)",
-            "color": "#f0f6fc",
-            "border": "1px solid #30363d",
-            "borderRadius": "6px",
-            "fontSize": "0.8125rem",
-        },
-    }
+    if effective_render_mode == "HexagonLayer (All Points)" and not lod_notes["arcs_rendered"]:
+        tooltip = {
+            "html": (
+                "<b>Aggregated Density Bin</b><br/>"
+                "Elevation Value: {elevationValue}<br/>"
+                "Color Value: {colorValue}"
+            ),
+            "style": {
+                "backgroundColor": "rgba(13, 17, 23, 0.96)",
+                "color": "#f0f6fc",
+                "border": "1px solid #30363d",
+                "borderRadius": "6px",
+                "fontSize": "0.8125rem",
+            },
+        }
+    else:
+        tooltip = {
+            "html": build_tooltip_html(include_iso_telemetry=True),
+            "style": {
+                "backgroundColor": "rgba(13, 17, 23, 0.96)",
+                "color": "#f0f6fc",
+                "border": "1px solid #30363d",
+                "borderRadius": "6px",
+                "fontSize": "0.8125rem",
+            },
+        }
 
     r = pdk.Deck(
         map_style=PDK_STYLE_MAP.get(basemap_style, "light"),
@@ -2315,7 +2362,7 @@ def render_app() -> None:
             f"**Nearest DCFC:** `{format_distance(selected_site.get('dist_miles'))} mi`"
         )
     else:
-        st.info("Click a map marker, hexagon bin, or table row to inspect site details and zoom to full local density.")
+        st.info("Click a map marker, arc, hexagon bin, or table row to inspect site details and zoom to full local density.")
 
 
 if __name__ == "__main__":
