@@ -249,8 +249,8 @@ def test_suitability_ranking_weights_control_top_n_impact_arcs():
     ev_arc_data = next(layer for layer in ev_layers if layer.type == "ArcLayer").data
     equity_arc_data = next(layer for layer in equity_layers if layer.type == "ArcLayer").data
 
-    assert [row["site_title"] for row in ev_arc_data] == ["Desert Site A"]
-    assert [row["site_title"] for row in equity_arc_data] == ["Equity Site B"]
+    assert [(row["source_lon"], row["source_lat"]) for row in ev_arc_data] == [(-80.01, 40.44)]
+    assert [(row["source_lon"], row["source_lat"]) for row in equity_arc_data] == [(-80.05, 40.46)]
 
 
 def test_dynamic_legend_hides_disabled_layers_and_supports_density_modes():
