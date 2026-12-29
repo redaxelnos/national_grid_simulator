@@ -616,6 +616,57 @@ def validate_custom_polygon(geom_dict: Any):
     return geom, None
 
 
+def clear_focus_state(session_state) -> None:
+    """Clear local zoom focus coordinates and any temporary Zoom-to-Bin mode override."""
+    session_state.pop("lod_focus_point", None)
+    session_state.pop("lod_focus_render_mode", None)
+
+
+def sync_focus_state_for_scope(session_state, scope_signature: str) -> bool:
+    """Reset local focus state whenever the active region or custom boundary changes."""
+    previous_scope = session_state.get("active_scope_signature")
+    changed = previous_scope is not None and previous_scope != scope_signature
+    if changed:
+        clear_focus_state(session_state)
+    session_state["active_scope_signature"] = scope_signature
+    return changed
+
+
+def resolve_effective_render_mode(
+    render_mode: str,
+    focus_point: tuple[float, float] | None,
+    focus_render_mode: str | None = None,
+) -> str:
+    """Switch from HexagonLayer to individual clickable columns after clicking Zoom to Bin."""
+    if focus_point and focus_render_mode and render_mode == "HexagonLayer (All Points)":
+        return focus_render_mode
+    return render_mode
+
+
+def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any]:
+    """Build the PyDeck hover tooltip for the active render mode."""
+    style = {
+        "backgroundColor": "rgba(13, 17, 23, 0.96)",
+        "color": "#f0f6fc",
+        "border": "1px solid #30363d",
+        "borderRadius": "6px",
+        "fontSize": "0.8125rem",
+    }
+    if effective_render_mode == "HexagonLayer (All Points)":
+        return {
+            "html": (
+                "<b>Aggregated Density Bin</b><br/>"
+                "Elevation Value: {elevationValue}<br/>"
+                "Color Value: {colorValue}"
+            ),
+            "style": style,
+        }
+    return {
+        "html": build_tooltip_html(include_iso_telemetry=True),
+        "style": style,
+    }
+
+
 def reset_drawn_boundary_state(session_state) -> None:
     drawing_exact_keys = {
         "drawn_boundary",
@@ -625,10 +676,12 @@ def reset_drawn_boundary_state(session_state) -> None:
         "custom_boundary_geojson",
         "custom_boundary_source",
         "custom_boundary_last_draw_json",
+        "active_scope_signature",
     }
     for key in list(session_state.keys()):
         if str(key).startswith("interactive_map_") or key in drawing_exact_keys:
             del session_state[key]
+    clear_focus_state(session_state)
     session_state["draw_reset_nonce"] = int(session_state.get("draw_reset_nonce", 0)) + 1
 
 
@@ -1579,7 +1632,11 @@ def build_viewport_deck_layers(
             lat_col="source_lat",
             lon_col="source_lon",
             max_rows=LOD_CANDIDATE_RENDER_CAP,
-            priority_col="real_grid_stress" if "real_grid_stress" in candidates_df.columns else None,
+            priority_col=(
+                "suitability_score"
+                if "suitability_score" in candidates_df.columns
+                else ("real_grid_stress" if "real_grid_stress" in candidates_df.columns else None)
+            ),
             focus_point=focus_point,
         )
         charger_render, chg_bucketed = _bucket_points_for_lod(
@@ -1821,6 +1878,7 @@ def render_app() -> None:
     )
 
     active_polygon = None
+    selected_iso_key = None
     selected_iso_info = None
     map_center = list(DEFAULT_MAP_CENTER)
     map_zoom = DEFAULT_MAP_ZOOM
@@ -2040,6 +2098,10 @@ def render_app() -> None:
             if not validation_error:
                 active_polygon = validated_polygon
 
+    scope_polygon_str = canonicalize_polygon_geojson(active_polygon) if active_polygon else "none"
+    scope_signature = f"{input_mode}:{selected_iso_key or 'custom'}:{scope_polygon_str}"
+    sync_focus_state_for_scope(st.session_state, scope_signature)
+
     if not active_polygon:
         st.info("👆 Select a regional balancing authority or draw a custom boundary to evaluate sites.")
         st.stop()
@@ -2188,11 +2250,15 @@ def render_app() -> None:
     dynamic_zoom = compute_zoom_for_bounds(active_polygon.bounds)
     focus_point = st.session_state.get("lod_focus_point")
     effective_zoom = 10.5 if focus_point else dynamic_zoom
-    effective_render_mode = render_mode
+    effective_render_mode = resolve_effective_render_mode(
+        render_mode=render_mode,
+        focus_point=focus_point,
+        focus_render_mode=st.session_state.get("lod_focus_render_mode"),
+    )
 
     layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
-        candidates_df=df,
+        candidates_df=ranked_df,
         chargers_df=chargers_df,
         show_transmission=show_transmission,
         show_arcs=show_arcs,
@@ -2219,20 +2285,31 @@ def render_app() -> None:
     guard_suffix = f" ({'; '.join(guard_bits)})" if guard_bits else ""
 
     if effective_render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
-        st.caption(
+        map_status_caption = (
             f"{effective_render_mode}: aggregating all {lod_notes['candidates_rendered'] + lod_notes['chargers_rendered']:,} points "
             f"({lod_notes['candidates_rendered']:,} candidates + {lod_notes['chargers_rendered']:,} hubs) with zero rows dropped{guard_suffix}."
         )
     elif lod_notes["bucketed"]:
-        st.caption(
+        map_status_caption = (
             f"LOD view active: rendering {lod_notes['candidates_rendered']:,} of {len(df):,} candidates and "
             f"{lod_notes['chargers_rendered']:,} of {len(chargers_df):,} hubs{guard_suffix}."
         )
     else:
-        st.caption(
+        map_status_caption = (
             f"Uncapped view active: rendering {lod_notes['candidates_rendered']:,} candidates and "
             f"{lod_notes['chargers_rendered']:,} hubs{guard_suffix}."
         )
+
+    if focus_point:
+        caption_col, reset_col = st.columns([5, 1])
+        with caption_col:
+            st.caption(map_status_caption)
+        with reset_col:
+            if st.button("🌐 Reset ISO View", key="reset_iso_view_map_btn", use_container_width=True):
+                clear_focus_state(st.session_state)
+                st.rerun()
+    else:
+        st.caption(map_status_caption)
 
     view_state = pdk.ViewState(
         latitude=focus_point[0] if focus_point else centroid.y,
@@ -2242,32 +2319,7 @@ def render_app() -> None:
         bearing=camera_bearing,
     )
 
-    if effective_render_mode == "HexagonLayer (All Points)" and not lod_notes["arcs_rendered"]:
-        tooltip = {
-            "html": (
-                "<b>Aggregated Density Bin</b><br/>"
-                "Elevation Value: {elevationValue}<br/>"
-                "Color Value: {colorValue}"
-            ),
-            "style": {
-                "backgroundColor": "rgba(13, 17, 23, 0.96)",
-                "color": "#f0f6fc",
-                "border": "1px solid #30363d",
-                "borderRadius": "6px",
-                "fontSize": "0.8125rem",
-            },
-        }
-    else:
-        tooltip = {
-            "html": build_tooltip_html(include_iso_telemetry=True),
-            "style": {
-                "backgroundColor": "rgba(13, 17, 23, 0.96)",
-                "color": "#f0f6fc",
-                "border": "1px solid #30363d",
-                "borderRadius": "6px",
-                "fontSize": "0.8125rem",
-            },
-        }
+    tooltip = build_deck_tooltip(effective_render_mode)
 
     r = pdk.Deck(
         map_style=PDK_STYLE_MAP.get(basemap_style, "light"),
@@ -2277,7 +2329,14 @@ def render_app() -> None:
     )
 
     st.markdown(
-        build_map_legend_html(is_stress_mode=is_stress_mode, show_arcs=show_arcs and not lod_notes["arcs_guarded"]),
+        build_map_legend_html(
+            is_stress_mode=is_stress_mode,
+            show_arcs=show_arcs and show_candidates and not lod_notes["arcs_guarded"],
+            show_candidates=show_candidates,
+            show_chargers=show_chargers,
+            show_transmission=show_transmission,
+            render_mode=effective_render_mode,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -2358,15 +2417,10 @@ def render_app() -> None:
         pos = selected_site.get("position") or [0.0, 0.0]
         h_lon, h_lat = float(pos[0]), float(pos[1])
         h_count = len(selected_site.get("points") or [])
-        z_col1, z_col2 = st.columns([1, 5])
-        with z_col1:
-            if st.button("🔎 Zoom to Bin", use_container_width=True):
-                st.session_state["lod_focus_point"] = (h_lat, h_lon)
-                st.rerun()
-        with z_col2:
-            if focus_point and st.button("🌐 Reset ISO View"):
-                st.session_state.pop("lod_focus_point", None)
-                st.rerun()
+        if st.button("🔎 Zoom to Bin"):
+            st.session_state["lod_focus_point"] = (h_lat, h_lon)
+            st.session_state["lod_focus_render_mode"] = RENDER_MODES[0]
+            st.rerun()
         st.markdown(f"### Aggregated Hexagon Bin ({h_count:,} points)")
         st.markdown(
             f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to individual clickable stations and local arcs."
@@ -2378,15 +2432,10 @@ def render_app() -> None:
         t_lon = selected_site.get("target_lon")
         nearest_name = normalize_text_field(selected_site.get("nearest_charger"), "Unknown Charger")
 
-        z_col1, z_col2 = st.columns([1, 5])
-        with z_col1:
-            if st.button("🔎 Zoom to Detail", use_container_width=True):
-                st.session_state["lod_focus_point"] = (s_lat, s_lon)
-                st.rerun()
-        with z_col2:
-            if focus_point and st.button("🌐 Reset ISO View"):
-                st.session_state.pop("lod_focus_point", None)
-                st.rerun()
+        if st.button("🔎 Zoom to Detail"):
+            st.session_state["lod_focus_point"] = (s_lat, s_lon)
+            st.session_state.pop("lod_focus_render_mode", None)
+            st.rerun()
         st.markdown(f"### {selected_site.get('site_title', 'Unknown Site')}")
         st.markdown(
             f"**Type:** `{site_type}` · **Coords:** `{s_lat:.5f}, {s_lon:.5f}` · "
