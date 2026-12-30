@@ -9,6 +9,14 @@ import a11y_helpers
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _read_simulator_sources() -> list[tuple[Path, str]]:
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    return [(path, path.read_text(encoding="utf-8")) for path in files]
+
+
 def test_build_heading_html_decouples_semantic_and_visual_levels():
     html_out = a11y_helpers.build_heading_html("Briefing <Panel>", level=2, visual_level=3)
     assert html_out == '<h2 class="a11y-heading a11y-h3">Briefing &lt;Panel&gt;</h2>'
@@ -42,21 +50,22 @@ def test_live_region_politeness_and_roles():
 
 
 def test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
-    dossier_source = (REPO_ROOT / "grid_domain" / "dossier.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    dossier_tree = ast.parse(dossier_source)
+    sources = _read_simulator_sources()
+    dossier_path = REPO_ROOT / "grid_domain" / "dossier.py"
+    all_sources = [*sources, (dossier_path, dossier_path.read_text(encoding="utf-8"))]
+    combined = "\n".join(text for _, text in all_sources)
 
-    assert "from a11y_helpers import" in source
-    assert "•" not in source
-    assert "st.subheader(" not in source
-    assert 'mount_live_region("national-alert-status"' in source
-    assert 'mount_live_region("national-kpi-status"' in source
-    assert 'mount_live_region("national-briefing-status"' in source
-    assert 'mount_live_region("national-capex-status"' in source
+    assert "from a11y_helpers import" in combined
+    assert "•" not in combined
+    assert "st.subheader(" not in combined
+    assert 'mount_live_region("national-alert-status"' in combined
+    assert 'mount_live_region("national-kpi-status"' in combined
+    assert 'mount_live_region("national-briefing-status"' in combined
+    assert 'mount_live_region("national-capex-status"' in combined
 
     heading_levels = []
-    for parsed_tree in (tree, dossier_tree):
+    for _, text in all_sources:
+        parsed_tree = ast.parse(text)
         for node in ast.walk(parsed_tree):
             if (
                 isinstance(node, ast.Call)
@@ -115,13 +124,13 @@ def test_build_accessible_table_html_renders_caption_and_scope():
 
 
 def test_national_grid_simulator_surfaces_insight_and_hides_emojis():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
     dossier_source = (REPO_ROOT / "grid_domain" / "dossier.py").read_text(encoding="utf-8")
-    assert 'id="charger_core"' in source
-    assert "Executive Insight:" in (source + "\n" + dossier_source)
-    assert "render_viz_summary(" in source
-    assert "render_accessible_table(" in source
-    assert "nat_keyboard_site_selector" in source
+    combined = "\n".join([*(text for _, text in _read_simulator_sources()), dossier_source])
+    assert 'id="charger_core"' in combined
+    assert "Executive Insight:" in combined
+    assert "render_viz_summary(" in combined
+    assert "render_accessible_table(" in combined
+    assert "nat_keyboard_site_selector" in combined
 
 
 def test_a11y_helpers_has_single_inject_and_heading_definitions():
@@ -205,7 +214,7 @@ def test_queue_and_flush_live_announcement_across_rerun():
 
 
 def test_national_grid_simulator_headings_lists_shortlist_and_live_regions():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    source = "\n".join(text for _, text in _read_simulator_sources())
     assert "render_semantic_list(" in source
     assert 'key_prefix="national_shortlist_a11y_table"' in source
     assert '"rank": "Rank"' in source

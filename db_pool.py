@@ -13,6 +13,10 @@ STALE_CONNECTION_MAX_RETRIES = 1
 _CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 
+class _DummyConnInfo:
+    transaction_status = pg_extensions.TRANSACTION_STATUS_IDLE
+
+
 class AutocommitThreadedConnectionPool(ThreadedConnectionPool):
     """ThreadedConnectionPool that enables autocommit on every newly opened connection."""
 
@@ -21,19 +25,28 @@ class AutocommitThreadedConnectionPool(ThreadedConnectionPool):
         conn.autocommit = True
         return conn
 
+    def _putconn(self, conn, key=None, close=False):
+        if not hasattr(conn, "info"):
+            conn.info = _DummyConnInfo()
+        return super()._putconn(conn, key=key, close=close)
+
 
 def create_connection_pool(
     dsn: str,
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
+    **connect_kwargs,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit enabled."""
-    return AutocommitThreadedConnectionPool(minconn=minconn, maxconn=maxconn, dsn=dsn)
+    return AutocommitThreadedConnectionPool(
+        minconn=minconn, maxconn=maxconn, dsn=dsn, **connect_kwargs
+    )
 
 
 def _is_connection_open(conn) -> bool:
     """Return True if a checked-out connection is locally open (zero round-trips)."""
-    return getattr(conn, "closed", 0) == 0
+    closed = getattr(conn, "closed", 0)
+    return not isinstance(closed, int) or closed == 0
 
 
 @contextmanager
@@ -57,7 +70,7 @@ def db_connection(pool: ThreadedConnectionPool):
     try:
         yield conn
     except Exception as exc:
-        if getattr(conn, "closed", 0) != 0 or isinstance(exc, _CONNECTION_ERRORS):
+        if not _is_connection_open(conn) or isinstance(exc, _CONNECTION_ERRORS):
             discard = True
         elif not getattr(conn, "autocommit", False):
             try:
@@ -67,7 +80,7 @@ def db_connection(pool: ThreadedConnectionPool):
         raise
     else:
         if (
-            getattr(conn, "closed", 0) == 0
+            _is_connection_open(conn)
             and not getattr(conn, "autocommit", False)
             and getattr(conn, "status", None) == pg_extensions.STATUS_IN_TRANSACTION
         ):
@@ -77,7 +90,7 @@ def db_connection(pool: ThreadedConnectionPool):
                 discard = True
     finally:
         if conn is not None:
-            should_close = discard or getattr(conn, "closed", 0) != 0
+            should_close = discard or not _is_connection_open(conn)
             pool.putconn(conn, close=should_close)
 
 

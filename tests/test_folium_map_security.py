@@ -72,7 +72,7 @@ def test_empty_secrets_emits_no_carto_key_in_folium_html(temp_secrets_toml):
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -83,7 +83,7 @@ def test_canary_carto_api_key_is_never_leaked_in_folium_html(temp_secrets_toml):
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert CANARY_CARTO_KEY not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
 
 
 @pytest.mark.parametrize(
@@ -114,7 +114,7 @@ def test_missing_secrets_file_renders_keyless_tiles_without_crashing(temp_secret
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -187,13 +187,19 @@ def test_create_folium_map_accepts_proxy_and_geojson_arguments():
 
 
 def test_source_has_single_create_folium_map_and_no_carto_api_key():
-    source = APP_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    create_folium_defs = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "create_folium_map"
-    ]
+    files = [APP_PATH, *sorted((REPO_ROOT / "simulator").glob("*.py"))]
+    create_folium_defs = []
+    combined_source = []
+    for py_file in files:
+        source = py_file.read_text(encoding="utf-8")
+        combined_source.append(source)
+        tree = ast.parse(source)
+        create_folium_defs.extend(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "create_folium_map"
+        )
+    full_source = "\n".join(combined_source)
     assert len(create_folium_defs) == 1
-    assert "CARTO_API_KEY" not in source
-    assert "?key=" not in source
+    assert "CARTO_API_KEY" not in full_source
+    assert "?key=" not in full_source

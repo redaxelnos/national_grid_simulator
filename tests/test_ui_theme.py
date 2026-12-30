@@ -140,7 +140,11 @@ def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
 
 
 def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> None:
-    src = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    src = "\n".join(path.read_text(encoding="utf-8") for path in files)
     assert ".stApp" not in src
     assert "#30363d" not in src
     assert not re.search(r"font-size\s*:\s*\d+(?:\.\d+)?px", src, re.IGNORECASE)

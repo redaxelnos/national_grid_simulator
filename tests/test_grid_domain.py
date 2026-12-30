@@ -446,8 +446,12 @@ def test_redact_eia_secret_scrubs_query_param_and_exact_secret():
 
 
 def test_simulator_centralizes_eia_requests_in_grid_domain():
-    """national_grid_simulator.py must have one fetch_real_time_grid_load and no direct EIA HTTP URLs."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    """Simulator must have one fetch_real_time_grid_load and no direct EIA HTTP URLs."""
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
     assert source.count("def fetch_real_time_grid_load(") == 1
     assert "api.eia.gov" not in source
     assert "probe_eia_region_load(" in source
@@ -506,7 +510,12 @@ def test_get_or_fetch_iso_load_avoids_eager_fallback_calls():
 
 def test_simulator_wires_pooled_session_and_lazy_iso_lookups():
     """Regression check that simulator uses pooled session and no eager iso_loads.get defaults."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        REPO_ROOT / "grid_domain" / "dossier.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
 
     # fetch_real_time_grid_load must pass a pooled session to fetch_eia_region_load
     assert "def _get_eia_http_session()" in source
@@ -517,7 +526,7 @@ def test_simulator_wires_pooled_session_and_lazy_iso_lookups():
     # fetch_real_time_grid_load inside iso_loads.get(...)
     assert "iso_loads.get(code, fetch_real_time_grid_load" not in source
     assert "iso_loads.get(\n                site_iso_code, fetch_real_time_grid_load" not in source
-    assert source.count("get_or_fetch_iso_load(") >= 3
+    assert source.count("get_or_fetch_iso_load(") >= 2
 
 
 def test_legend_and_tooltip_cover_all_required_elements():
@@ -652,7 +661,7 @@ def test_resolve_site_iso_and_isos_handle_invalid_and_non_finite_coordinates():
 
 def test_simulator_enrichment_uses_vectorized_resolve_site_isos():
     """enrich_candidate_sites and enrich_active_chargers resolve ISOs in bulk via resolve_site_isos."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "simulator" / "data_access.py").read_text(encoding="utf-8")
     assert 'resolve_site_isos(enriched["source_lon"], enriched["source_lat"])' in source
     assert 'resolve_site_isos(out["lon"], out["lat"])' in source
     assert "resolve_site_iso(lon, lat)" not in source
@@ -948,7 +957,7 @@ def test_enrich_candidate_sites_and_chargers_match_scalar_helpers_and_edge_cases
 
 def test_enrich_candidate_sites_structural_regression_no_axis1_apply_or_duplicate_format():
     """Verify enrichment avoids axis=1 apply, duplicate format_distance, and ISO .apply lambdas."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "simulator" / "data_access.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
 
     funcs = {

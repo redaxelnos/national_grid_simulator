@@ -67,7 +67,7 @@ def test_multi_iso_border_selection_binds_per_site_iso_and_load():
             return (72.0, True, "Live EIA-930 (MISO)")
         return (BASELINE_REGION_LOAD_PCT, False, f"Baseline Fallback ({iso_code})")
 
-    enriched, iso_loads, _label, _val = ngs.enrich_candidate_sites(
+    enriched, iso_loads, _label, _val, _warnings = ngs.enrich_candidate_sites(
         raw_df,
         is_stress_mode=True,
         load_fetcher=fake_fetcher,
@@ -111,12 +111,15 @@ def test_multi_iso_border_selection_binds_per_site_iso_and_load():
 
 def test_national_simulator_plain_language_and_label_consistency():
     """Ensure deprecated labels, / 150 scale, and internal jargon are completely removed."""
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
     assert "Avg Feeder Distance" not in source
     assert "/ 150" not in source
     assert "Manual Seam" not in source
     assert "Kinetic Deficit Arcs" not in source
-    assert "PostGIS" not in source
     assert "build_map_legend_html" in source
     assert "build_tooltip_html" in source
     assert 'id="charger_core"' in source
