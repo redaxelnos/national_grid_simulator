@@ -31,15 +31,8 @@ def load_tract_metadata(metadata_path: str | Path = DEFAULT_METADATA_PATH) -> di
     return {"dataset_vintage": DEFAULT_VINTAGE}
 
 
-def build_candidates_query(include_tracts: bool = True) -> str:
-    """
-    Build the PostGIS candidates_query SQL.
-
-    When `include_tracts=True`, performs a LEFT JOIN LATERAL point-in-polygon
-    join against the spatially indexed `census_tracts_eligibility` table using
-    `ST_Intersects(c.geom, tr.geom)` (LIMIT 1 prevents duplicate candidate rows
-    if a coordinate lies on a shared tract boundary).
-    """
+def _build_tract_sql_clauses(include_tracts: bool) -> tuple[str, str]:
+    """Build the SELECT and LEFT JOIN LATERAL clauses for census_tracts_eligibility."""
     if include_tracts:
         tract_select = """,
     tr.tract_geoid,
@@ -61,15 +54,65 @@ LEFT JOIN LATERAL (
     WHERE ST_Intersects(c.geom, t_elig.geom)
     LIMIT 1
 ) tr ON TRUE"""
-    else:
-        tract_select = """,
+        return tract_select, tract_join
+
+    tract_select = """,
     NULL::text AS tract_geoid,
     NULL::boolean AS is_j40_dac,
     NULL::text AS j40_basis,
     NULL::boolean AS is_30c_eligible,
     NULL::text AS section_30c_basis,
     NULL::text AS dataset_vintage"""
-        tract_join = ""
+    return tract_select, ""
+
+
+def _build_optional_charger_expressions(
+    charger_columns: set[str] | None,
+) -> tuple[str, str]:
+    """Build SQL SELECT expressions for optional nearest-charger ports and network columns."""
+    has_ports = (not charger_columns) or ("ports" in charger_columns)
+    has_network = bool(charger_columns and "ev_network" in charger_columns)
+    sub_ports_expr = (
+        "e_sub.ports AS nearest_charger_ports"
+        if has_ports
+        else "NULL::integer AS nearest_charger_ports"
+    )
+    sub_network_expr = (
+        "e_sub.ev_network AS nearest_charger_network"
+        if has_network
+        else "NULL::text AS nearest_charger_network"
+    )
+    return sub_ports_expr, sub_network_expr
+
+
+def _build_nearest_lateral_joins(charger_select_exprs: tuple[str, ...] = ()) -> str:
+    """Build shared CROSS JOIN LATERAL clauses for nearest charger and transmission line."""
+    charger_cols = ", ".join(("e_sub.station_name", *charger_select_exprs, "e_sub.geom AS geom"))
+    return f"""CROSS JOIN LATERAL (
+    SELECT {charger_cols}
+    FROM ev_chargers e_sub
+    ORDER BY c.geom <-> e_sub.geom
+    LIMIT 1
+) e
+CROSS JOIN LATERAL (
+    SELECT t_sub.geometry AS geom
+    FROM transmission_lines t_sub
+    ORDER BY c.geom <-> t_sub.geometry
+    LIMIT 1
+) t"""
+
+
+def build_candidates_query(include_tracts: bool = True) -> str:
+    """
+    Build the PostGIS candidates_query SQL.
+
+    When `include_tracts=True`, performs a LEFT JOIN LATERAL point-in-polygon
+    join against the spatially indexed `census_tracts_eligibility` table using
+    `ST_Intersects(c.geom, tr.geom)` (LIMIT 1 prevents duplicate candidate rows
+    if a coordinate lies on a shared tract boundary).
+    """
+    tract_select, tract_join = _build_tract_sql_clauses(include_tracts)
+    lateral_joins = _build_nearest_lateral_joins()
 
     return f"""
 WITH input_poly AS (
@@ -90,18 +133,7 @@ SELECT
     ST_Distance(c.geom::geography, e.geom::geography) / 1609.34 AS dist_miles,
     ST_Distance(c.geom::geography, t.geom::geography) / 1609.34 AS trans_dist_miles{tract_select}
 FROM regional_candidates c
-CROSS JOIN LATERAL (
-    SELECT e_sub.station_name, e_sub.geom AS geom
-    FROM ev_chargers e_sub
-    ORDER BY c.geom <-> e_sub.geom
-    LIMIT 1
-) e
-CROSS JOIN LATERAL (
-    SELECT t_sub.geometry AS geom
-    FROM transmission_lines t_sub
-    ORDER BY c.geom <-> t_sub.geometry
-    LIMIT 1
-) t{tract_join};
+{lateral_joins}{tract_join};
 """
 
 
@@ -117,49 +149,9 @@ def build_custom_sites_query(
     Reuses lateral spatial joins against `ev_chargers`, `transmission_lines`, and
     optionally `census_tracts_eligibility` without touching `fuel_stations`.
     """
-    has_ports = (not charger_columns) or ("ports" in charger_columns)
-    has_network = bool(charger_columns and "ev_network" in charger_columns)
-    sub_ports_expr = (
-        "e_sub.ports AS nearest_charger_ports"
-        if has_ports
-        else "NULL::integer AS nearest_charger_ports"
-    )
-    sub_network_expr = (
-        "e_sub.ev_network AS nearest_charger_network"
-        if has_network
-        else "NULL::text AS nearest_charger_network"
-    )
-
-    if include_tracts:
-        tract_select = """,
-    tr.tract_geoid,
-    tr.is_j40_dac,
-    tr.j40_basis,
-    tr.is_30c_eligible,
-    tr.section_30c_basis,
-    tr.dataset_vintage"""
-        tract_join = """
-LEFT JOIN LATERAL (
-    SELECT
-        t_elig.tract_geoid,
-        t_elig.is_j40_dac,
-        t_elig.j40_basis,
-        t_elig.is_30c_eligible,
-        t_elig.section_30c_basis,
-        t_elig.dataset_vintage
-    FROM census_tracts_eligibility t_elig
-    WHERE ST_Intersects(c.geom, t_elig.geom)
-    LIMIT 1
-) tr ON TRUE"""
-    else:
-        tract_select = """,
-    NULL::text AS tract_geoid,
-    NULL::boolean AS is_j40_dac,
-    NULL::text AS j40_basis,
-    NULL::boolean AS is_30c_eligible,
-    NULL::text AS section_30c_basis,
-    NULL::text AS dataset_vintage"""
-        tract_join = ""
+    sub_ports_expr, sub_network_expr = _build_optional_charger_expressions(charger_columns)
+    tract_select, tract_join = _build_tract_sql_clauses(include_tracts)
+    lateral_joins = _build_nearest_lateral_joins((sub_ports_expr, sub_network_expr))
 
     return f"""
 WITH uploaded_points AS (
@@ -185,18 +177,7 @@ SELECT
     ROUND((ST_Distance(c.geom::geography, e.geom::geography) / 1609.34)::numeric, 2)::double precision AS dist_miles,
     ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles{tract_select}
 FROM uploaded_points c
-CROSS JOIN LATERAL (
-    SELECT e_sub.station_name, {sub_ports_expr}, {sub_network_expr}, e_sub.geom AS geom
-    FROM ev_chargers e_sub
-    ORDER BY c.geom <-> e_sub.geom
-    LIMIT 1
-) e
-CROSS JOIN LATERAL (
-    SELECT t_sub.geometry AS geom
-    FROM transmission_lines t_sub
-    ORDER BY c.geom <-> t_sub.geometry
-    LIMIT 1
-) t{tract_join};
+{lateral_joins}{tract_join};
 """
 
 

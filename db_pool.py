@@ -1,5 +1,4 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pandas as pd
@@ -167,35 +166,3 @@ def merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Dat
     target_chargers["lon"] = target_chargers["target_lon"]
     target_chargers["lat"] = target_chargers["target_lat"]
     return pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
-
-
-def execute_regional_queries(
-    pool: ThreadedConnectionPool,
-    candidates_query: str,
-    chargers_query: str,
-    transmission_query: str,
-    polygon_str: str,
-    show_transmission: bool,
-    max_workers: int = MAX_QUERY_WORKERS,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Run independent regional PostGIS queries concurrently using separate pooled connections."""
-    params = (polygon_str,)
-    bounded_workers = min(max_workers, 3 if show_transmission else 2)
-
-    with ThreadPoolExecutor(max_workers=bounded_workers) as executor:
-        candidates_future = executor.submit(fetch_dataframe, pool, candidates_query, params)
-        chargers_future = executor.submit(fetch_dataframe, pool, chargers_query, params)
-        transmission_future = (
-            executor.submit(fetch_transmission_dataframe, pool, transmission_query, params)
-            if show_transmission
-            else None
-        )
-
-        df = candidates_future.result()
-        chargers_df = chargers_future.result()
-        trans_df = (
-            transmission_future.result() if transmission_future is not None else pd.DataFrame()
-        )
-
-    chargers_df = merge_target_chargers(df, chargers_df)
-    return df, chargers_df, trans_df

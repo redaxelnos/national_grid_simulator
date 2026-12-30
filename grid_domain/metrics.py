@@ -10,7 +10,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from grid_domain.iso import BASELINE_REGION_LOAD_PCT
+from grid_domain.iso import (
+    BASELINE_REGION_LOAD_PCT,
+    _coerce_float_array,
+)
+from grid_domain.iso import (
+    _to_float_or_nan as _to_float_or_nan,
+)
 from grid_domain.legends import (
     ARC_CRITICAL_RGBA,
     ARC_MODERATE_RGBA,
@@ -174,30 +180,48 @@ def classify_distance_tier(dist_miles: float) -> SiteTier:
     )
 
 
-def _to_float_or_nan(value: Any) -> float:
-    """Convert a single value to float, returning NaN on missing or non-numeric inputs."""
-    if value is None:
-        return math.nan
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return math.nan
+def _build_tier_dataframe(
+    statuses: np.ndarray | list[str] | None = None,
+    insights: list[str] | None = None,
+    tier_codes: np.ndarray | None = None,
+    *,
+    index: pd.Index | None = None,
+) -> pd.DataFrame:
+    """Build a tier classification DataFrame, handling empty inputs and RGBA palette mapping."""
+    if tier_codes is None or len(tier_codes) == 0:
+        return pd.DataFrame(
+            {
+                "status": pd.Series(dtype="object"),
+                "insight": pd.Series(dtype="object"),
+                "pillar_color": pd.Series(dtype="object"),
+                "arc_color": pd.Series(dtype="object"),
+            },
+            index=index,
+        )
 
-
-def _coerce_float_array(values: Iterable[Any]) -> np.ndarray:
-    """Convert an iterable of values into a 1D float64 array without raising on bad entries."""
-    seq = (
-        values
-        if isinstance(values, (np.ndarray, list, tuple)) or hasattr(values, "__array__")
-        else list(values)
+    pillar_palette = (
+        list(PILLAR_PRIME_RGBA),
+        list(PILLAR_MODERATE_RGBA),
+        list(PILLAR_CRITICAL_RGBA),
     )
-    try:
-        arr = np.asarray(seq, dtype=np.float64)
-    except (TypeError, ValueError):
-        arr = np.fromiter((_to_float_or_nan(v) for v in seq), dtype=np.float64)
-    if arr.ndim != 1:
-        raise ValueError("Input sequences must be one-dimensional.")
-    return arr
+    arc_palette = (
+        list(ARC_PRIME_RGBA),
+        list(ARC_MODERATE_RGBA),
+        list(ARC_CRITICAL_RGBA),
+    )
+    codes_list = tier_codes.tolist()
+    pillar_colors = [pillar_palette[code] for code in codes_list]
+    arc_colors = [arc_palette[code] for code in codes_list]
+
+    return pd.DataFrame(
+        {
+            "status": statuses,
+            "insight": insights,
+            "pillar_color": pillar_colors,
+            "arc_color": arc_colors,
+        },
+        index=index,
+    )
 
 
 def compute_grid_stresses(
@@ -264,15 +288,7 @@ def classify_stress_tiers(
         )
 
     if count == 0:
-        return pd.DataFrame(
-            {
-                "status": pd.Series(dtype="object"),
-                "insight": pd.Series(dtype="object"),
-                "pillar_color": pd.Series(dtype="object"),
-                "arc_color": pd.Series(dtype="object"),
-            },
-            index=index,
-        )
+        return _build_tier_dataframe(index=index)
 
     score_val = np.round(score_arr, 1)
     is_critical = score_val >= STRESS_CRITICAL_THRESHOLD
@@ -304,29 +320,7 @@ def classify_stress_tiers(
         for code, s, d in zip(tier_codes.tolist(), score_val.tolist(), dist_strs, strict=True)
     ]
 
-    pillar_palette = (
-        list(PILLAR_PRIME_RGBA),
-        list(PILLAR_MODERATE_RGBA),
-        list(PILLAR_CRITICAL_RGBA),
-    )
-    arc_palette = (
-        list(ARC_PRIME_RGBA),
-        list(ARC_MODERATE_RGBA),
-        list(ARC_CRITICAL_RGBA),
-    )
-    codes_list = tier_codes.tolist()
-    pillar_colors = [pillar_palette[code] for code in codes_list]
-    arc_colors = [arc_palette[code] for code in codes_list]
-
-    return pd.DataFrame(
-        {
-            "status": statuses,
-            "insight": insights,
-            "pillar_color": pillar_colors,
-            "arc_color": arc_colors,
-        },
-        index=index,
-    )
+    return _build_tier_dataframe(statuses, insights, tier_codes, index=index)
 
 
 def classify_distance_tiers(dist_miles: Iterable[Any]) -> pd.DataFrame:
@@ -341,15 +335,7 @@ def classify_distance_tiers(dist_miles: Iterable[Any]) -> pd.DataFrame:
     count = len(raw_dist)
 
     if count == 0:
-        return pd.DataFrame(
-            {
-                "status": pd.Series(dtype="object"),
-                "insight": pd.Series(dtype="object"),
-                "pillar_color": pd.Series(dtype="object"),
-                "arc_color": pd.Series(dtype="object"),
-            },
-            index=index,
-        )
+        return _build_tier_dataframe(index=index)
 
     finite_dist = np.isfinite(raw_dist)
     dist_val = np.zeros(count, dtype=np.float64)
@@ -377,26 +363,4 @@ def classify_distance_tiers(dist_miles: Iterable[Any]) -> pd.DataFrame:
         for code, d in zip(tier_codes.tolist(), dist_val.tolist(), strict=True)
     ]
 
-    pillar_palette = (
-        list(PILLAR_PRIME_RGBA),
-        list(PILLAR_MODERATE_RGBA),
-        list(PILLAR_CRITICAL_RGBA),
-    )
-    arc_palette = (
-        list(ARC_PRIME_RGBA),
-        list(ARC_MODERATE_RGBA),
-        list(ARC_CRITICAL_RGBA),
-    )
-    codes_list = tier_codes.tolist()
-    pillar_colors = [pillar_palette[code] for code in codes_list]
-    arc_colors = [arc_palette[code] for code in codes_list]
-
-    return pd.DataFrame(
-        {
-            "status": statuses,
-            "insight": insights,
-            "pillar_color": pillar_colors,
-            "arc_color": arc_colors,
-        },
-        index=index,
-    )
+    return _build_tier_dataframe(statuses, insights, tier_codes, index=index)

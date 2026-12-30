@@ -10,6 +10,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from a11y_helpers import render_heading
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
 from grid_domain.iso import get_or_fetch_iso_load, is_unmapped_iso, resolve_site_iso
 from grid_domain.metrics import (
@@ -225,7 +226,7 @@ def _render_hexagon_dossier(
         on_zoom_to_point=on_zoom_to_point,
         on_reset_view=on_reset_view,
     )
-    st.markdown(f"### Aggregated Hexagon Bin ({h_count:,} points)")
+    render_heading(f"Aggregated Hexagon Bin ({h_count:,} points)", level=3)
     st.markdown(
         f"**Center:** `{h_lat:.5f}, {h_lon:.5f}` · Click **Zoom to Bin** to switch to individual "
         "clickable stations and local corridors."
@@ -268,7 +269,7 @@ def _render_active_hub_dossier(
     left_col, right_col = st.columns([1, 1], gap="large")
     with left_col:
         st.caption("ACTIVE DC FAST-CHARGING HUB")
-        st.markdown(f"### {hub_title}")
+        render_heading(hub_title, level=3)
         st.markdown(
             f"{_badge_html('Active DC Fast-Charging Hub', 'live')} "
             f"{_badge_html(ev_network, 'iso')} "
@@ -276,15 +277,17 @@ def _render_active_hub_dossier(
             unsafe_allow_html=True,
         )
         st.markdown("---")
-        st.markdown("#### Hub Telemetry & Local Grid Oversight")
+        render_heading("Hub Telemetry & Local Grid Oversight", level=4)
         st.markdown(f"**Operating Network:** `{ev_network}`")
         st.markdown(f"**Active Fast-Charging Ports:** `{ports_display}`")
         st.markdown(f"**Coordinates:** `{s_lat:.5f}, {s_lon:.5f}`")
         st.markdown(f"**Balancing Authority:** `{iso_name} ({iso_code})`")
         st.markdown(f"**Regional Grid Load ({iso_code}):** `{load_display}`")
+        if selected_site.get("insight"):
+            st.markdown(f"**Executive Insight:** {selected_site['insight']}")
 
     with right_col:
-        st.markdown("#### Operational Status")
+        render_heading("Operational Status", level=4)
         st.markdown("✅ **Grid Capacity:** Verified active load profile.")
         st.markdown("✅ **Site Permitting:** Complete and Operational.")
         st.markdown("✅ **Utility Interconnection:** Fully Energized.")
@@ -380,7 +383,7 @@ def _render_candidate_dossier(
     # ---------------------------------------------------------
     with left_col:
         st.caption("SELECTED CANDIDATE SITE")
-        st.markdown(f"### {site_title}")
+        render_heading(site_title, level=3)
 
         header_badges: list[str] = []
         suitability_score = site.get("suitability_score")
@@ -401,7 +404,7 @@ def _render_candidate_dossier(
         st.markdown(" ".join(header_badges), unsafe_allow_html=True)
 
         st.markdown("---")
-        st.markdown("#### Verified Census Tract & Spatial Telemetry")
+        render_heading("Verified Census Tract & Spatial Telemetry", level=4)
         st.markdown(f"**Census Tract GEOID:** `{tract_geoid}`")
 
         j40_variant = (
@@ -435,7 +438,7 @@ def _render_candidate_dossier(
             )
 
         st.markdown("---")
-        st.markdown("#### Local Grid Oversight")
+        render_heading("Local Grid Oversight", level=4)
         g1, g2, g3 = st.columns(3)
         with g1:
             st.markdown(f"**Balancing Authority**\n\n{iso_name} (`{iso_code}`)")
@@ -459,6 +462,8 @@ def _render_candidate_dossier(
                 "**Prime Interconnection:** Favorable grid headroom and transmission proximity "
                 "(1.0x baseline Make-Ready)."
             )
+        if site.get("insight"):
+            st.markdown(f"**Executive Insight:** {site['insight']}")
 
     # ---------------------------------------------------------
     # Right Column: Tabbed Dynamic CAPEX & 5-Year Payback Calculator

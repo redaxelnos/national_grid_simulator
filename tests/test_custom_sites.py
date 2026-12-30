@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import psycopg2
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -79,6 +82,52 @@ def test_parse_rejects_oversized_file_over_10mb() -> None:
     parsed = parse_uploaded_file(oversized, "huge.csv")
     assert parsed.error is not None
     assert "10 MB" in parsed.error
+
+
+def test_streamlit_config_enforces_max_upload_size_cap() -> None:
+    config_path = REPO_ROOT / ".streamlit" / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    server_cfg = config.get("server", {})
+    assert "maxUploadSize" in server_cfg
+    max_upload_mb = server_cfg["maxUploadSize"]
+    assert isinstance(max_upload_mb, int)
+    assert 0 < max_upload_mb <= MAX_CUSTOM_UPLOAD_BYTES // (1024 * 1024)
+
+
+def test_read_and_parse_uploaded_file_skips_getvalue_when_oversized() -> None:
+    oversized_upload = MagicMock()
+    oversized_upload.name = "huge.csv"
+    oversized_upload.size = MAX_CUSTOM_UPLOAD_BYTES + 1
+    oversized_upload.getvalue.side_effect = AssertionError("getvalue() must not be called")
+
+    file_bytes, parsed = ngs._read_and_parse_uploaded_file(oversized_upload)
+    assert file_bytes is None
+    assert parsed.error is not None
+    assert "10 MB" in parsed.error
+    oversized_upload.getvalue.assert_not_called()
+
+
+def test_read_and_parse_uploaded_file_handles_missing_size_and_valid_uploads() -> None:
+    class _UploadWithoutSize:
+        name = "sample.csv"
+
+        def getvalue(self) -> bytes:
+            return SAMPLE_CUSTOM_SITES_CSV.encode("utf-8")
+
+    file_bytes, parsed = ngs._read_and_parse_uploaded_file(_UploadWithoutSize())
+    assert file_bytes is not None
+    assert parsed.error is None
+    assert parsed.total_rows == 8
+
+    valid_upload = MagicMock()
+    valid_upload.name = "exact_cap.csv"
+    valid_upload.size = MAX_CUSTOM_UPLOAD_BYTES
+    valid_upload.getvalue.return_value = SAMPLE_CUSTOM_SITES_CSV.encode("utf-8")
+
+    exact_bytes, exact_parsed = ngs._read_and_parse_uploaded_file(valid_upload)
+    assert exact_bytes is not None
+    assert exact_parsed.error is None
+    valid_upload.getvalue.assert_called_once()
 
 
 def test_parse_empty_and_malformed_files() -> None:
@@ -207,6 +256,99 @@ def test_validate_flags_blank_swapped_nonfinite_and_out_of_conus_while_preservin
     assert len(report_df) == 5
     assert "Row Number" in report_df.columns
     assert "Validation Issue" in report_df.columns
+
+
+def test_export_validation_issues_csv_neutralizes_formula_injection_and_preserves_negatives() -> (
+    None
+):
+    issues_df = pd.DataFrame(
+        [
+            {
+                "row_number": 2,
+                "site_name": "=1+1",
+                "latitude": "+2+2",
+                "longitude": "@SUM(1,1)",
+                "reason": "-2+3",
+                "=Extra": "safe",
+            },
+            {
+                "row_number": 3,
+                "site_name": "\t=HYPERLINK(1,2)",
+                "latitude": "\r=CMD()",
+                "longitude": "-79.9959",
+                "reason": "  =SUM(2,3)",
+                "=Extra": None,
+            },
+            {
+                "row_number": 4,
+                "site_name": "Safe Site\n=SUM(3,4)",
+                "latitude": "40.4406",
+                "longitude": " \t-80.0",
+                "reason": "Row note\r\n  +1+1",
+                "=Extra": float("nan"),
+            },
+        ]
+    )
+
+    csv_text = export_validation_issues_csv(issues_df).decode("utf-8")
+    reader = csv.DictReader(io.StringIO(csv_text))
+    headers = reader.fieldnames or []
+    rows = list(reader)
+
+    assert headers == [
+        "Row Number",
+        "Site Name",
+        "Latitude Value",
+        "Longitude Value",
+        "Validation Issue",
+        "'=Extra",
+    ]
+    assert len(rows) == 3
+
+    # Original DataFrame must remain unmutated
+    assert issues_df.iloc[0]["site_name"] == "=1+1"
+
+    assert rows[0]["Row Number"] == "2"
+    assert rows[0]["Site Name"] == "'=1+1"
+    assert rows[0]["Latitude Value"] == "'+2+2"
+    assert rows[0]["Longitude Value"] == "'@SUM(1,1)"
+    assert rows[0]["Validation Issue"] == "'-2+3"
+    assert rows[0]["'=Extra"] == "safe"
+
+    assert rows[1]["Row Number"] == "3"
+    assert rows[1]["Site Name"] == "'\t=HYPERLINK(1,2)"
+    assert rows[1]["Latitude Value"] == "'\r'=CMD()"
+    assert rows[1]["Longitude Value"] == "-79.9959"
+    assert rows[1]["Validation Issue"] == "'  =SUM(2,3)"
+    assert rows[1]["'=Extra"] == ""
+
+    assert rows[2]["Row Number"] == "4"
+    assert rows[2]["Site Name"] == "Safe Site\n'=SUM(3,4)"
+    assert rows[2]["Latitude Value"] == "40.4406"
+    assert rows[2]["Longitude Value"] == "' \t-80.0"
+    assert rows[2]["Validation Issue"] == "Row note\r\n'  +1+1"
+    assert rows[2]["'=Extra"] == ""
+
+
+def test_export_validation_issues_csv_end_to_end_reproduction() -> None:
+    csv_input = 'site_name,latitude,longitude\n=1+1,+2+2,"@SUM(1,1)"\nSafe Site,40.4406,-79.9959\n'
+    parsed = parse_uploaded_file(csv_input.encode("utf-8"), "candidate_sites.csv")
+    mapping = detect_column_mapping(list(parsed.df.columns))
+    validation = validate_custom_sites(
+        parsed,
+        name_col=mapping["site_name"],
+        lat_col=mapping["lat"],
+        lon_col=mapping["lon"],
+    )
+    exported = export_validation_issues_csv(validation.issues_df).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(exported)))
+    assert len(rows) == 1
+    assert rows[0]["Site Name"] == "'=1+1"
+    assert rows[0]["Latitude Value"] == "'+2+2"
+    assert rows[0]["Longitude Value"] == "'@SUM(1,1)"
+
+    assert export_validation_issues_csv(None) == b""
+    assert export_validation_issues_csv(pd.DataFrame()) == b""
 
 
 def test_validate_enforces_5000_site_cap() -> None:
@@ -481,3 +623,210 @@ def test_app_selection_mode_includes_upload_custom_sites_and_shows_prompt() -> N
         mode_radio.set_value(CONTROL_UPLOAD_CUSTOM_SITES).run()
         assert not at.exception
         assert any("Upload a CSV or GeoJSON file" in info.value for info in at.info)
+
+
+def _make_mock_db_handles():
+    fake_sa_conn = MagicMock()
+    fake_sa_conn.__enter__.return_value = fake_sa_conn
+    fake_engine = MagicMock()
+    fake_engine.connect.return_value = fake_sa_conn
+
+    fake_cursor = MagicMock()
+    fake_cursor.__enter__.return_value = fake_cursor
+    fake_cursor.fetchall.return_value = [("station_name",), ("ports",), ("ev_network",)]
+    fake_db_conn = MagicMock()
+    fake_db_conn.__enter__.return_value = fake_db_conn
+    fake_db_conn.cursor.return_value = fake_cursor
+    return fake_engine, fake_sa_conn, fake_db_conn
+
+
+def test_fetch_iso_and_custom_datasets_rollback_on_missing_tract_table() -> None:
+    sample_row = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Site",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "nearest_charger_ports": 8,
+                "nearest_charger_network": "Tesla",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 1.5,
+                "trans_dist_miles": 0.9,
+            }
+        ]
+    )
+    nearby_chargers = pd.DataFrame(
+        [
+            {
+                "station_name": "Nearby Hub",
+                "ports": 4,
+                "ev_network": "EVgo",
+                "lon": -83.0200,
+                "lat": 39.9500,
+            }
+        ]
+    )
+    poly_json = json.dumps(
+        build_buffered_bounding_polygon(
+            pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+        ).__geo_interface__
+    )
+    points_json = serialize_custom_points_payload(
+        pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+    )
+
+    # 1. fetch_iso_full_dataset rolls back, falls back, and pre-resolves ISOs
+    iso_engine, iso_sa_conn, iso_db_conn = _make_mock_db_handles()
+    iso_sqls: list[str] = []
+
+    def iso_read_sql(sql, conn, params=None):
+        iso_sqls.append(sql)
+        if "census_tracts_eligibility" in sql:
+            raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+        if "FROM fuel_stations" in sql:
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=iso_engine),
+        patch.object(ngs, "get_db_connection", return_value=iso_db_conn),
+        patch("pandas.read_sql", side_effect=iso_read_sql),
+    ):
+        iso_df, iso_chargers, iso_tract_ok, iso_trunc = ngs.fetch_iso_full_dataset(poly_json)
+
+    assert iso_tract_ok is False
+    assert iso_trunc == []
+    iso_sa_conn.rollback.assert_called_once()
+    assert len(iso_sqls) == 3
+    assert "census_tracts_eligibility" not in iso_sqls[1]
+    assert {"site_iso_code", "site_iso_name"}.issubset(iso_df.columns)
+    assert {"site_iso_code", "site_iso_name"}.issubset(iso_chargers.columns)
+
+    # 2. fetch_custom_sites_dataset rolls back, falls back, and keeps its return schema
+    custom_engine, custom_sa_conn, custom_db_conn = _make_mock_db_handles()
+    custom_sqls: list[str] = []
+
+    def custom_read_sql(sql, conn, params=None):
+        custom_sqls.append(sql)
+        if "census_tracts_eligibility" in sql:
+            raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+        if "jsonb_to_recordset" in sql:
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=custom_engine),
+        patch.object(ngs, "get_db_connection", return_value=custom_db_conn),
+        patch("pandas.read_sql", side_effect=custom_read_sql),
+    ):
+        custom_df, custom_chargers, custom_tract_ok, custom_trunc = ngs.fetch_custom_sites_dataset(
+            points_json, poly_json
+        )
+
+    assert custom_tract_ok is False
+    assert custom_trunc == []
+    custom_sa_conn.rollback.assert_called_once()
+    assert len(custom_sqls) == 3
+    assert "census_tracts_eligibility" not in custom_sqls[1]
+    assert "site_iso_code" not in custom_df.columns
+    assert "site_iso_code" not in custom_chargers.columns
+
+
+def test_fetch_iso_and_custom_datasets_reconnect_retries() -> None:
+    sample_row = pd.DataFrame(
+        [
+            {
+                "site_name": "Columbus Site",
+                "source_lon": -82.9988,
+                "source_lat": 39.9612,
+                "nearest_charger": "Columbus Fast Charge",
+                "target_lon": -82.9500,
+                "target_lat": 39.9800,
+                "dist_miles": 1.5,
+                "trans_dist_miles": 0.9,
+            }
+        ]
+    )
+    nearby_chargers = pd.DataFrame(
+        [
+            {
+                "station_name": "Nearby Hub",
+                "ports": 4,
+                "ev_network": "EVgo",
+                "lon": -83.02,
+                "lat": 39.95,
+            }
+        ]
+    )
+    poly_json = json.dumps(
+        build_buffered_bounding_polygon(
+            pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+        ).__geo_interface__
+    )
+    points_json = serialize_custom_points_payload(
+        pd.DataFrame([{"site_name": "Columbus Site", "lat": 39.9612, "lon": -82.9988}])
+    )
+
+    # 1. OperationalError on attempt 1 -> reset_db_connection + succeeds on attempt 2
+    engine1, _, db_conn1 = _make_mock_db_handles()
+    iso_attempts = {"count": 0}
+
+    def iso_flaky_read_sql(sql, conn, params=None):
+        if "FROM fuel_stations" in sql:
+            iso_attempts["count"] += 1
+            if iso_attempts["count"] == 1:
+                raise psycopg2.OperationalError("server closed connection")
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine1),
+        patch.object(ngs, "get_db_connection", return_value=db_conn1),
+        patch.object(ngs, "reset_db_connection") as mock_reset_iso,
+        patch("pandas.read_sql", side_effect=iso_flaky_read_sql),
+    ):
+        iso_df, _, tract_ok, _ = ngs.fetch_iso_full_dataset(poly_json)
+
+    assert len(iso_df) == 1
+    assert tract_ok is True
+    mock_reset_iso.assert_called_once()
+
+    # 2. InterfaceError on attempt 1 for custom sites -> reset_db_connection + succeeds on attempt 2
+    engine2, _, db_conn2 = _make_mock_db_handles()
+    custom_attempts = {"count": 0}
+
+    def custom_flaky_read_sql(sql, conn, params=None):
+        if "jsonb_to_recordset" in sql:
+            custom_attempts["count"] += 1
+            if custom_attempts["count"] == 1:
+                raise psycopg2.InterfaceError("connection already closed")
+            return sample_row.copy()
+        return nearby_chargers.copy()
+
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine2),
+        patch.object(ngs, "get_db_connection", return_value=db_conn2),
+        patch.object(ngs, "reset_db_connection") as mock_reset_custom,
+        patch("pandas.read_sql", side_effect=custom_flaky_read_sql),
+    ):
+        custom_df, _, custom_tract_ok, _ = ngs.fetch_custom_sites_dataset(points_json, poly_json)
+
+    assert len(custom_df) == 1
+    assert custom_tract_ok is True
+    mock_reset_custom.assert_called_once()
+
+    # 3. Persistent OperationalError exhausts 2 attempts and re-raises
+    st.cache_data.clear()
+    engine3, _, db_conn3 = _make_mock_db_handles()
+    with (
+        patch.object(ngs, "get_sqlalchemy_engine", return_value=engine3),
+        patch.object(ngs, "get_db_connection", return_value=db_conn3),
+        patch.object(ngs, "reset_db_connection") as mock_reset_fail,
+        patch("pandas.read_sql", side_effect=psycopg2.OperationalError("still down")),
+        pytest.raises(psycopg2.OperationalError, match="still down"),
+    ):
+        ngs.fetch_iso_full_dataset(poly_json)
+
+    assert mock_reset_fail.call_count == 2
