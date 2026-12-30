@@ -13,6 +13,44 @@ from ev_grid_shared.legends import (
     HEX_MODERATE,
     HEX_PRIME,
 )
+PILLAR_CRITICAL_RGBA = [255, 107, 158, 255]
+PILLAR_MODERATE_RGBA = [245, 166, 35, 245]
+PILLAR_PRIME_RGBA = [86, 180, 233, 235]
+
+ARC_CRITICAL_RGBA = [255, 107, 158, 210]
+ARC_MODERATE_RGBA = [245, 166, 35, 205]
+ARC_PRIME_RGBA = [86, 180, 233, 200]
+ARC_TARGET_RGBA = [86, 227, 159, 210]
+
+HUB_CORE_RGBA = [86, 227, 159, 255]
+HUB_HALO_RGBA = [86, 227, 159, 180]
+
+VOLTAGE_HIGH_RGBA = [255, 107, 158, 240]
+VOLTAGE_MID_RGBA = [245, 166, 35, 235]
+VOLTAGE_LOW_RGBA = [86, 180, 233, 230]
+
+
+def get_voltage_color(voltage_kv: float, basemap_style: str = "Dark Matter") -> list[int]:
+    """Map transmission line voltage (kV) to the basemap-aware RGBA palette."""
+    from ui_theme import get_basemap_palette
+
+    palette = get_basemap_palette(basemap_style)
+    val = float(voltage_kv or 0)
+    if val >= 500:
+        return list(palette["voltage_high_rgba"])
+    if val >= 230:
+        return list(palette["voltage_mid_rgba"])
+    return list(palette["voltage_low_rgba"])
+
+
+def get_voltage_width(voltage_kv: float) -> float:
+    """Map transmission line voltage (kV) to consistent pixel line widths."""
+    val = float(voltage_kv or 0)
+    if val >= 500:
+        return 7.0
+    if val >= 230:
+        return 4.5
+    return 2.5
 
 
 def build_map_legend_html(
@@ -22,6 +60,7 @@ def build_map_legend_html(
     show_chargers: bool = True,
     show_transmission: bool = True,
     render_mode: str = "Bucketed LOD Columns (Fastest)",
+    basemap_style: str = "Dark Matter",
     pinned_count: int = 0,
 ) -> str:
     """Build an accessible persistent HTML map legend shared by both simulators.
@@ -29,6 +68,14 @@ def build_map_legend_html(
     Always pairs color swatches and line thicknesses with explicit text labels.
     Uses rem typography for WCAG zoom compatibility.
     """
+    from ui_theme import get_basemap_palette
+
+    palette = get_basemap_palette(basemap_style)
+    hex_critical = str(palette["critical_hex"])
+    hex_moderate = str(palette["moderate_hex"])
+    hex_prime = str(palette["prime_hex"])
+    hex_active_hub = str(palette["hub_hex"])
+
     is_hex_mode = render_mode == "HexagonLayer (All Points)"
     is_heat_mode = render_mode == "HeatmapLayer (All Points)"
     is_density_mode = is_hex_mode or is_heat_mode
@@ -38,7 +85,7 @@ def build_map_legend_html(
         arc_row = (
             "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
             "<span style='display:inline-block;width:1.75rem;height:0.2rem;"
-            f"background:linear-gradient(90deg,{HEX_CRITICAL},{HEX_ACTIVE_HUB});"
+            f"background:linear-gradient(90deg,{hex_critical},{hex_active_hub});"
             "border-radius:0.15rem;flex-shrink:0;'></span>"
             "<span>Charger Distance Connection (candidate site to nearest active hub)</span></div>"
         )
@@ -62,7 +109,7 @@ def build_map_legend_html(
             )
             gradient_swatch = (
                 "<span style='display:inline-block;width:2rem;height:0.875rem;"
-                f"background:linear-gradient(90deg,{HEX_PRIME},{HEX_MODERATE},{HEX_CRITICAL});"
+                f"background:linear-gradient(90deg,{hex_prime},{hex_moderate},{hex_critical});"
                 "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
             )
 
@@ -102,18 +149,18 @@ def build_map_legend_html(
                 pillar_heading = "Candidate Sites — Grid Stress Index (0-100)"
                 pillar_items = [
                     (
-                        HEX_CRITICAL,
+                        hex_critical,
                         "Critical Transmission Constraint (&gt;= 80 — Tall column; utility Make-Ready required)",
                     ),
-                    (HEX_MODERATE, "Moderate Upgrade Needed (65\u201379 — Medium column)"),
-                    (HEX_PRIME, "Prime Interconnection (&lt; 65 — Short column)"),
+                    (hex_moderate, "Moderate Upgrade Needed (65\u201379 — Medium column)"),
+                    (hex_prime, "Prime Interconnection (&lt; 65 — Short column)"),
                 ]
             else:
                 pillar_heading = "Candidate Sites — Distance to Nearest Fast Charger"
                 pillar_items = [
-                    (HEX_CRITICAL, "EV Charging Desert (&gt;= 2.00 mi — Tall column)"),
-                    (HEX_MODERATE, "Moderate Distance Gap (1.00\u20131.99 mi — Medium column)"),
-                    (HEX_PRIME, "Well-Served (&lt; 1.00 mi — Short column)"),
+                    (hex_critical, "EV Charging Desert (&gt;= 2.00 mi — Tall column)"),
+                    (hex_moderate, "Moderate Distance Gap (1.00\u20131.99 mi — Medium column)"),
+                    (hex_prime, "Well-Served (&lt; 1.00 mi — Short column)"),
                 ]
 
             pillar_html = "".join(
@@ -138,8 +185,8 @@ def build_map_legend_html(
                 "<div>"
                 "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Active Fast-Charging Hubs</div>"
                 "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
-                f"<span style='display:inline-block;width:1rem;height:1rem;border:2px solid {HEX_ACTIVE_HUB};border-radius:50%;flex-shrink:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;'>"
-                f"<span style='display:block;width:0.375rem;height:0.375rem;background:{HEX_ACTIVE_HUB};border-radius:50%;'></span>"
+                f"<span style='display:inline-block;width:1rem;height:1rem;border:2px solid {hex_active_hub};border-radius:50%;flex-shrink:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;'>"
+                f"<span style='display:block;width:0.375rem;height:0.375rem;background:{hex_active_hub};border-radius:50%;'></span>"
                 "</span>"
                 "<span>Active DC Fast-Charging Hub (flat green marker + coverage ring)</span>"
                 "</div>"
@@ -152,9 +199,9 @@ def build_map_legend_html(
         sections.append(
             "<div>"
             "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Transmission Line Voltages (Line Width)</div>"
-            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.44rem;background:{HEX_CRITICAL};border-radius:0.15rem;flex-shrink:0;'></span><span>&gt;= 500 kV (thick line)</span></div>"
-            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.28rem;background:{HEX_MODERATE};border-radius:0.15rem;flex-shrink:0;'></span><span>230\u2013499 kV (medium line)</span></div>"
-            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.16rem;background:{HEX_PRIME};border-radius:0.15rem;flex-shrink:0;'></span><span>&lt; 230 kV (thin line)</span></div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.44rem;background:{hex_critical};border-radius:0.15rem;flex-shrink:0;'></span><span>&gt;= 500 kV (thick line)</span></div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.28rem;background:{hex_moderate};border-radius:0.15rem;flex-shrink:0;'></span><span>230\u2013499 kV (medium line)</span></div>"
+            f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.16rem;background:{hex_prime};border-radius:0.15rem;flex-shrink:0;'></span><span>&lt; 230 kV (thin line)</span></div>"
             "</div>"
         )
 
@@ -189,7 +236,7 @@ def build_map_legend_html(
         body_html = "<div style='color:#9fb1c4;'>No map layers are currently active.</div>"
 
     return f"""
-<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #30363d;border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
+<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #6e7681;border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
   <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.02em;">{legend_title}</div>
   {body_html}
 </div>
