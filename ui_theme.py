@@ -375,6 +375,21 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         --grid-focus-ring-light: {t["focus_ring_light"]};
     }}
 
+    :root, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {{
+        color-scheme: dark;
+    }}
+
+    [data-testid="stDeckGlJsonChart"],
+    [data-testid="stDeckGlJsonChart"] iframe,
+    iframe[title="streamlit_folium.st_folium"],
+    .leaflet-container,
+    .leaflet-tile-pane {{
+        color-scheme: light;
+        filter: none !important;
+        mix-blend-mode: normal !important;
+        background-color: #ffffff !important;
+    }}
+
     [data-testid="stMetricValue"],
     [data-testid="stMetricValue"] > div {{
         font-family: 'Consolas', monospace;

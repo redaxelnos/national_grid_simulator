@@ -22,6 +22,7 @@ click==8.5.1
     # via
     #   streamlit
     #   uvicorn
+ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@dd44e2465458a6f2daab8f7e2fcfe2443e3478ba#subdirectory=packages/ev-grid-shared
 ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared
     # via national-grid-simulator (pyproject.toml)
 folium==1.0.0

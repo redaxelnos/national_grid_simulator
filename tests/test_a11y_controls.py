@@ -180,7 +180,12 @@ def test_navigation_and_selection_sync_state():
 
 
 def test_national_grid_simulator_fixes_charger_core_id_and_wires_controls():
-    source = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
+    files = [
+        REPO_ROOT / "national_grid_simulator.py",
+        REPO_ROOT / "a11y_controls.py",
+        *sorted((REPO_ROOT / "simulator").glob("*.py")),
+    ]
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
     assert 'id="charger_core"' in source
     assert "render_coordinate_boundary_form" in source
     assert "render_map_navigation_controls" in source

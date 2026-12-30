@@ -1,4 +1,3 @@
-import ast
 import json
 import math
 import re
@@ -6,7 +5,7 @@ import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
-from shapely.geometry import MultiPolygon, Polygon, box, shape
+from shapely.geometry import MultiPolygon, Polygon
 from streamlit.testing.v1 import AppTest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -15,42 +14,21 @@ CONFIG_PATH = REPO_ROOT / ".streamlit" / "config.toml"
 
 
 def _load_validation_namespace():
-    """Load pure validation constants and helpers from spatial_validation and national_grid_simulator.py."""
-    import spatial_validation
+    """Load pure validation constants and helpers from simulator.data_access."""
+    from simulator import data_access
 
-    source = APP_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    target_assigns = {
-        "DB_STATEMENT_TIMEOUT_MS",
-        "MAX_CANDIDATE_ROWS",
-        "MAX_CHARGER_ROWS",
-        "MAX_TRANSMISSION_ROWS",
+    return {
+        "CONUS_BOUNDS": data_access.CONUS_BOUNDS,
+        "MAX_CUSTOM_POLYGON_VERTICES": data_access.MAX_CUSTOM_POLYGON_VERTICES,
+        "MAX_CUSTOM_POLYGON_AREA_DEG2": data_access.MAX_CUSTOM_POLYGON_AREA_DEG2,
+        "DB_STATEMENT_TIMEOUT_MS": data_access.DB_STATEMENT_TIMEOUT_MS,
+        "MAX_CANDIDATE_ROWS": data_access.MAX_CANDIDATE_ROWS,
+        "MAX_CHARGER_ROWS": data_access.MAX_CHARGER_ROWS,
+        "MAX_TRANSMISSION_ROWS": data_access.MAX_TRANSMISSION_ROWS,
+        "FULL_ISO_TRANSMISSION_CAP": data_access.FULL_ISO_TRANSMISSION_CAP,
+        "_validate_geojson_coordinates": data_access._validate_geojson_coordinates,
+        "validate_custom_polygon": data_access.validate_custom_polygon,
     }
-
-    selected_nodes = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
-            if names & target_assigns:
-                selected_nodes.append(node)
-
-    module = ast.Module(body=selected_nodes, type_ignores=[])
-    ast.fix_missing_locations(module)
-    ns = {
-        "math": math,
-        "shape": shape,
-        "box": box,
-        "Polygon": Polygon,
-        "MultiPolygon": MultiPolygon,
-        "CONUS_BOUNDS": spatial_validation.CONUS_BOUNDS,
-        "MAX_CUSTOM_POLYGON_VERTICES": spatial_validation.MAX_CUSTOM_POLYGON_VERTICES,
-        "MAX_CUSTOM_POLYGON_AREA_DEG2": spatial_validation.MAX_CUSTOM_POLYGON_AREA_DEG2,
-        "MAX_GEOJSON_TEXT_BYTES": spatial_validation.MAX_GEOJSON_TEXT_BYTES,
-        "_validate_geojson_coordinates": spatial_validation._validate_geojson_coordinates,
-        "validate_custom_polygon": spatial_validation.validate_custom_polygon,
-    }
-    exec(compile(module, str(APP_PATH), "exec"), ns)
-    return ns
 
 
 def _has_outer_limit(sql: str) -> bool:
@@ -76,6 +54,10 @@ class _FakeCursor:
         return False
 
     def execute(self, sql, params=None):
+        if "information_schema.columns" in sql:
+            self.description = [("column_name",)]
+            self._rows = []
+            return
         self._dispatched.append((sql, params))
         if "FROM regional_candidates" in sql:
             self.description = [
@@ -201,10 +183,11 @@ def _run_app_test(
         def json(self):
             return {"response": {"data": []}}
 
-    # Clear Streamlit cache_resource between runs so each test captures psycopg2.connect calls cleanly.
+    # Clear Streamlit caches between runs so each test captures psycopg2.connect and query calls cleanly.
     import streamlit as st
 
     st.cache_resource.clear()
+    st.cache_data.clear()
 
     with (
         patch("psycopg2.connect", side_effect=fake_connect),
@@ -217,10 +200,10 @@ def _run_app_test(
         at.secrets["CARTO_API_KEY"] = "test-carto-key"
         at.run()
 
-        if mode == "Draw Custom Boundary (Manual Seam)":
+        if mode == "Draw Custom Boundary":
             # Clear queries from initial default-ISO run before switching to custom draw mode.
             dispatched.clear()
-            at.sidebar.radio[0].set_value("Draw Custom Boundary (Manual Seam)").run()
+            at.sidebar.radio[0].set_value("Draw Custom Boundary").run()
         elif iso_key is not None:
             dispatched.clear()
             at.sidebar.selectbox[0].set_value(iso_key).run()
@@ -328,9 +311,7 @@ def test_app_rejects_whole_world_polygon_before_querying():
         "type": "Polygon",
         "coordinates": [[[-180, -90], [180, -90], [180, 90], [-180, 90], [-180, -90]]],
     }
-    at, dispatched, _ = _run_app_test(
-        draw_geom=world_poly, mode="Draw Custom Boundary (Manual Seam)"
-    )
+    at, dispatched, _ = _run_app_test(draw_geom=world_poly, mode="Draw Custom Boundary")
 
     assert not at.exception
     assert len(dispatched) == 0, (
@@ -341,9 +322,7 @@ def test_app_rejects_whole_world_polygon_before_querying():
 
 def test_app_rejects_high_vertex_polygon_before_querying():
     high_vertex_poly = _make_high_vertex_polygon(10001)
-    at, dispatched, _ = _run_app_test(
-        draw_geom=high_vertex_poly, mode="Draw Custom Boundary (Manual Seam)"
-    )
+    at, dispatched, _ = _run_app_test(draw_geom=high_vertex_poly, mode="Draw Custom Boundary")
 
     assert not at.exception
     assert len(dispatched) == 0, (
@@ -357,7 +336,7 @@ def test_app_rejects_self_intersecting_polygon_before_querying():
         "type": "Polygon",
         "coordinates": [[[-98, 30], [-97, 31], [-98, 31], [-97, 30], [-98, 30]]],
     }
-    at, dispatched, _ = _run_app_test(draw_geom=bowtie, mode="Draw Custom Boundary (Manual Seam)")
+    at, dispatched, _ = _run_app_test(draw_geom=bowtie, mode="Draw Custom Boundary")
 
     assert not at.exception
     assert len(dispatched) == 0, (
@@ -373,9 +352,7 @@ def test_app_valid_custom_polygon_dispatches_bounded_queries_with_timeout():
             [[-98.0, 30.0], [-97.0, 30.0], [-97.0, 31.0], [-98.0, 31.0], [-98.0, 30.0]]
         ],
     }
-    at, dispatched, connect_calls = _run_app_test(
-        draw_geom=valid_poly, mode="Draw Custom Boundary (Manual Seam)"
-    )
+    at, dispatched, connect_calls = _run_app_test(draw_geom=valid_poly, mode="Draw Custom Boundary")
 
     assert not at.exception
     assert len(dispatched) == 3, f"Expected 3 PostGIS queries, got {len(dispatched)}"
@@ -391,7 +368,7 @@ def test_app_valid_custom_polygon_dispatches_bounded_queries_with_timeout():
 
 def test_app_preset_miso_iso_works_with_bounded_queries():
     at, dispatched, connect_calls = _run_app_test(
-        mode="Select Region / ISO (Instant Scope)",
+        mode="Select Region / ISO",
         iso_key="MISO",
     )
 
@@ -407,7 +384,7 @@ def test_app_preset_miso_iso_works_with_bounded_queries():
 
 def test_app_displays_truncation_warning_when_results_capped():
     ns = _load_validation_namespace()
-    max_trans = ns["MAX_TRANSMISSION_ROWS"]
+    max_trans = ns["FULL_ISO_TRANSMISSION_CAP"]
     line_json = json.dumps({"type": "LineString", "coordinates": [[-97.5, 30.3], [-97.4, 30.2]]})
     over_limit_trans = [(230, line_json)] * (max_trans + 1)
 
@@ -419,7 +396,7 @@ def test_app_displays_truncation_warning_when_results_capped():
     }
     at, dispatched, _ = _run_app_test(
         draw_geom=valid_poly,
-        mode="Draw Custom Boundary (Manual Seam)",
+        mode="Draw Custom Boundary",
         trans_rows=over_limit_trans,
     )
 

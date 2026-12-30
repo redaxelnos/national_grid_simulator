@@ -181,11 +181,18 @@ def test_reset_drawn_boundary_initializes_counter_if_missing():
 
 
 def test_create_folium_map_is_not_cached_resource_and_uses_center_zoom():
-    fn_nodes = {node.name: node for node in APP_AST.body if isinstance(node, ast.FunctionDef)}
-    assert fn_nodes["create_folium_map"].decorator_list == []
+    map_ast = ast.parse(
+        (Path(__file__).parent / "simulator" / "map_rendering.py").read_text(encoding="utf-8")
+    )
+    data_ast = ast.parse(
+        (Path(__file__).parent / "simulator" / "data_access.py").read_text(encoding="utf-8")
+    )
+    map_fns = {node.name: node for node in map_ast.body if isinstance(node, ast.FunctionDef)}
+    data_fns = {node.name: node for node in data_ast.body if isinstance(node, ast.FunctionDef)}
+    assert map_fns["create_folium_map"].decorator_list == []
 
     # Verify geocode_location has @st.cache_data(ttl=86400)
-    geocode_decorators = fn_nodes["geocode_location"].decorator_list
+    geocode_decorators = data_fns["geocode_location"].decorator_list
     assert len(geocode_decorators) == 1
 
     with patch.object(st, "secrets", {"CARTO_API_KEY": "test_key"}):

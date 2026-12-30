@@ -18,7 +18,7 @@ import db_pool
 APP_FILE = str(Path(__file__).resolve().parent.parent / "national_grid_simulator.py")
 
 
-class AppFakeCursor:
+class _AppFakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.closed = False
@@ -101,6 +101,10 @@ class AppFakeConnection:
         self.dsn = dsn
         self.connect_kwargs = kwargs
         self.autocommit = False
+class _AppFakeConnection:
+    def __init__(self, dsn=None, **kwargs):
+        self.dsn = dsn
+        self.options = kwargs.get("options")
         self.closed = 0
         self.cursors_created = 0
         self.cursors_closed = 0
@@ -115,7 +119,7 @@ class AppFakeConnection:
         if self.closed:
             raise psycopg2.InterfaceError("connection already closed")
         self.cursors_created += 1
-        cur = AppFakeCursor(self)
+        cur = _AppFakeCursor(self)
         self._cursors.append(cur)
         return cur
 
@@ -140,20 +144,14 @@ def clear_streamlit_caches():
 
 
 def _load_pool_helpers():
-    """Extract pool helpers from national_grid_simulator.py without running the Streamlit UI."""
-    source = Path(APP_FILE).read_text(encoding="utf-8")
-    # Execute only imports and the database pool section before ISO_FOOTPRINTS
-    marker = "# Comprehensive National Balancing Authority Footprints"
-    prefix = source.split(marker)[0]
-    # Replace top-level st.set_page_config / st.markdown / st.title calls with no-ops
-    ns = {"__name__": "test_ns"}
-    with (
-        patch.object(st, "set_page_config"),
-        patch.object(st, "markdown"),
-        patch.object(st, "title"),
-    ):
-        exec(compile(prefix, APP_FILE, "exec"), ns)
-    return ns
+    """Return pool helpers from the modularized simulator.data_access module."""
+    from simulator import data_access
+
+    return {
+        "get_db_pool": data_access.get_db_pool,
+        "get_db_connection": data_access.get_db_connection,
+        "DB_POOL_MAXCONN": data_access.DB_POOL_MAXCONN,
+    }
 
 
 def test_concurrent_sessions_receive_distinct_connections():
@@ -162,7 +160,7 @@ def test_concurrent_sessions_receive_distinct_connections():
     lock = threading.Lock()
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         with lock:
             connections.append(conn)
         return conn
@@ -179,7 +177,7 @@ def test_concurrent_sessions_receive_distinct_connections():
                     checked_out_ids.append(id(conn))
                 # Hold all connections simultaneously to prove isolation
                 barrier.wait(timeout=5)
-        except (RuntimeError, psycopg2.Error, threading.BrokenBarrierError) as exc:
+        except (psycopg2.Error, RuntimeError, threading.BrokenBarrierError, OSError) as exc:
             with lock:
                 errors.append(exc)
 
@@ -204,7 +202,7 @@ def test_broken_connection_evicted_on_operational_and_wrapped_errors():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -243,7 +241,7 @@ def test_non_connection_error_rolls_back_and_reuses_connection():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -269,7 +267,7 @@ def test_stale_closed_connection_in_pool_is_discarded_on_checkout():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -293,7 +291,7 @@ def test_pool_exhaustion_raises_pool_error_cleanly():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -316,7 +314,7 @@ def test_apptest_sessions_cursor_cleanup_and_disconnect_recovery():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         connections.append(conn)
         return conn
 
@@ -357,12 +355,15 @@ def test_apptest_sessions_cursor_cleanup_and_disconnect_recovery():
         assert not at2.error
         assert sum(c.cursors_created - c.cursors_closed for c in connections) == 0
 
-        # Session 3: simulate server disconnect on active connection
+        # Session 3: simulate server disconnect on active connection; automatic retry
+        # closes the broken connection, resets the pool, and reconnects cleanly.
+        st.cache_data.clear()
         connections[-1].fail_on_query_num = connections[-1].queries_executed + 1
         at3 = AppTest.from_file(APP_FILE, default_timeout=30)
         at3.run()
         assert not at3.exception
-        assert any("Database Query Error" in e.value for e in at3.error)
+        assert not at3.error
+        assert len(connections) >= 2
         assert sum(c.cursors_created - c.cursors_closed for c in connections) == 0
 
         # Session 4: subsequent user session must recover without "already closed"
@@ -387,8 +388,8 @@ def test_apptest_handles_pool_error_without_unbound_local_error():
 
     with (
         patch.object(
-            psycopg2.pool,
-            "ThreadedConnectionPool",
+            db_pool,
+            "AutocommitThreadedConnectionPool",
             return_value=ExhaustedPool(),
         ),
         patch("requests.get", return_value=fake_response),
@@ -413,7 +414,7 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
     connections = []
 
     def fake_connect(*args, **kwargs):
-        conn = AppFakeConnection(*args, **kwargs)
+        conn = _AppFakeConnection(*args, **kwargs)
         conn.fail_transmission_error = psycopg2.ProgrammingError("invalid geometry")
         connections.append(conn)
         return conn
@@ -437,7 +438,7 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
         at = AppTest.from_file(APP_FILE, default_timeout=30)
         at.run()
         assert not at.exception
-        assert any("Database Query Error" in e.value for e in at.error)
+        assert any("Unable to load spatial grid data right now" in e.value for e in at.error)
         # Connection stays open (healthy) and rolled back, and transmission cursor was closed
         assert len(connections) == 1
         assert connections[0].closed == 0
@@ -801,9 +802,9 @@ def test_db_connection_discards_closed_and_stale_connections_on_checkout():
 
 
 def test_simulator_source_uses_pool_and_parallel_queries():
-    source_path = Path(__file__).resolve().parent.parent / "national_grid_simulator.py"
+    source_path = Path(__file__).resolve().parent.parent / "simulator" / "data_access.py"
     source = source_path.read_text(encoding="utf-8")
 
-    assert "def get_db_pool():" in source
+    assert "def get_db_pool(" in source
     assert "create_connection_pool(" in source
     assert "from db_pool import (" in source
