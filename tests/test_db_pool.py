@@ -96,6 +96,11 @@ class _AppFakeCursor:
             self.conn.cursors_closed += 1
 
 
+class AppFakeConnection:
+    def __init__(self, dsn=None, **kwargs):
+        self.dsn = dsn
+        self.connect_kwargs = kwargs
+        self.autocommit = False
 class _AppFakeConnection:
     def __init__(self, dsn=None, **kwargs):
         self.dsn = dsn
@@ -574,7 +579,10 @@ def test_create_connection_pool_uses_bounded_threaded_pool():
         assert 1 <= db_pool.DB_POOL_MINCONN <= db_pool.DB_POOL_MAXCONN
         assert len(created_conns) == db_pool.DB_POOL_MINCONN
         assert all(conn.autocommit is True for conn in created_conns)
-        mock_connect.assert_called_with(dsn="postgresql://user:pass@localhost/db")
+        mock_connect.assert_called_with(
+            dsn="postgresql://user:pass@localhost/db",
+            options=f"-c statement_timeout={db_pool.DB_STATEMENT_TIMEOUT_MS}",
+        )
 
         # Verify replacement connections also get autocommit enabled
         first = pool.getconn()

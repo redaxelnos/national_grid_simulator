@@ -124,9 +124,17 @@ def _sample_transmission_rows() -> list[tuple[float, str]]:
 
 
 class _FakeCursor:
-    def __init__(self, trans_rows: list[tuple[float, str]]) -> None:
+    def __init__(
+        self,
+        cand_df: pd.DataFrame,
+        chg_df: pd.DataFrame,
+        trans_rows: list[tuple[float, str]],
+    ) -> None:
+        self._cand_df = cand_df
+        self._chg_df = chg_df
         self._trans_rows = trans_rows
         self._last_sql = ""
+        self.description: list[tuple[str]] | None = None
 
     def __enter__(self) -> _FakeCursor:
         return self
@@ -135,51 +143,67 @@ class _FakeCursor:
         return None
 
     def execute(self, sql: str, params: object = None) -> None:
-        self._last_sql = sql
+        self._last_sql = str(sql)
+        sql_lower = self._last_sql.lower()
+        if "information_schema.columns" in sql_lower:
+            self.description = [("column_name",)]
+        elif "st_simplify" in sql_lower or (
+            "transmission_lines" in sql_lower and "candidate" not in sql_lower
+        ):
+            self.description = [("voltage",), ("geom_json",)]
+        elif "station_name" in sql_lower and "nearest_charger" not in sql_lower:
+            self.description = [(col,) for col in self._chg_df.columns]
+        else:
+            self.description = [(col,) for col in self._cand_df.columns]
 
     def fetchall(self) -> list[tuple[object, ...]]:
-        if "information_schema.columns" in self._last_sql:
+        sql_lower = self._last_sql.lower()
+        if "information_schema.columns" in sql_lower:
             return [("station_name",), ("ports",), ("ev_network",), ("geom",)]
-        return self._trans_rows
+        if "st_simplify" in sql_lower or (
+            "transmission_lines" in sql_lower and "candidate" not in sql_lower
+        ):
+            return self._trans_rows
+        if "station_name" in sql_lower and "nearest_charger" not in sql_lower:
+            return [tuple(row) for row in self._chg_df.itertuples(index=False, name=None)]
+        return [tuple(row) for row in self._cand_df.itertuples(index=False, name=None)]
 
 
 class _FakeConn:
-    def __init__(self, trans_rows: list[tuple[float, str]]) -> None:
+    def __init__(
+        self,
+        cand_df: pd.DataFrame,
+        chg_df: pd.DataFrame,
+        trans_rows: list[tuple[float, str]],
+    ) -> None:
         self.closed = 0
+        self._cand_df = cand_df
+        self._chg_df = chg_df
         self._trans_rows = trans_rows
 
     def cursor(self) -> _FakeCursor:
-        return _FakeCursor(self._trans_rows)
+        return _FakeCursor(self._cand_df, self._chg_df, self._trans_rows)
 
     def rollback(self) -> None:
         return None
 
 
 class _FakePool:
-    def __init__(self, trans_rows: list[tuple[float, str]]) -> None:
-        self._conn = _FakeConn(trans_rows)
+    def __init__(
+        self,
+        cand_df: pd.DataFrame,
+        chg_df: pd.DataFrame,
+        trans_rows: list[tuple[float, str]],
+    ) -> None:
+        self._cand_df = cand_df
+        self._chg_df = chg_df
+        self._trans_rows = trans_rows
 
     def getconn(self) -> _FakeConn:
-        return self._conn
+        return _FakeConn(self._cand_df, self._chg_df, self._trans_rows)
 
     def putconn(self, conn: object, close: bool = False) -> None:
         return None
-
-
-class _FakeSAConn:
-    def __enter__(self) -> _FakeSAConn:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        return None
-
-    def rollback(self) -> None:
-        return None
-
-
-class _FakeEngine:
-    def connect(self) -> _FakeSAConn:
-        return _FakeSAConn()
 
 
 @pytest.fixture(autouse=True)
@@ -398,12 +422,6 @@ def _instrumented_app_env(eia_load_box: list[tuple[float | None, str | None]]):
         counts["compute_suitability_scores"] += 1
         return orig_score(*args, **kwargs)
 
-    def _fake_read_sql(sql: str, con: object, params: object = None) -> pd.DataFrame:
-        sql_lower = str(sql).lower()
-        if "station_name" in sql_lower and "nearest_charger" not in sql_lower:
-            return chg_raw.copy()
-        return cand_raw.copy()
-
     def _fake_probe(respondent: str, timeout: tuple[float, float] = (5.0, 25.0)) -> dict:
         load_pct, err = eia_load_box[0]
         return {
@@ -421,9 +439,7 @@ def _instrumented_app_env(eia_load_box: list[tuple[float | None, str | None]]):
         }
 
     with (
-        patch.object(ngs, "get_db_pool", return_value=_FakePool(trans_rows)),
-        patch.object(ngs, "get_sqlalchemy_engine", return_value=_FakeEngine()),
-        patch("pandas.read_sql", side_effect=_fake_read_sql),
+        patch.object(ngs, "get_db_pool", return_value=_FakePool(cand_raw, chg_raw, trans_rows)),
         patch.object(ngs, "probe_eia_endpoint", side_effect=_fake_probe),
         patch.object(ngs, "resolve_site_isos", side_effect=_count_resolve),
         patch.object(ngs, "enrich_candidate_sites", side_effect=_count_enrich_cand),
