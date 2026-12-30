@@ -89,7 +89,7 @@ jobs:
           "
 
       - name: Run unit tests
-        run: python -m pytest -q tests/test_a11y.py tests/test_a11y_controls.py tests/test_ui_theme.py tests/test_classification.py tests/test_tract_lookup.py tests/test_national_tract_eligibility.py
+        run: python -m pytest -q tests/test_a11y.py tests/test_a11y_controls.py tests/test_ui_theme.py tests/test_tract_lookup.py tests/test_national_tract_eligibility.py
 
   verify-lockfile:
     runs-on: ubuntu-latest

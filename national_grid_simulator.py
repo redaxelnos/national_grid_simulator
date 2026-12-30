@@ -10,12 +10,8 @@ import os
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Generic, TypeVar
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import folium
@@ -237,20 +233,6 @@ except ImportError:
     _ui_theme = None
     DEFAULT_BASEMAP_STYLE = "Dark Matter"
 
-from a11y_controls import (
-    focus_map_on,
-    render_coordinate_boundary_form,
-    render_map_navigation_controls,
-    render_synced_selectbox,
-    sync_selection_from_map,
-)
-from a11y_helpers import (
-    inject_a11y_styles,
-    mount_live_region,
-    render_accessible_table,
-    render_heading,
-    render_viz_summary,
-)
     def get_basemap_palette(_basemap_style: str = DEFAULT_BASEMAP_STYLE) -> dict[str, Any]:
         return {
             "critical_rgba": [255, 107, 158, 255],
@@ -961,6 +943,9 @@ def _get_read_sql_connectable(fallback_conn: Any):
     except TypeError:
         # Mocked psycopg2 connections in unit/AppTest suites cannot be registered by SQLAlchemy.
         yield fallback_conn
+
+
+T = TypeVar("T")
 
 
 def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
@@ -2551,9 +2536,6 @@ def render_app() -> None:
     st.markdown(
         """
         <style>
-            :root, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
-                color-scheme: dark;
-            }
             [data-testid="stDeckGlJsonChart"],
             [data-testid="stDeckGlJsonChart"] iframe,
             iframe[title="streamlit_folium.st_folium"],
@@ -2598,11 +2580,6 @@ def render_app() -> None:
     national_shortlist_region = mount_live_region("national-shortlist-status", politeness="polite")
     flush_live_announcement(national_shortlist_region, "national_pending_shortlist_status")
     flush_live_announcement(nat_alert_region, "national_pending_alert_status")
-
-    alert_live_region = mount_live_region("national-alert-status", politeness="assertive")
-    kpi_live_region = mount_live_region("national-kpi-status", politeness="polite")
-    briefing_live_region = mount_live_region("national-briefing-status", politeness="polite")
-    capex_live_region = mount_live_region("national-capex-status", politeness="polite")
 
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls
@@ -2958,7 +2935,6 @@ def render_app() -> None:
     # Interactive Folium Map (Custom Drawing Mode)
     # ---------------------------------------------------------
     if input_mode == CONTROL_CUSTOM_BOUNDARY:
-        render_heading("Keyboard & Coordinate Boundary Input", level=3, visual_level=3)
         form_polygon = render_coordinate_boundary_form(
             state_key="drawn_polygon_geojson",
             source_key="custom_boundary_source",
@@ -2972,9 +2948,6 @@ def render_app() -> None:
             )
             validated_form_polygon, form_validation_error = validate_custom_polygon(form_geojson)
             if form_validation_error or validated_form_polygon is None:
-                msg = f"Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
-                alert_live_region.announce(msg)
-                st.warning(f"⚠️ {msg}")
                 err_msg = form_validation_error or "Boundary validation failed."
                 st.warning(f"Invalid custom boundary: {err_msg}")
                 alert_live_region.announce(f"Invalid custom boundary: {err_msg}")
@@ -3548,17 +3521,10 @@ def render_app() -> None:
         key="national_map",
     )
 
-    map_summary_text = (
-        f"Balancing authorities: {iso_names_str}. "
-        f"Full dataset rows: {len(df):,} candidates, {len(chargers_df):,} hubs."
+    _safe_render_viz_summary(
+        "3D National Grid Telemetry Map Summary",
+        f"Balancing authorities: {iso_names_str}. Full dataset rows: {len(df):,} candidates, {len(chargers_df):,} hubs.",
     )
-    _safe_render_viz_summary("3D National Grid Telemetry Map Summary", map_summary_text)
-    briefing_live_region.announce(map_summary_text)
-    kpi_live_region.announce(
-        f"{len(ranked_df):,} ranked candidate sites and {len(chargers_df):,} active EV hubs loaded."
-    )
-    if ranked_df.empty:
-        alert_live_region.announce("No candidate sites match the current boundary and filters.")
 
     # ---------------------------------------------------------
     # Ranked Candidate Shortlist Table & Exports (Full ISO Store)
@@ -3575,7 +3541,6 @@ def render_app() -> None:
         render_heading(
             f"Ranked Candidate Shortlist ({len(ranked_df):,} sites)",
             level=2,
-            visual_level=2,
             visual_level=3,
             emoji="🏆",
         )
@@ -3707,50 +3672,6 @@ def render_app() -> None:
                 empty_message="No candidate sites match the active filters.",
             )
 
-    a11y_tables_ctx = (
-        st.expander("♿ Accessible Data Tables (Screen Reader & Keyboard)", expanded=False)
-        if hasattr(st, "expander")
-        else nullcontext()
-    )
-    with a11y_tables_ctx:
-        render_heading("Candidate Sites & Executive Insights", level=4, visual_level="compact")
-        render_accessible_table(
-            ranked_df,
-            caption="National Candidate Sites — Executive Insight: Ranked EV Charging Corridors",
-            columns=[
-                c
-                for c in ("site_title", "status", "dist_miles", "trans_dist_miles", "insight")
-                if c in ranked_df.columns
-            ],
-            column_labels={
-                "site_title": "Site Name",
-                "status": "Classification",
-                "dist_miles": "Nearest DCFC (mi)",
-                "trans_dist_miles": "Transmission (mi)",
-                "insight": "Executive Insight:",
-            },
-            key_prefix="nat_a11y_candidates",
-            empty_message="No candidate sites match the current filters.",
-        )
-        render_heading("Active EV Charging Hubs", level=4, visual_level="compact")
-        render_accessible_table(
-            chargers_df,
-            caption="Active National EV Charging Hubs",
-            columns=[
-                c
-                for c in ("site_title", "ev_network", "ports_display", "iso_name")
-                if c in chargers_df.columns
-            ],
-            column_labels={
-                "site_title": "Hub Name",
-                "ev_network": "Network",
-                "ports_display": "Ports",
-                "iso_name": "Balancing Authority",
-            },
-            key_prefix="nat_a11y_chargers",
-            empty_message="No active EV charging hubs in the current selection.",
-        )
-
     # ---------------------------------------------------------
     # Side-by-Side Site Comparison Basket & Curated Exports
     # ---------------------------------------------------------
@@ -3762,7 +3683,6 @@ def render_app() -> None:
     st.markdown("---")
     dossier_title_col, dossier_selector_col = st.columns([1.4, 2.0])
     with dossier_title_col:
-        render_heading("Site Due Diligence Dossier", level=2, visual_level=2, emoji="📋")
         render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
 
     # Build unified catalog of candidate sites and active hubs for keyboard selection
@@ -3862,13 +3782,6 @@ def render_app() -> None:
         selected_site, site_type = site_catalog[keyboard_selected_id]
 
     if selected_site is not None:
-        sel_name = normalize_text_field(
-            selected_site.get("site_title")
-            or selected_site.get("site_name")
-            or selected_site.get("station_name"),
-            "Selected Site",
-        )
-        capex_live_region.announce(f"Site due diligence dossier updated for {sel_name}.")
         selected_label = normalize_text_field(
             selected_site.get("site_title")
             or selected_site.get("site_name")
