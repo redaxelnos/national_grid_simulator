@@ -22,6 +22,8 @@ click==8.5.1
     # via
     #   streamlit
     #   uvicorn
+ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared
+    # via national-grid-simulator (pyproject.toml)
 folium==1.0.0
     # via
     #   national-grid-simulator (pyproject.toml)
@@ -52,6 +54,7 @@ narwhals==2.31.0
 numpy==2.4.6
     # via
     #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
     #   folium
     #   pandas
     #   pydeck
@@ -64,6 +67,7 @@ packaging==26.4
 pandas==3.1.2
     # via
     #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
     #   streamlit
 pillow==13.0.0
     # via streamlit
@@ -76,6 +80,7 @@ pyarrow==26.0.1
 pydeck==0.9.4
     # via
     #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
     #   streamlit
 python-dateutil==4.0.0
     # via pandas
@@ -88,6 +93,7 @@ referencing==0.37.0
 requests==2.34.2
     # via
     #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
     #   folium
     #   streamlit
 rpds-py==2026.9.1
@@ -95,7 +101,9 @@ rpds-py==2026.9.1
     #   jsonschema
     #   referencing
 shapely==2.2.0
-    # via national-grid-simulator (pyproject.toml)
+    # via
+    #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
 sqlalchemy==2.1.10
     # via national-grid-simulator (pyproject.toml)
 starlette==1.11.2
@@ -103,6 +111,7 @@ starlette==1.11.2
 streamlit==1.69.0
     # via
     #   national-grid-simulator (pyproject.toml)
+    #   ev-grid-shared
     #   streamlit-folium
 streamlit-folium==0.29.0
     # via national-grid-simulator (pyproject.toml)
