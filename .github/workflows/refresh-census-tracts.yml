@@ -33,10 +33,10 @@ jobs:
       metadata_changed: ${{ steps.check-metadata.outputs.changed }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -85,7 +85,7 @@ jobs:
 
       - name: Upload updated vintage metadata
         if: ${{ steps.check-metadata.outputs.changed == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: census-tracts-metadata
           path: data/census_tracts_metadata.json
@@ -100,16 +100,16 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download updated vintage metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: census-tracts-metadata
           path: data
 
       - name: Open Pull Request for updated vintage metadata
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           commit-message: "chore(data): update PostGIS census-tract vintage metadata"
           branch: "automated/refresh-census-tracts"

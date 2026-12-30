@@ -1,8 +1,10 @@
-"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and visualizations.
+"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and accessible visualizations.
 
 Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22),
 SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19) patterns consistently
 across Streamlit apps.
+Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22, ARIA20),
+SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19).
 """
 
 from __future__ import annotations
@@ -53,6 +55,11 @@ _SHARED_HEADING_SR_CSS = """
 """
 
 
+def decorative_icon(emoji: str) -> str:
+    """Wrap a decorative emoji or color swatch so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
+    return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
+
+
 def build_heading_html(
     text: str,
     level: int = 2,
@@ -61,12 +68,16 @@ def build_heading_html(
     emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
-    if not isinstance(level, int) or level < 1 or level > 6:
+    if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
         raise ValueError(f"Heading level must be an integer between 1 and 6, got {level!r}")
 
     if visual_level is None:
         size_class = f"a11y-h{level}"
-    elif isinstance(visual_level, int) and 1 <= visual_level <= 6:
+    elif (
+        isinstance(visual_level, int)
+        and not isinstance(visual_level, bool)
+        and 1 <= visual_level <= 6
+    ):
         size_class = f"a11y-h{visual_level}"
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
@@ -86,13 +97,14 @@ def render_heading(
     text: str,
     level: int = 2,
     visual_level: int | str | None = None,
-    container=None,
+    container: Any = None,
     extra_class: str = "",
     emoji: str | None = None,
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
     target = container if container is not None else (st.sidebar if sidebar else st)
+    target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(
         build_heading_html(
             text,
@@ -135,7 +147,7 @@ def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
     intro: str | None = None,
-    container=None,
+    container: Any = None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
     target = st if container is None else container
@@ -171,7 +183,7 @@ class LiveRegion:
         self,
         region_id: str,
         politeness: str = "polite",
-        container=None,
+        container: Any = None,
         visually_hidden: bool = True,
     ) -> None:
         if politeness not in {"polite", "assertive"}:
@@ -213,7 +225,7 @@ class LiveRegion:
 def mount_live_region(
     region_id: str,
     politeness: str = "polite",
-    container=None,
+    container: Any = None,
     visually_hidden: bool = True,
 ) -> LiveRegion:
     """Mount a persistent live-region container early in a Streamlit script."""
@@ -237,6 +249,40 @@ def get_a11y_css(theme: str = "dark") -> str:
         <style>
             {_SHARED_HEADING_SR_CSS}
             .a11y-viz-summary {{
+def queue_live_announcement(state_key: str, message: str) -> None:
+    """Persist a pending status/alert message in st.session_state across st.rerun()."""
+    normalized = " ".join(str(message).split())
+    if normalized:
+        st.session_state[state_key] = normalized
+
+
+def flush_live_announcement(
+    region: LiveRegion,
+    state_key: str,
+    default_message: str | None = None,
+) -> str:
+    """Flush a queued st.session_state announcement into a mounted LiveRegion."""
+    pending = st.session_state.pop(state_key, None)
+    if pending:
+        region.announce(str(pending))
+        return region.last_message
+    if default_message is not None:
+        if default_message:
+            region.announce(default_message)
+        else:
+            region.clear()
+        return region.last_message
+    return region.last_message
+
+
+def get_a11y_css(theme: str = "dark") -> str:
+    """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
+    if theme == "light":
+        return (
+            "<style>\n"
+            + _SHARED_HEADING_SR_CSS
+            + """
+            .a11y-viz-summary {
                 background-color: #f8f9fa;
                 color: #1f2937;
                 border-left: 4px solid #0d6efd;
@@ -264,12 +310,35 @@ def get_a11y_css(theme: str = "dark") -> str:
                 outline-offset: 2px;
             }}
             table.a11y-data-table {{
+            }
+            .a11y-viz-summary-title {
+                font-weight: 700;
+                margin-bottom: 4px;
+                color: #111827;
+            }
+            .a11y-table-region {
+                overflow-x: auto;
+                max-height: 420px;
+                border: 1px solid #6c757d;
+                border-radius: 6px;
+                background-color: #ffffff;
+                margin-bottom: 12px;
+            }
+            .a11y-table-region:focus,
+            .a11y-table-region:focus-visible {
+                outline: 2px solid #1f6feb;
+                outline-offset: 2px;
+                box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #1f6feb;
+            }
+            table.a11y-data-table {
                 width: 100%;
                 border-collapse: collapse;
                 font-size: 0.88rem;
                 color: #1f2937;
             }}
             table.a11y-data-table caption {{
+            }
+            table.a11y-data-table caption {
                 caption-side: top;
                 text-align: left;
                 font-weight: 700;
@@ -279,6 +348,9 @@ def get_a11y_css(theme: str = "dark") -> str:
                 border-bottom: 1px solid #d1d5db;
             }}
             table.a11y-data-table th {{
+                border-bottom: 1px solid #6c757d;
+            }
+            table.a11y-data-table th {
                 position: sticky;
                 top: 0;
                 background-color: #f9fafb;
@@ -307,6 +379,31 @@ def get_a11y_css(theme: str = "dark") -> str:
             background-color: #161b22;
             color: #e6edf3;
             border: 1px solid #30363d;
+                border-bottom: 2px solid #6c757d;
+                font-weight: 600;
+                white-space: nowrap;
+            }
+            table.a11y-data-table td {
+                padding: 8px 12px;
+                border-bottom: 1px solid #e5e7eb;
+                vertical-align: top;
+            }
+            table.a11y-data-table tbody tr:nth-child(even) {
+                background-color: #f9fafb;
+            }
+        </style>
+        """
+        )
+
+    return (
+        "<style>\n"
+        + _SHARED_HEADING_SR_CSS
+        + """
+        .a11y-heading { color: #f0f6fc; }
+        .a11y-viz-summary {
+            background-color: #161b22;
+            color: #e6edf3;
+            border: 1px solid #6e7681;
             border-left: 4px solid #58a6ff;
             border-radius: 6px;
             padding: 12px 16px;
@@ -332,12 +429,35 @@ def get_a11y_css(theme: str = "dark") -> str:
             outline-offset: 2px;
         }}
         table.a11y-data-table {{
+        }
+        .a11y-viz-summary-title {
+            font-weight: 700;
+            margin-bottom: 4px;
+            color: #58a6ff;
+        }
+        .a11y-table-region {
+            overflow-x: auto;
+            max-height: 420px;
+            border: 1px solid #6e7681;
+            border-radius: 6px;
+            background-color: #0d1117;
+            margin-bottom: 12px;
+        }
+        .a11y-table-region:focus,
+        .a11y-table-region:focus-visible {
+            outline: 2px solid #58a6ff;
+            outline-offset: 2px;
+            box-shadow: 0 0 0 2px #0d1117, 0 0 0 4px #58a6ff;
+        }
+        table.a11y-data-table {
             width: 100%;
             border-collapse: collapse;
             font-size: 0.87rem;
             color: #e6edf3;
         }}
         table.a11y-data-table caption {{
+        }
+        table.a11y-data-table caption {
             caption-side: top;
             text-align: left;
             font-weight: 700;
@@ -347,6 +467,9 @@ def get_a11y_css(theme: str = "dark") -> str:
             border-bottom: 1px solid #30363d;
         }}
         table.a11y-data-table th {{
+            border-bottom: 1px solid #6e7681;
+        }
+        table.a11y-data-table th {
             position: sticky;
             top: 0;
             background-color: #161b22;
@@ -371,6 +494,25 @@ def get_a11y_css(theme: str = "dark") -> str:
 
 def inject_a11y_styles(theme: str = "dark") -> None:
     """Inject accessible summary and table CSS into the Streamlit page."""
+            border-bottom: 2px solid #6e7681;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        table.a11y-data-table td {
+            padding: 8px 12px;
+            border-bottom: 1px solid #21262d;
+            vertical-align: top;
+        }
+        table.a11y-data-table tbody tr:nth-child(even) {
+            background-color: #161b22;
+        }
+    </style>
+    """
+    )
+
+
+def inject_a11y_styles(theme: str = "dark") -> None:
+    """Inject accessible heading, sr-only, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
@@ -515,3 +657,57 @@ def render_accessible_table(
         ),
         unsafe_allow_html=True,
     )
+
+
+def render_accessible_chart(
+    chart_fn: Callable[[], Any],
+    df: pd.DataFrame,
+    title: str,
+    summary_text: str,
+    table_caption: str | None = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    page_size: int = 15,
+    key_prefix: str = "a11y_chart",
+    region_label: str | None = None,
+    empty_message: str = "No chart data available.",
+    expander_label: str | None = None,
+    expander_expanded: bool = False,
+) -> Any:
+    """Render a chart paired with a text summary and semantic HTML companion table (WCAG 1.1.1 G95/G74/G92)."""
+    chart_result = chart_fn()
+    render_viz_summary(title, summary_text, region_label=region_label or title)
+
+    table_df = df
+    if df is not None and not df.empty and df.index.name is not None:
+        if columns is None or (df.index.name in columns and df.index.name not in df.columns):
+            table_df = df.reset_index()
+
+    resolved_caption = table_caption or f"{title} — Data Table"
+    if expander_label:
+        with st.expander(expander_label, expanded=expander_expanded):
+            render_accessible_table(
+                table_df,
+                caption=resolved_caption,
+                columns=columns,
+                column_labels=column_labels,
+                formatters=formatters,
+                page_size=page_size,
+                key_prefix=key_prefix,
+                empty_message=empty_message,
+                region_label=resolved_caption,
+            )
+    else:
+        render_accessible_table(
+            table_df,
+            caption=resolved_caption,
+            columns=columns,
+            column_labels=column_labels,
+            formatters=formatters,
+            page_size=page_size,
+            key_prefix=key_prefix,
+            empty_message=empty_message,
+            region_label=resolved_caption,
+        )
+    return chart_result
