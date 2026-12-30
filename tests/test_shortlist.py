@@ -585,6 +585,9 @@ class _FakeStreamlit:
     def container(self, *args, **kwargs):
         return _DummyContext()
 
+    def expander(self, *args, **kwargs):
+        return _DummyContext()
+
     def spinner(self, *args, **kwargs):
         return _DummyContext()
 
