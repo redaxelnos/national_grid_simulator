@@ -933,6 +933,76 @@ def extract_transmission_paths(
 
 def merge_simulator_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
     """Merge nearest target chargers from candidate sites into the active chargers DataFrame."""
+@contextmanager
+def _get_read_sql_connectable(fallback_conn: Any):
+    try:
+        engine = get_sqlalchemy_engine()
+        with engine.connect() as sa_conn:
+            yield sa_conn
+            return
+    except TypeError:
+        # Mocked psycopg2 connections in unit/AppTest suites cannot be registered by SQLAlchemy.
+        yield fallback_conn
+
+
+T = TypeVar("T")
+
+
+def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            return operation()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            logger.warning(
+                "PostGIS %s query connection error on attempt %s; reconnecting.",
+                query_label,
+                attempt + 1,
+            )
+            reset_db_connection()
+    assert last_exc is not None
+    raise last_exc
+
+
+def _read_sql_with_tract_fallback(
+    sa_conn: Any,
+    primary_sql: str,
+    primary_params: tuple[Any, ...],
+    fallback_sql_builder: Callable[[], str],
+    fallback_params: tuple[Any, ...],
+) -> tuple[pd.DataFrame, bool]:
+    try:
+        df = pd.read_sql(primary_sql, sa_conn, params=primary_params)
+        return df, True
+    except Exception as tract_err:
+        if "census_tracts_eligibility" in str(tract_err).lower():
+            sa_conn.rollback()
+            fallback_sql = fallback_sql_builder()
+            df = pd.read_sql(fallback_sql, sa_conn, params=fallback_params)
+            return df, False
+        raise
+
+
+def _fetch_capped_chargers(
+    sa_conn: Any,
+    chargers_sql: str,
+    polygon_geojson: str,
+    charger_cap: int,
+    truncated: list[str],
+) -> pd.DataFrame:
+    chargers_df = pd.read_sql(
+        chargers_sql,
+        sa_conn,
+        params=(polygon_geojson, charger_cap + 1),
+    )
+    if len(chargers_df) > charger_cap:
+        truncated.append(f"EV chargers (capped at {charger_cap:,})")
+        chargers_df = chargers_df.iloc[:charger_cap].copy()
+    return chargers_df
+
+
+def _merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or not {"nearest_charger", "target_lon", "target_lat"}.issubset(df.columns):
         return chargers_df
     target_cols = ["nearest_charger", "target_lon", "target_lat"]

@@ -69,6 +69,15 @@ print('All national_grid_simulator dependencies imported successfully')
 "
 ```
 
+### 5. Unit Test Suite
+
+Install the exact-pinned `pytest` version used in CI and run the unit test suite via `python -m pytest` (ensuring the repository root is on `sys.path`; see `.github/workflows/ci.yml` for the current pre-existing `--ignore`/`--deselect` list on `main`):
+
+```bash
+pip install pytest==9.2.0
+python -m pytest -v
+```
+
 ## Additional Local Code Quality Checks
 
 Run pre-commit hooks or auto-format with Ruff locally:
