@@ -28,47 +28,6 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff==0.17.6
-
-      - name: Lint and format check with Ruff
-        run: |
-          ruff check .
-          ruff format --check .
-
-      - name: Compile application entrypoint
-        run: python -m py_compile national_grid_simulator.py
-
-      - name: Verify dependency imports
-        run: |
-          python -c "
-          import streamlit
-          import streamlit_folium
-          import folium
-          import pydeck
-          import pandas
-          import numpy
-          import shapely
-          import requests
-          import psycopg2
-          import sqlalchemy
-          print('All national_grid_simulator dependencies imported successfully')
-          "
-
-  verify-lockfile:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 

@@ -161,7 +161,7 @@ def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any]:
     style = {
         "backgroundColor": "rgba(13, 17, 23, 0.96)",
         "color": "#f0f6fc",
-        "border": "1px solid #30363d",
+        "border": "1px solid #3d444d",
         "borderRadius": "6px",
         "fontSize": "0.8125rem",
     }

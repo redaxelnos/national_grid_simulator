@@ -235,7 +235,7 @@ def test_iso_preset_mode_skips_2d_map_and_switches_3d_basemap() -> None:
         assert not at.exception, f"Unexpected exception: {at.exception}"
         assert folium_calls == []
         assert len(captured_decks) == 1
-        assert "positron-gl-style" in captured_decks[-1].map_style
+        assert "dark-matter-gl-style" in captured_decks[-1].map_style
         layer_ids = [layer.id for layer in captured_decks[-1].layers]
         assert "charger_core" in layer_ids
 
@@ -243,9 +243,9 @@ def test_iso_preset_mode_skips_2d_map_and_switches_3d_basemap() -> None:
         assert not at.exception
         assert "voyager-gl-style" in captured_decks[-1].map_style
 
-        at.sidebar.selectbox(key="basemap_style_selector").select("Dark Matter").run()
+        at.sidebar.selectbox(key="basemap_style_selector").select("Positron").run()
         assert not at.exception
-        assert "dark-matter-gl-style" in captured_decks[-1].map_style
+        assert "positron-gl-style" in captured_decks[-1].map_style
 
 
 def test_charger_click_populates_dossier_with_real_network() -> None:

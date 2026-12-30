@@ -95,17 +95,24 @@ def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
     """Render an accessible semantic HTML companion table for screen readers."""
     if ranked_df.empty:
         return
+    desired_cols = [
+        col
+        for col in ("rank", "site_title", "suitability_score", "status", "insight")
+        if col in ranked_df.columns
+    ]
     with st.expander("♿ Accessible Site Summary Table (Screen-Reader View)", expanded=False):
         render_accessible_table(
             ranked_df,
             caption="National Candidate Sites",
-            columns=["site_title", "status", "insight"],
+            columns=desired_cols,
             column_labels={
+                "rank": "Rank",
                 "site_title": "Site Name",
+                "suitability_score": "Suitability Score",
                 "status": "Classification",
                 "insight": "Executive Insight",
             },
-            key_prefix="national_a11y_candidates",
+            key_prefix="national_shortlist_a11y_table",
         )
 
 

@@ -72,7 +72,7 @@ def test_empty_secrets_emits_no_carto_key_in_folium_html(temp_secrets_toml):
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -83,7 +83,7 @@ def test_canary_carto_api_key_is_never_leaked_in_folium_html(temp_secrets_toml):
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert CANARY_CARTO_KEY not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
 
 
 @pytest.mark.parametrize(
@@ -114,7 +114,7 @@ def test_missing_secrets_file_renders_keyless_tiles_without_crashing(temp_secret
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/positron/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 

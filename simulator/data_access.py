@@ -837,7 +837,7 @@ def fetch_iso_full_dataset(
             logger.warning(
                 "PostGIS site query connection error on attempt %s; reconnecting.", attempt + 1
             )
-            reset_db_connection()
+            _resolve_hook("reset_db_connection", reset_db_connection, _ORIG_RESET_DB_CONNECTION)()
     assert last_exc is not None
     raise last_exc
 
@@ -942,7 +942,7 @@ def fetch_custom_sites_dataset(
                 "PostGIS custom-site query connection error on attempt %s; reconnecting.",
                 attempt + 1,
             )
-            reset_db_connection()
+            _resolve_hook("reset_db_connection", reset_db_connection, _ORIG_RESET_DB_CONNECTION)()
     assert last_exc is not None
     raise last_exc
 
@@ -977,7 +977,7 @@ def fetch_transmission_lines(
                 "PostGIS transmission query connection error on attempt %s; reconnecting.",
                 attempt + 1,
             )
-            reset_db_connection()
+            _resolve_hook("reset_db_connection", reset_db_connection, _ORIG_RESET_DB_CONNECTION)()
     assert last_exc is not None
     raise last_exc
 
@@ -1375,6 +1375,7 @@ def _compute_suitability_scores_cached(
 _ORIG_GET_DB_POOL = get_db_pool
 _ORIG_GET_DB_CONNECTION = get_db_connection
 _ORIG_GET_SQLALCHEMY_ENGINE = get_sqlalchemy_engine
+_ORIG_RESET_DB_CONNECTION = reset_db_connection
 _ORIG_PROBE_EIA_ENDPOINT = probe_eia_endpoint
 _ORIG_RESOLVE_SITE_ISOS = resolve_site_isos
 _ORIG_ENRICH_CANDIDATE_SITES = enrich_candidate_sites
