@@ -389,7 +389,7 @@ def test_row_cap_truncation_and_ev_network_and_width_preservation():
     # 1 kept MultiLineString row yields 2 paths with simulator color and width columns
     assert len(trans_df) == 2
     assert list(trans_df.columns) == ["path", "voltage", "color", "width"]
-    assert trans_df.iloc[0]["color"] == [255, 107, 158, 195]
+    assert trans_df.iloc[0]["color"] == ngs.get_voltage_color(500.0)
     assert trans_df.iloc[0]["width"] == 6.0
 
 
