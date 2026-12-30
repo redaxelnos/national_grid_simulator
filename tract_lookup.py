@@ -256,31 +256,6 @@ def make_unverified_result(reason: str, source: str = "Unverified Mode") -> Trac
     )
 
 
-def lookup_tract_eligibility(
-    lat: float,
-    lon: float,
-    enabled: bool = True,
-    timeout: float = 4.0,
-    eligibility_table: dict[str, dict[str, Any]] | None = None,
-    table_path: str | Path | None = None,
-    session: requests.Session | None = None,
-) -> TractLookupResult:
-    """Perform an on-demand coordinate-to-tract lookup with an explicit Unverified Mode gate."""
-    if not enabled or is_lookup_disabled_by_env():
-        return make_unverified_result("Live Census/ArcGIS tract lookup is disabled.")
-
-    try:
-        table = (
-            eligibility_table
-            if eligibility_table is not None
-            else load_eligibility_table(table_path)
-        )
-        geoid, tract_name, source = fetch_tract_geoid(lat, lon, timeout=timeout, session=session)
-        return resolve_tract_from_geoid(geoid, tract_name, source, table)
-    except TractLookupError as exc:
-        return make_unverified_result(str(exc))
-
-
 def calculate_section_30c_credit(
     gross_capex: float,
     ports: int,
