@@ -13,15 +13,6 @@ import pandas as pd
 from ev_grid_shared import metrics as _impl
 from ev_grid_shared.iso import BASELINE_REGION_LOAD_PCT
 from ev_grid_shared.legends import (
-
-from grid_domain.iso import (
-    BASELINE_REGION_LOAD_PCT,
-    _coerce_float_array,
-)
-from grid_domain.iso import (
-    _to_float_or_nan as _to_float_or_nan,
-)
-from grid_domain.legends import (
     ARC_CRITICAL_RGBA,
     ARC_MODERATE_RGBA,
     ARC_PRIME_RGBA,
@@ -37,6 +28,9 @@ from ev_grid_shared.metrics import (
     STRESS_MIN,
     STRESS_MODERATE_THRESHOLD,
 )
+
+from grid_domain.iso import _coerce_float_array
+from grid_domain.iso import _to_float_or_nan as _to_float_or_nan
 
 
 def _build_tier_dataframe(
@@ -222,29 +216,7 @@ def classify_distance_tiers(dist_miles: Iterable[Any]) -> pd.DataFrame:
         for code, d in zip(tier_codes.tolist(), dist_val.tolist(), strict=True)
     ]
 
-    pillar_palette = (
-        list(PILLAR_PRIME_RGBA),
-        list(PILLAR_MODERATE_RGBA),
-        list(PILLAR_CRITICAL_RGBA),
-    )
-    arc_palette = (
-        list(ARC_PRIME_RGBA),
-        list(ARC_MODERATE_RGBA),
-        list(ARC_CRITICAL_RGBA),
-    )
-    codes_list = tier_codes.tolist()
-    pillar_colors = [pillar_palette[code] for code in codes_list]
-    arc_colors = [arc_palette[code] for code in codes_list]
-
-    return pd.DataFrame(
-        {
-            "status": statuses,
-            "insight": insights,
-            "pillar_color": pillar_colors,
-            "arc_color": arc_colors,
-        },
-        index=index,
-    )
+    return _build_tier_dataframe(statuses, insights, tier_codes, index=index)
 
 
 def __getattr__(name: str) -> Any:
@@ -253,4 +225,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(dir(_impl)))
-    return _build_tier_dataframe(statuses, insights, tier_codes, index=index)
