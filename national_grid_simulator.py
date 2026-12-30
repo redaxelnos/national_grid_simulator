@@ -11,7 +11,7 @@ import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import folium
@@ -943,6 +943,9 @@ def _get_read_sql_connectable(fallback_conn: Any):
     except TypeError:
         # Mocked psycopg2 connections in unit/AppTest suites cannot be registered by SQLAlchemy.
         yield fallback_conn
+
+
+T = TypeVar("T")
 
 
 def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
