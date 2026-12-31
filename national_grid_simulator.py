@@ -42,6 +42,7 @@ from grid_domain import (
 from grid_domain import (
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    EIA_CACHE_TTL_SECONDS,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
     MODE_STRESS_INDEX,
