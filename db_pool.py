@@ -40,18 +40,15 @@ def create_connection_pool(
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
     statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
+    **connect_kwargs,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
+    connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
     return AutocommitThreadedConnectionPool(
         minconn=minconn,
         maxconn=maxconn,
         dsn=dsn,
-        options=f"-c statement_timeout={statement_timeout_ms}",
-    **connect_kwargs,
-) -> ThreadedConnectionPool:
-    """Create a bounded psycopg2 ThreadedConnectionPool with autocommit enabled."""
-    return AutocommitThreadedConnectionPool(
-        minconn=minconn, maxconn=maxconn, dsn=dsn, **connect_kwargs
+        **connect_kwargs,
     )
 
 
@@ -189,12 +186,16 @@ def merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Dat
     target_cols = ["nearest_charger", "target_lon", "target_lat"]
     if "nearest_charger_ports" in df.columns:
         target_cols.append("nearest_charger_ports")
+    if "nearest_charger_network" in df.columns:
+        target_cols.append("nearest_charger_network")
     target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
     target_chargers["station_name"] = target_chargers["nearest_charger"]
     if "nearest_charger_ports" in target_chargers.columns:
         target_chargers["ports"] = target_chargers["nearest_charger_ports"]
     else:
-        target_chargers["ports"] = 4
+        target_chargers["ports"] = None
+    if "nearest_charger_network" in target_chargers.columns:
+        target_chargers["ev_network"] = target_chargers["nearest_charger_network"]
     target_chargers["lon"] = target_chargers["target_lon"]
     target_chargers["lat"] = target_chargers["target_lat"]
     return pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
