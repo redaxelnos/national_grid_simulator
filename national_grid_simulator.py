@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -10,13 +13,17 @@ from contextlib import contextmanager
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
+import folium
+import numpy as np
 import pandas as pd
 import psycopg2
 import pydeck as pdk
+import requests
 import streamlit as st
 from folium.plugins import Draw
 from psycopg2.pool import ThreadedConnectionPool
 from shapely.geometry import box
+from sqlalchemy.exc import SQLAlchemyError
 from streamlit_folium import st_folium
 
 from a11y_controls import (
@@ -40,18 +47,35 @@ from grid_domain import (
     BASELINE_REGION_LOAD_PCT as BASELINE_REGION_LOAD_PCT,
 )
 from grid_domain import (
+    ARC_TARGET_RGBA,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    DEFAULT_EIA_MAX_WORKERS,
+    DISTANCE_DESERT_THRESHOLD,
+    EIA_CACHE_TTL_SECONDS,
+    HUB_CORE_RGBA,
+    HUB_HALO_RGBA,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
+    KPI_CRITICAL_STRESS_SITES,
+    KPI_EV_DESERT_SITES,
     MODE_STRESS_INDEX,
+    STRESS_CRITICAL_THRESHOLD,
     build_map_legend_html,
+    build_tooltip_html,
+    classify_distance_tiers,
+    classify_stress_tiers,
+    compute_grid_stresses,
+    create_eia_http_session,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
     get_iso_for_point,
     get_or_fetch_iso_load,
+    is_unmapped_iso,
+    probe_eia_region_load,
     resolve_site_iso,
+    round_distance_columns,
 )
 from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
@@ -2633,6 +2657,8 @@ def render_app() -> None:
     custom_points_json = sidebar_state.custom_points_json
     custom_validation_result = sidebar_state.custom_validation_result
     custom_upload_filename = sidebar_state.custom_upload_filename
+    show_transmission = sidebar_state.show_transmission
+    basemap_style = sidebar_state.basemap_style
 
     # ---------------------------------------------------------
     # Interactive Folium Map (Custom Drawing Mode)
@@ -2850,18 +2876,6 @@ def render_app() -> None:
                     chargers_df = cached_chargers_df
                     trans_df = pd.DataFrame()
                     truncated_layers.extend(site_trunc)
-            df = cached_df
-            chargers_df = cached_chargers_df
-            truncated_layers.extend(site_trunc)
-
-            if sidebar_state.show_transmission:
-                cached_trans_df, trans_trunc = fetch_transmission_lines(
-                    polygon_str, transmission_cap=trans_cap
-                )
-                trans_df = cached_trans_df
-                truncated_layers.extend(trans_trunc)
-            else:
-                trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
@@ -2871,12 +2885,15 @@ def render_app() -> None:
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
-        except Exception as exc:
-            if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
-                alert_live.announce("DATABASE_URL secret is not configured.")
-                st.warning(
-                    "⚠️ Spatial database is running in degraded mode because `DATABASE_URL` is not configured in Streamlit secrets."
-                )
+        except (psycopg2.Error, SQLAlchemyError, OSError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError):
+                if str(exc) == "MISSING_DATABASE_URL":
+                    alert_live.announce("DATABASE_URL secret is not configured.")
+                    st.warning(
+                        "⚠️ Spatial database is running in degraded mode because `DATABASE_URL` is not configured in Streamlit secrets."
+                    )
+                else:
+                    raise
             else:
                 logger.exception("Database query failed")
                 alert_live.announce("Unable to load spatial grid data right now.")
