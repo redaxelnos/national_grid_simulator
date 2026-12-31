@@ -474,12 +474,16 @@ def test_comparison_panel_renders_unique_site_buttons_and_queues_announcements()
             button_labels.append(label)
             return label == "Remove Alpha Station"
 
+    def _fake_button(label, **kwargs):
+        button_labels.append(label)
+        return label == "Remove Alpha Station"
+
     fake_st = MagicMock()
     fake_st.session_state = fake_state
     fake_st.columns.side_effect = lambda spec, **kw: [
         _FakeCol() for _ in range(spec if isinstance(spec, int) else len(spec))
     ]
-    fake_st.button.return_value = False
+    fake_st.button.side_effect = _fake_button
 
     basket = [
         {

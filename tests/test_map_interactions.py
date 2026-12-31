@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
+import pytest
+from ev_grid_shared import a11y_controls as shared_a11y_controls
 
+import a11y_controls
+import a11y_helpers
 import national_grid_simulator as ngs
 from grid_domain import build_map_legend_html
 from shortlist_utils import compute_suitability_scores
+from simulator import site_dossier
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "national_grid_simulator.py"
@@ -382,3 +388,218 @@ def test_render_app_wires_ranked_df_reset_button_and_dynamic_legend():
             }.issubset(kw_names):
                 legend_call_found = True
     assert legend_call_found
+
+    # _render_comparison_panel receives render_mode=sidebar_state.render_mode
+    cmp_call_found = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_render_comparison_panel"
+        ):
+            kw_names = {kw.arg for kw in node.keywords}
+            if "render_mode" in kw_names:
+                cmp_call_found = True
+    assert cmp_call_found
+
+
+class _FakeColumn:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeStreamlit:
+    """Minimal Streamlit double sharing session_state across site_dossier and a11y modules."""
+
+    def __init__(
+        self,
+        session_state: dict[str, object],
+        clicked_keys: set[str] | None = None,
+    ) -> None:
+        self.session_state = session_state
+        self.clicked_keys = clicked_keys or set()
+        self.rerun_count = 0
+
+    def markdown(self, *args, **kwargs) -> None:
+        return None
+
+    def caption(self, *args, **kwargs) -> None:
+        return None
+
+    def info(self, *args, **kwargs) -> None:
+        return None
+
+    def warning(self, *args, **kwargs) -> None:
+        return None
+
+    def download_button(self, *args, **kwargs) -> bool:
+        return False
+
+    def columns(self, spec, **kwargs):
+        count = spec if isinstance(spec, int) else len(spec)
+        return [_FakeColumn() for _ in range(count)]
+
+    def button(self, label, key=None, **kwargs) -> bool:
+        return key in self.clicked_keys
+
+    def rerun(self) -> None:
+        self.rerun_count += 1
+
+
+def _run_comparison_zoom(
+    basket: list[dict[str, object]],
+    session_state: dict[str, object],
+    *,
+    render_mode: str = "Bucketed LOD Columns (Fastest)",
+    clicked_key: str = "cmp_zoom_0",
+) -> _FakeStreamlit:
+    fake_st = _FakeStreamlit(session_state=session_state, clicked_keys={clicked_key})
+    with (
+        patch.object(site_dossier, "st", fake_st),
+        patch.object(a11y_helpers, "st", fake_st),
+        patch.object(shared_a11y_controls, "st", fake_st),
+        patch.object(a11y_controls, "st", fake_st),
+    ):
+        site_dossier._render_comparison_panel(
+            basket,
+            primary_iso_code="PJM",
+            render_mode=render_mode,
+        )
+    return fake_st
+
+
+def test_comparison_zoom_updates_viewport_keys_and_preserves_higher_zoom():
+    basket = [
+        {
+            "site_title": "Desert Site A",
+            "source_lat": 40.440625,
+            "source_lon": -79.995886,
+            "suitability_score": 88.5,
+            "status": "EV Charging Desert",
+        }
+    ]
+    state: dict[str, object] = {
+        "national_map_view_lat": 39.5,
+        "national_map_view_lon": -77.5,
+        "national_map_view_zoom": 6.0,
+        "national_map_view_context": "PJM:100:12345",
+        "lod_focus_render_mode": "Bucketed LOD Columns (Fastest)",
+    }
+
+    fake_st = _run_comparison_zoom(
+        basket,
+        state,
+        render_mode="Bucketed LOD Columns (Fastest)",
+    )
+
+    assert state["lod_focus_point"] == (40.440625, -79.995886)
+    assert state["national_map_view_lat"] == pytest.approx(40.440625)
+    assert state["national_map_view_lon"] == pytest.approx(-79.995886)
+    assert state["national_map_view_zoom"] == pytest.approx(10.5)
+    assert "lod_focus_render_mode" not in state
+    assert "Desert Site A" in str(state.get("national_pending_shortlist_status", ""))
+    assert fake_st.rerun_count == 1
+
+    # On rerun with unchanged context_key, init_map_view_state returns the focused finalist
+    with patch.object(shared_a11y_controls, "st", fake_st):
+        nav_lat, nav_lon, nav_zoom = a11y_controls.init_map_view_state(
+            key_prefix="national_map_view",
+            default_lat=39.5,
+            default_lon=-77.5,
+            default_zoom=6.0,
+            context_key="PJM:100:12345",
+        )
+    assert (nav_lat, nav_lon, nav_zoom) == (
+        pytest.approx(40.440625),
+        pytest.approx(-79.995886),
+        pytest.approx(10.5),
+    )
+
+    # Existing zoom higher than 10.5 is preserved by focus_map_on
+    state["national_map_view_zoom"] = 12.75
+    fake_st_high = _run_comparison_zoom(
+        basket,
+        state,
+        render_mode="Bucketed LOD Columns (Fastest)",
+    )
+    assert state["national_map_view_zoom"] == pytest.approx(12.75)
+    assert fake_st_high.rerun_count == 1
+
+
+def test_comparison_zoom_in_hexagon_mode_sets_lod_column_override():
+    basket = [
+        {
+            "site_title": "Equity Site B",
+            "source_lat": 40.46,
+            "source_lon": -80.05,
+            "suitability_score": 91.2,
+            "status": "Justice40 Priority",
+        }
+    ]
+    state: dict[str, object] = {
+        "national_map_view_lat": 39.5,
+        "national_map_view_lon": -77.5,
+        "national_map_view_zoom": 5.5,
+    }
+
+    fake_st = _run_comparison_zoom(
+        basket,
+        state,
+        render_mode="HexagonLayer (All Points)",
+    )
+
+    assert state["lod_focus_point"] == (40.46, -80.05)
+    assert state["lod_focus_render_mode"] == "Bucketed LOD Columns (Fastest)"
+    assert state["national_map_view_lat"] == pytest.approx(40.46)
+    assert state["national_map_view_lon"] == pytest.approx(-80.05)
+    assert state["national_map_view_zoom"] == pytest.approx(10.5)
+    assert fake_st.rerun_count == 1
+
+    effective = ngs.resolve_effective_render_mode(
+        "HexagonLayer (All Points)",
+        state["lod_focus_point"],
+        state["lod_focus_render_mode"],
+    )
+    assert effective == "Bucketed LOD Columns (Fastest)"
+
+
+@pytest.mark.parametrize(
+    ("bad_lat", "bad_lon"),
+    [
+        (None, -80.01),
+        (40.44, None),
+        ("not-a-number", -80.01),
+        (40.44, "bad"),
+        (float("nan"), -80.01),
+        (40.44, float("inf")),
+        (float("-inf"), -80.01),
+        (True, -80.01),
+    ],
+)
+def test_comparison_zoom_ignores_invalid_coordinates_without_rerun(bad_lat, bad_lon):
+    basket = [
+        {
+            "site_title": "Corrupt Site",
+            "source_lat": bad_lat,
+            "source_lon": bad_lon,
+            "suitability_score": 50.0,
+        }
+    ]
+    initial_state: dict[str, object] = {
+        "national_map_view_lat": 39.5,
+        "national_map_view_lon": -77.5,
+        "national_map_view_zoom": 6.0,
+    }
+    state = dict(initial_state)
+
+    fake_st = _run_comparison_zoom(
+        basket,
+        state,
+        render_mode="HexagonLayer (All Points)",
+    )
+
+    assert state == initial_state
+    assert fake_st.rerun_count == 0

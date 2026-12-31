@@ -481,9 +481,24 @@ def _build_comparison_card_html(
     )
 
 
+def _parse_finite_coordinates(raw_lat: Any, raw_lon: Any) -> tuple[float, float] | None:
+    """Parse candidate latitude/longitude into finite floats, returning None when invalid."""
+    if isinstance(raw_lat, bool) or isinstance(raw_lon, bool):
+        return None
+    try:
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    return (lat, lon)
+
+
 def _render_comparison_panel(
     basket: list[dict[str, Any]],
     primary_iso_code: str,
+    render_mode: str = "Bucketed LOD Columns (Fastest)",
 ) -> None:
     """Render the Side-by-Side Site Comparison matrix and curated export toolbar."""
     st.markdown("---")
@@ -616,34 +631,45 @@ def _render_comparison_panel(
             else:
                 zoom_container, rm_container = st.columns(2)
 
-            if zoom_container.button(
-                f"Zoom to {site_label}",
-                key=f"cmp_zoom_{idx}",
-                width="stretch",
-            ):
-                try:
-                    st.session_state["lod_focus_point"] = (float(s_lat), float(s_lon))
-                except (TypeError, ValueError):
-                    pass
-                queue_channel_announcement(
-                    SHORTLIST_STATUS_CHANNEL,
-                    f"Zoomed map to {site_label}.",
-                )
-                st.rerun()
-            if rm_container.button(
-                f"Remove {site_label}",
-                key=f"cmp_remove_{idx}",
-                width="stretch",
-            ):
-                updated_basket = unpin_site_from_basket(basket, site_key)
-                st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
-                st.session_state[COMPARISON_WARNING_STATE_KEY] = None
-                queue_channel_announcement(
-                    SHORTLIST_STATUS_CHANNEL,
-                    f"Removed {site_label} from comparison basket. "
-                    f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
-                )
-                st.rerun()
+            with zoom_container:
+                if st.button(
+                    f"Zoom to {site_label}",
+                    key=f"cmp_zoom_{idx}",
+                    width="stretch",
+                ):
+                    coords = _parse_finite_coordinates(s_lat, s_lon)
+                    if coords is not None:
+                        lat, lon = coords
+                        st.session_state["lod_focus_point"] = (lat, lon)
+                        if render_mode == "HexagonLayer (All Points)":
+                            st.session_state["lod_focus_render_mode"] = (
+                                "Bucketed LOD Columns (Fastest)"
+                            )
+                        else:
+                            st.session_state.pop("lod_focus_render_mode", None)
+                        focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
+                        if callable(focus_map_fn):
+                            focus_map_fn("national_map_view", lat, lon, min_zoom=10.5)
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"Focused map on {site_label} at {lat:.4f}, {lon:.4f}.",
+                        )
+                        st.rerun()
+            with rm_container:
+                if st.button(
+                    f"Remove {site_label}",
+                    key=f"cmp_remove_{idx}",
+                    width="stretch",
+                ):
+                    updated_basket = unpin_site_from_basket(basket, site_key)
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+                    st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    queue_channel_announcement(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Removed {site_label} from comparison basket. "
+                        f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                    )
+                    st.rerun()
 
 
 def render_dossier_section(
@@ -747,6 +773,19 @@ def render_dossier_section(
         selected_site, site_type = resolve_site_from_index(
             active_index, keyboard_selected_id, ranked_df, chargers_df
         )
+    elif pointer_selected_id and pointer_selected_id in site_positions:
+        hydrated_site, hydrated_type = resolve_site_from_index(
+            active_index, pointer_selected_id, ranked_df, chargers_df
+        )
+        if hydrated_site is not None:
+            if (
+                hydrated_type == "charger"
+                and selected_site is not None
+                and selected_site.get("ports") is not None
+                and not selected_site.get("ports_display")
+            ):
+                hydrated_site.pop("ports_display", None)
+            selected_site, site_type = hydrated_site, hydrated_type
 
     def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
         if callable(focus_map_fn):
@@ -824,6 +863,7 @@ def render_dossier_section(
         iso_loads=summary_iso_loads,
         load_fetcher=load_fetcher,
         ranked_df=ranked_df,
+        chargers_df=chargers_df,
         on_zoom_to_point=_on_dossier_zoom,
         on_reset_view=_on_dossier_reset,
         capex_live=capex_live,
