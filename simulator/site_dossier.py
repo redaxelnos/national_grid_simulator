@@ -32,6 +32,7 @@ from shortlist_utils import (
     export_shortlist_geojson,
     format_coordinates,
     is_site_pinned,
+    lookup_ranked_rows_by_keys,
     make_site_key,
     pin_site_to_basket,
     unpin_site_from_basket,
@@ -343,11 +344,12 @@ def _lookup_ranked_site(
     if ranked_df is None or ranked_df.empty:
         return base
     target_key = make_site_key(base)
-    for record in ranked_df.to_dict(orient="records"):
-        if make_site_key(record) == target_key:
-            merged = dict(base)
-            merged.update(record)
-            return merged
+    matched = lookup_ranked_rows_by_keys(ranked_df, (target_key,), keep="first")
+    record = matched.get(target_key)
+    if record is not None:
+        merged = dict(base)
+        merged.update(record)
+        return merged
     return base
 
 
