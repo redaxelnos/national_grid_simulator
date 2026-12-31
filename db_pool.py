@@ -15,6 +15,7 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_QUERY_WORKERS = 3
 STALE_CONNECTION_MAX_RETRIES = 1
 _CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
+_ORIG_PD_READ_SQL = pd.read_sql
 
 
 class _DummyConnInfo:
