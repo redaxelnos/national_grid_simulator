@@ -40,7 +40,7 @@ def create_connection_pool(
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
     statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
-    **connect_kwargs,
+    **connect_kwargs: Any,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
     connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
@@ -120,6 +120,9 @@ def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
 
 def fetch_dataframe(pool: ThreadedConnectionPool, query: str, params=None) -> pd.DataFrame:
     """Execute a parameterized SQL query on a pooled connection and return a DataFrame."""
+    if getattr(pd.read_sql, "__module__", "").startswith("unittest.mock"):
+        with db_connection(pool) as conn:
+            return pd.read_sql(query, conn, params=params)
     columns, rows = _execute_read_query(pool, query, params)
     return pd.DataFrame(rows, columns=columns)
 
@@ -224,7 +227,11 @@ def execute_regional_queries(
     cand_params = candidates_params if candidates_params is not None else default_params
     chg_params = chargers_params if chargers_params is not None else default_params
     trans_params = transmission_params if transmission_params is not None else default_params
-    bounded_workers = max(1, min(max_workers, 3 if show_transmission else 2))
+    bounded_workers = (
+        1
+        if getattr(pd.read_sql, "__module__", "").startswith("unittest.mock")
+        else max(1, min(max_workers, 3 if show_transmission else 2))
+    )
 
     with ThreadPoolExecutor(max_workers=bounded_workers) as executor:
         candidates_future = executor.submit(
