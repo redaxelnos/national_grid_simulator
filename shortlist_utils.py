@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Literal
 
+import numpy as np
 import pandas as pd
 from ev_grid_shared import shortlist as _impl
 
@@ -235,6 +236,229 @@ def unpin_site_from_basket(
     return [dict(item) for item in basket if make_site_key(item) != site_key]
 
 
+_COORDINATE_MATCH_TOLERANCE = 1.5e-5
+_KEY_PROBE_COLUMNS: tuple[str, ...] = (
+    "site_key",
+    "site_title",
+    "site_name",
+    "source_lat",
+    "lat",
+    "source_lon",
+    "lon",
+)
+
+
+def _extract_clean_string_series(series: pd.Series) -> pd.Series:
+    """Return lowercase stripped non-empty strings, with missing/blank values as ``pd.NA``."""
+    if pd.api.types.is_string_dtype(series.dtype):
+        stripped = series.str.strip().str.lower()
+    else:
+        non_null = series.notna()
+        stripped = series.where(non_null).astype("string").str.strip().str.lower()
+    return stripped.where(stripped.notna() & (stripped != ""), pd.NA)
+
+
+def _extract_finite_coord_array(
+    df: pd.DataFrame,
+    positions: np.ndarray,
+    primary: str,
+    fallback: str,
+) -> np.ndarray:
+    """Extract finite float64 coordinates for positional rows with primary->fallback precedence."""
+    vals = np.full(len(positions), np.nan, dtype=np.float64)
+    if primary in df.columns:
+        primary_vals = pd.to_numeric(df[primary].iloc[positions], errors="coerce").to_numpy(
+            dtype=np.float64, copy=False
+        )
+        vals = np.where(np.isfinite(primary_vals), primary_vals, np.nan)
+    if fallback in df.columns:
+        missing = np.isnan(vals)
+        if missing.any():
+            fallback_vals = pd.to_numeric(df[fallback].iloc[positions], errors="coerce").to_numpy(
+                dtype=np.float64, copy=False
+            )
+            fallback_vals = np.where(np.isfinite(fallback_vals), fallback_vals, np.nan)
+            vals = np.where(missing, fallback_vals, vals)
+    return vals
+
+
+def _parse_composite_target_keys(
+    target_keys: set[str],
+) -> tuple[set[str], list[float], list[float], bool, bool]:
+    """Parse composite ``title|lat|lon`` target keys into pre-filter criteria."""
+    target_titles: set[str] = set()
+    target_lats: set[float] = set()
+    target_lons: set[float] = set()
+    allow_missing_lat = False
+    allow_missing_lon = False
+
+    for key in target_keys:
+        parts = key.rsplit("|", 2)
+        if len(parts) != 3:
+            continue
+        title_part, lat_part, lon_part = parts
+        lat_val = _safe_float(lat_part)
+        lon_val = _safe_float(lon_part)
+        if lat_val is None or lon_val is None:
+            continue
+        target_titles.add(title_part)
+        target_lats.add(lat_val)
+        target_lons.add(lon_val)
+        if lat_part == "0.00000":
+            allow_missing_lat = True
+        if lon_part == "0.00000":
+            allow_missing_lon = True
+
+    return (
+        target_titles,
+        sorted(target_lats),
+        sorted(target_lons),
+        allow_missing_lat,
+        allow_missing_lon,
+    )
+
+
+def _prefilter_candidate_positions(
+    ranked_df: pd.DataFrame,
+    target_keys: set[str],
+) -> np.ndarray:
+    """Return sorted positional indices in ``ranked_df`` that may match ``target_keys``."""
+    explicit_positions = np.empty(0, dtype=np.intp)
+    has_explicit_key: np.ndarray | None = None
+
+    if "site_key" in ranked_df.columns:
+        raw_site_key = ranked_df["site_key"]
+        if pd.api.types.is_string_dtype(raw_site_key.dtype):
+            stripped_key = raw_site_key.str.strip()
+        else:
+            is_str = raw_site_key.map(lambda v: isinstance(v, str))
+            stripped_key = raw_site_key.where(is_str).astype("string").str.strip()
+        has_explicit_key = (stripped_key.notna() & (stripped_key != "")).to_numpy(
+            dtype=bool, na_value=False
+        )
+        explicit_match = (
+            stripped_key.isin(target_keys).to_numpy(dtype=bool, na_value=False) & has_explicit_key
+        )
+        explicit_positions = np.flatnonzero(explicit_match)
+        if has_explicit_key.all():
+            return explicit_positions
+
+    (
+        target_titles,
+        target_lats,
+        target_lons,
+        allow_missing_lat,
+        allow_missing_lon,
+    ) = _parse_composite_target_keys(target_keys)
+    if not target_titles:
+        return explicit_positions
+
+    has_title_col = "site_title" in ranked_df.columns
+    has_name_col = "site_name" in ranked_df.columns
+    if has_title_col:
+        title_s = _extract_clean_string_series(ranked_df["site_title"])
+        if has_name_col and title_s.isna().any():
+            name_s = _extract_clean_string_series(ranked_df["site_name"])
+            effective_title = title_s.fillna(name_s).fillna("unknown site")
+        else:
+            effective_title = title_s.fillna("unknown site")
+        title_match = effective_title.isin(target_titles).to_numpy(dtype=bool, na_value=False)
+    elif has_name_col:
+        effective_title = _extract_clean_string_series(ranked_df["site_name"]).fillna(
+            "unknown site"
+        )
+        title_match = effective_title.isin(target_titles).to_numpy(dtype=bool, na_value=False)
+    elif "unknown site" in target_titles:
+        title_match = np.ones(len(ranked_df), dtype=bool)
+    else:
+        return explicit_positions
+
+    if has_explicit_key is not None:
+        title_match = title_match & ~has_explicit_key
+
+    composite_positions = np.flatnonzero(title_match)
+    if len(composite_positions) > 0:
+        lat_vals = _extract_finite_coord_array(ranked_df, composite_positions, "source_lat", "lat")
+        lat_mask = (
+            np.isnan(lat_vals)
+            if allow_missing_lat
+            else np.zeros(len(composite_positions), dtype=bool)
+        )
+        for t_lat in target_lats:
+            lat_mask |= np.abs(lat_vals - t_lat) <= _COORDINATE_MATCH_TOLERANCE
+        composite_positions = composite_positions[lat_mask]
+
+    if len(composite_positions) > 0:
+        lon_vals = _extract_finite_coord_array(ranked_df, composite_positions, "source_lon", "lon")
+        lon_mask = (
+            np.isnan(lon_vals)
+            if allow_missing_lon
+            else np.zeros(len(composite_positions), dtype=bool)
+        )
+        for t_lon in target_lons:
+            lon_mask |= np.abs(lon_vals - t_lon) <= _COORDINATE_MATCH_TOLERANCE
+        composite_positions = composite_positions[lon_mask]
+
+    if len(explicit_positions) == 0:
+        return composite_positions
+    if len(composite_positions) == 0:
+        return explicit_positions
+    return np.union1d(explicit_positions, composite_positions)
+
+
+def lookup_ranked_rows_by_keys(
+    ranked_df: pd.DataFrame | None,
+    target_keys: Iterable[str],
+    *,
+    keep: Literal["first", "last"] = "last",
+) -> dict[str, dict[str, Any]]:
+    """Locate rows in ``ranked_df`` matching ``target_keys`` via vectorized column pre-filtering.
+
+    Filters only key columns before verifying surviving candidates with ``make_site_key``
+    and converting only the matched rows to Python dictionaries via positional indexing.
+    """
+    target_key_set = {k.strip() for k in target_keys if isinstance(k, str) and k.strip()}
+    if not target_key_set or ranked_df is None or ranked_df.empty:
+        return {}
+
+    candidate_positions = _prefilter_candidate_positions(ranked_df, target_key_set)
+    if len(candidate_positions) == 0:
+        return {}
+
+    present_key_cols = [col for col in _KEY_PROBE_COLUMNS if col in ranked_df.columns]
+    probe_lists = {
+        col: ranked_df[col].iloc[candidate_positions].tolist() for col in present_key_cols
+    }
+
+    matched_pos_by_key: dict[str, int] = {}
+    order = (
+        range(len(candidate_positions))
+        if keep == "first"
+        else range(len(candidate_positions) - 1, -1, -1)
+    )
+    for idx in order:
+        probe = {col: probe_lists[col][idx] for col in present_key_cols}
+        key = make_site_key(probe)
+        if key in target_key_set and key not in matched_pos_by_key:
+            matched_pos_by_key[key] = int(candidate_positions[idx])
+            if len(matched_pos_by_key) == len(target_key_set):
+                break
+
+    if not matched_pos_by_key:
+        return {}
+
+    matched_items = list(matched_pos_by_key.items())
+    matched_positions = [pos for _, pos in matched_items]
+    col_names = list(ranked_df.columns)
+    col_values = [
+        ranked_df.iloc[matched_positions, col_idx].tolist() for col_idx in range(len(col_names))
+    ]
+    result: dict[str, dict[str, Any]] = {}
+    for row_i, (key, _) in enumerate(matched_items):
+        result[key] = {col_names[c]: col_values[c][row_i] for c in range(len(col_names))}
+    return result
+
+
 def sync_basket_with_ranked_df(
     basket: Sequence[Mapping[str, Any]],
     ranked_df: pd.DataFrame | None,
@@ -242,17 +466,16 @@ def sync_basket_with_ranked_df(
     """Refresh live metrics for pinned sites present in ``ranked_df`` while preserving all pins."""
     if not basket:
         return []
+    sanitized_basket = [sanitize_pinned_site(item) for item in basket]
     if ranked_df is None or ranked_df.empty:
-        return [sanitize_pinned_site(item) for item in basket]
+        return sanitized_basket
 
-    lookup: dict[str, dict[str, Any]] = {}
-    for record in ranked_df.to_dict(orient="records"):
-        clean = sanitize_pinned_site(record)
-        lookup[clean["site_key"]] = clean
+    target_keys = [item["site_key"] for item in sanitized_basket]
+    matched_records = lookup_ranked_rows_by_keys(ranked_df, target_keys, keep="last")
+    lookup = {key: sanitize_pinned_site(record) for key, record in matched_records.items()}
 
     synced: list[dict[str, Any]] = []
-    for item in basket:
-        clean_item = sanitize_pinned_site(item)
+    for clean_item in sanitized_basket:
         key = clean_item["site_key"]
         if key in lookup:
             merged = dict(clean_item)
