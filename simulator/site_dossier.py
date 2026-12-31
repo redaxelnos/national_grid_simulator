@@ -16,13 +16,18 @@ from a11y_helpers import (
     render_accessible_table,
     render_heading,
 )
-from grid_domain import render_site_dossier
+from grid_domain import (
+    ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
+    render_comparison_brief_html,
+    render_site_dossier,
+)
 from shortlist_utils import (
     COMPARISON_BASKET_STATE_KEY,
     COMPARISON_WARNING_STATE_KEY,
     MAX_COMPARISON_SITES,
     basket_to_dataframe,
     compute_comparison_best_flags,
+    enrich_dataframe_with_financials,
     export_shortlist_csv,
     export_shortlist_geojson,
     format_coordinates,
@@ -290,18 +295,33 @@ def _render_comparison_panel(
     st.markdown("---")
     count = len(basket)
     basket_df = basket_to_dataframe(basket)
+    best_flags = compute_comparison_best_flags(basket)
+    active_assumptions = st.session_state.get(ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY)
 
     def _build_cmp_csv_payload() -> bytes:
-        return export_shortlist_csv(basket_df) if not basket_df.empty else b""
+        if basket_df.empty:
+            return b""
+        enriched = enrich_dataframe_with_financials(basket_df, assumptions=active_assumptions)
+        return export_shortlist_csv(enriched)
 
     def _build_cmp_geojson_payload() -> bytes:
-        return (
-            export_shortlist_geojson(basket_df)
-            if not basket_df.empty
-            else b'{"type":"FeatureCollection","features":[]}'
-        )
+        if basket_df.empty:
+            return b'{"type":"FeatureCollection","features":[]}'
+        enriched = enrich_dataframe_with_financials(basket_df, assumptions=active_assumptions)
+        return export_shortlist_geojson(enriched)
 
-    title_col, csv_col, geo_col, clear_col = st.columns([3.2, 1.3, 1.4, 0.9])
+    def _build_cmp_html_brief_payload() -> bytes:
+        if not basket:
+            return b""
+        return render_comparison_brief_html(
+            basket,
+            assumptions=active_assumptions,
+            primary_iso_code=primary_iso_code,
+            best_flags=best_flags,
+            site_key_fn=make_site_key,
+        ).encode("utf-8")
+
+    title_col, csv_col, geo_col, html_col, clear_col = st.columns([2.6, 1.15, 1.25, 1.35, 0.85])
     with title_col:
         render_heading(
             f"Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)",
@@ -333,6 +353,18 @@ def _render_comparison_panel(
             disabled=basket_df.empty,
             width="stretch",
             key="comparison_download_geojson",
+        )
+    with html_col:
+        st.download_button(
+            "📄 Export Comparison Brief (HTML)",
+            data=_build_cmp_html_brief_payload,
+            file_name=f"site_comparison_brief_{primary_iso_code.lower()}.html",
+            mime="text/html",
+            on_click="ignore",
+            disabled=count == 0,
+            width="stretch",
+            key="comparison_download_html_brief",
+            help="Download a print-ready HTML financial comparison brief for pinned finalists.",
         )
     with clear_col:
         if st.button(
@@ -370,7 +402,6 @@ def _render_comparison_panel(
             "(highest Suitability Score & EV Desert distance, lowest Transmission Gap & Grid Stress, Justice40 DAC eligible)."
         )
 
-    best_flags = compute_comparison_best_flags(basket)
     card_cols = st.columns(count)
     for idx, (col, site) in enumerate(zip(card_cols, basket, strict=True)):
         site_key = make_site_key(site)
@@ -439,7 +470,7 @@ def render_dossier_section(
     capex_live: Any = None,
     live_channels: Any = None,
     st_mod: Any = None,
-) -> None:
+) -> tuple[dict[str, Any] | None, str | None]:
     """Render the Site Due Diligence Dossier and synchronized keyboard selector."""
     s = st if st_mod is None else st_mod
     s.markdown("---")
@@ -592,3 +623,4 @@ def render_dossier_section(
         capex_live=capex_live,
         live_channels=live_channels,
     )
+    return selected_site, site_type
