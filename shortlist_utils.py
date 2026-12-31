@@ -9,17 +9,46 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from ev_grid_shared import shortlist as _impl
+
+from grid_domain.metrics import STRESS_CRITICAL_THRESHOLD, STRESS_MODERATE_THRESHOLD
+from grid_domain.payback import (
+    DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+    DEFAULT_RETAIL_PRICE_KWH,
+    HOURS_PER_YEAR,
+    ISO_COMMERCIAL_RATE_PRESETS,
+    MAX_UTILIZATION_PCT,
+    MIN_UTILIZATION_PCT,
+    FinancialAssumptions,
+)
 
 INTERNAL_RENDER_COLUMNS = _impl.INTERNAL_RENDER_COLUMNS
 MAX_COMPARISON_SITES = 5
 COMPARISON_BASKET_STATE_KEY = "comparison_basket"
 COMPARISON_WARNING_STATE_KEY = "comparison_basket_warning"
 
+FINANCIAL_EXPORT_COLUMNS: tuple[str, ...] = (
+    "gross_capex",
+    "section_30c_credit",
+    "net_capex",
+    "annual_noi",
+    "simple_payback_years",
+    "five_year_roi_pct",
+)
+FINANCIAL_EXPORT_COLUMN_LABELS: dict[str, str] = {
+    "gross_capex": "Gross CAPEX ($)",
+    "section_30c_credit": "Section 30C Credit ($)",
+    "net_capex": "Net CAPEX ($)",
+    "annual_noi": "Annual NOI ($/yr)",
+    "simple_payback_years": "Simple Payback (yrs)",
+    "five_year_roi_pct": "5-Year ROI (%)",
+}
+
 DEFAULT_WEIGHTS = _impl.NATIONAL_DEFAULT_WEIGHTS
 SHORTLIST_DISPLAY_COLUMNS = _impl.NATIONAL_SHORTLIST_DISPLAY_COLUMNS
-EXPORT_COLUMN_LABELS = _impl.NATIONAL_EXPORT_COLUMN_LABELS
+EXPORT_COLUMN_LABELS = {**_impl.NATIONAL_EXPORT_COLUMN_LABELS, **FINANCIAL_EXPORT_COLUMN_LABELS}
 min_max_normalize = _impl.min_max_normalize
 _sanitize_json_value = _impl._sanitize_json_value
 
@@ -76,11 +105,150 @@ def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
     return sanitized
 
 
+def _numeric_series_or_default(df: pd.DataFrame, col: str, default: float) -> np.ndarray:
+    """Return a finite float64 NumPy array for ``col``, replacing missing/non-finite with default."""
+    if col not in df.columns:
+        return np.full(len(df), float(default), dtype=np.float64)
+    vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=np.float64, copy=True)
+    vals[~np.isfinite(vals)] = float(default)
+    return vals
+
+
+def _bool_series_or_false(df: pd.DataFrame, col: str) -> np.ndarray:
+    """Return a boolean NumPy array for ``col``, defaulting to False when absent."""
+    if col not in df.columns:
+        return np.zeros(len(df), dtype=bool)
+    return df[col].fillna(False).astype(bool).to_numpy(dtype=bool, copy=False)
+
+
+def enrich_dataframe_with_financials(
+    df: pd.DataFrame | None,
+    assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Return a copy of ``df`` with CAPEX, Section 30C, NOI, payback, and 5-year ROI columns."""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    cfg = FinancialAssumptions.from_mapping(assumptions)
+    n = len(df)
+
+    ports = cfg.ports
+    power_kw = cfg.power_kw
+    total_mw = (ports * power_kw) / 1000.0
+    is_prefab = "Prefabricated" in cfg.architecture
+
+    hw_unit = (55000.0 if power_kw == 150 else 115000.0) * (0.65 if is_prefab else 1.0)
+    hardware_cost = ports * hw_unit
+    civil_cost = (25000.0 + (ports * 10500.0)) * (0.40 if is_prefab else 1.0)
+    mr_base = 35000.0 + (total_mw * 1000.0 * 110.0)
+
+    stress_arr = _numeric_series_or_default(df, "real_grid_stress", 50.0)
+    mr_mult = np.where(
+        stress_arr >= STRESS_CRITICAL_THRESHOLD,
+        1.85,
+        np.where(stress_arr >= STRESS_MODERATE_THRESHOLD, 1.35, 1.0),
+    )
+    gross_capex = np.round(hardware_cost + (mr_base * mr_mult) + civil_cost, 2)
+
+    is_j40 = _bool_series_or_false(df, "is_j40_dac")
+    is_30c = (
+        _bool_series_or_false(df, "is_30c_eligible") if "is_30c_eligible" in df.columns else is_j40
+    )
+    eligible_30c = is_j40 | is_30c
+
+    credit_rate = 0.30 if cfg.pwa_met else 0.06
+    max_credit = ports * 100000.0
+    if cfg.apply_30c:
+        section_30c_credit = np.round(
+            np.where(
+                eligible_30c,
+                np.minimum(np.maximum(0.0, gross_capex) * credit_rate, max_credit),
+                0.0,
+            ),
+            2,
+        )
+    else:
+        section_30c_credit = np.zeros(n, dtype=np.float64)
+
+    net_capex = np.round(np.maximum(0.0, gross_capex - section_30c_credit), 2)
+
+    dist_arr = np.maximum(0.0, _numeric_series_or_default(df, "dist_miles", 2.0))
+    if cfg.utilization_pct is not None:
+        util_pct = np.full(n, max(0.0, float(cfg.utilization_pct)), dtype=np.float64)
+    else:
+        raw_util = 9.0 + np.minimum(dist_arr / 5.0, 1.0) * 14.0
+        util_pct = np.round(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT), 1)
+
+    if cfg.utility_cost_kwh is not None:
+        utility_rate = np.full(n, max(0.0, float(cfg.utility_cost_kwh)), dtype=np.float64)
+    elif "site_iso_code" in df.columns:
+        iso_series = df["site_iso_code"].fillna("").astype(str).str.strip().str.upper()
+        utility_rate = (
+            iso_series.map(ISO_COMMERCIAL_RATE_PRESETS)
+            .fillna(DEFAULT_NATIONAL_UTILITY_RATE_KWH)
+            .to_numpy(dtype=np.float64)
+        )
+    else:
+        utility_rate = np.full(n, DEFAULT_NATIONAL_UTILITY_RATE_KWH, dtype=np.float64)
+
+    if cfg.retail_price_kwh is not None:
+        retail_price = np.full(n, max(0.0, float(cfg.retail_price_kwh)), dtype=np.float64)
+    else:
+        retail_price = np.round(np.maximum(DEFAULT_RETAIL_PRICE_KWH, utility_rate + 0.25), 2)
+
+    annual_kwh = ports * float(power_kw) * HOURS_PER_YEAR * (util_pct / 100.0)
+    annual_om_cost = ports * cfg.monthly_om_per_port * 12.0
+    annual_noi = np.round((annual_kwh * (retail_price - utility_rate)) - annual_om_cost, 2)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        payback_years = np.where(
+            annual_noi > 0.0,
+            np.where(net_capex <= 0.0, 0.0, np.round(net_capex / annual_noi, 2)),
+            np.nan,
+        )
+        five_year_roi = np.where(
+            net_capex > 0.0,
+            np.round((((5.0 * annual_noi) - net_capex) / net_capex) * 100.0, 1),
+            np.nan,
+        )
+
+    enriched = df.copy()
+    enriched["gross_capex"] = gross_capex
+    enriched["section_30c_credit"] = section_30c_credit
+    enriched["net_capex"] = net_capex
+    enriched["annual_noi"] = annual_noi
+    enriched["simple_payback_years"] = payback_years
+    enriched["five_year_roi_pct"] = five_year_roi
+    return enriched
+
+
+def _ensure_financial_columns(
+    ranked_df: pd.DataFrame | None,
+    financial_assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
+) -> pd.DataFrame | None:
+    """Attach financial summary columns when missing or when explicit assumptions are supplied."""
+    if ranked_df is None or ranked_df.empty:
+        return ranked_df
+    has_all = all(col in ranked_df.columns for col in FINANCIAL_EXPORT_COLUMNS)
+    if financial_assumptions is not None or not has_all:
+        return enrich_dataframe_with_financials(ranked_df, assumptions=financial_assumptions)
+    return ranked_df
+
+
 def export_shortlist_csv(
-    ranked_df: Any, display_columns: Any = None, export_labels: Any = None
+    ranked_df: Any,
+    display_columns: Any = None,
+    export_labels: Any = None,
+    financial_assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
 ) -> bytes:
     """Export ranked shortlist as UTF-8 CSV bytes with human-readable sanitized headers."""
-    export_df = prepare_export_dataframe(ranked_df, display_columns=display_columns)
+    enriched_df = _ensure_financial_columns(ranked_df, financial_assumptions=financial_assumptions)
+    cols = list(SHORTLIST_DISPLAY_COLUMNS if display_columns is None else display_columns)
+    for fin_col in FINANCIAL_EXPORT_COLUMNS:
+        if fin_col not in cols:
+            cols.append(fin_col)
+
+    export_df = prepare_export_dataframe(enriched_df, display_columns=cols)
     if export_df.empty:
         return b""
 
@@ -92,9 +260,17 @@ def export_shortlist_csv(
     return sanitized.to_csv(index=False).encode("utf-8")
 
 
-def export_shortlist_geojson(ranked_df: Any, display_columns: Any = None) -> bytes:
-    cols = SHORTLIST_DISPLAY_COLUMNS if display_columns is None else display_columns
-    return _impl.export_shortlist_geojson(ranked_df, display_columns=cols)
+def export_shortlist_geojson(
+    ranked_df: Any,
+    display_columns: Any = None,
+    financial_assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
+) -> bytes:
+    enriched_df = _ensure_financial_columns(ranked_df, financial_assumptions=financial_assumptions)
+    cols = list(SHORTLIST_DISPLAY_COLUMNS if display_columns is None else display_columns)
+    for fin_col in FINANCIAL_EXPORT_COLUMNS:
+        if fin_col not in cols:
+            cols.append(fin_col)
+    return _impl.export_shortlist_geojson(enriched_df, display_columns=cols)
 
 
 def _safe_float(value: Any) -> float | None:
