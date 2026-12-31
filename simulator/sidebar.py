@@ -165,6 +165,7 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
             "Select Regional Balancing Authority",
             list(ISO_FOOTPRINTS.keys()),
             format_func=lambda x: ISO_FOOTPRINTS[x]["name"],
+            key="selected_iso_key",
         )
         selected_iso_info = ISO_FOOTPRINTS[selected_iso_key]
         if "polygon" in selected_iso_info and selected_iso_info["polygon"] is not None:
@@ -447,7 +448,12 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     s.sidebar.markdown("---")
     s.sidebar.header("🏆 Suitability Ranking Weights")
     w_ev_desert = s.sidebar.slider(
-        "EV Desert Distance Weight", 0, 100, int(DEFAULT_WEIGHTS["ev_desert"]), step=5
+        "EV Desert Distance Weight",
+        0,
+        100,
+        int(DEFAULT_WEIGHTS["ev_desert"]),
+        step=5,
+        key="weight_ev_desert",
     )
     w_grid_proximity = s.sidebar.slider(
         "Grid Proximity & Low Stress Weight",
@@ -455,9 +461,15 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
         100,
         int(DEFAULT_WEIGHTS["grid_proximity"]),
         step=5,
+        key="weight_grid_proximity",
     )
     w_justice40 = s.sidebar.slider(
-        "Justice40 DAC Equity Weight", 0, 100, int(DEFAULT_WEIGHTS["justice40"]), step=5
+        "Justice40 DAC Equity Weight",
+        0,
+        100,
+        int(DEFAULT_WEIGHTS["justice40"]),
+        step=5,
+        key="weight_justice40",
     )
     shortlist_weights = {
         "ev_desert": float(w_ev_desert),
