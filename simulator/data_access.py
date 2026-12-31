@@ -620,12 +620,16 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
     )
 
 
-def get_voltage_color(v: float) -> list[int]:
-    if v >= 500:
-        return [255, 107, 158, 195]
-    if v >= 230:
-        return [245, 166, 35, 185]
-    return [86, 180, 233, 175]
+def get_voltage_color(v: float, basemap_style: str = "Dark Matter") -> list[int]:
+    from ui_theme import get_basemap_palette
+
+    palette = get_basemap_palette(basemap_style)
+    val = float(v or 0)
+    if val >= 500:
+        return list(palette["voltage_high_rgba"])
+    if val >= 230:
+        return list(palette["voltage_mid_rgba"])
+    return list(palette["voltage_low_rgba"])
 
 
 def get_voltage_width(v: float) -> float:
