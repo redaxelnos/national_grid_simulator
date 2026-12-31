@@ -12,6 +12,7 @@ import streamlit as st
 
 from a11y_helpers import render_heading
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
+from grid_domain.html_briefs import render_site_brief_html
 from grid_domain.iso import get_or_fetch_iso_load, is_unmapped_iso, resolve_site_iso
 from grid_domain.metrics import (
     STRESS_CRITICAL_THRESHOLD,
@@ -20,6 +21,7 @@ from grid_domain.metrics import (
     format_stress_index,
 )
 from grid_domain.payback import (
+    ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
     DEFAULT_MONTHLY_OM_PER_PORT,
     calculate_national_section_30c_credit,
     calculate_payback_metrics,
@@ -753,6 +755,99 @@ def _render_candidate_dossier(
         # Populate compact preview strip in Tab 1 with live payback metrics
         preview_placeholder.markdown(
             f"**Simple Payback:** `{payback_str}` · **5-Year ROI:** `{roi_5yr_str}`"
+        )
+
+        # Persist active dossier assumptions for shortlist/comparison exports
+        st.session_state[ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY] = {
+            "ports": int(ports),
+            "power_kw": int(kw_val),
+            "architecture": str(arch),
+            "apply_30c": bool(apply_30c),
+            "pwa_met": bool(pwa_met),
+            "monthly_om_per_port": float(monthly_om),
+            "utilization_pct": float(util_pct),
+            "retail_price_kwh": float(retail_price),
+            "utility_cost_kwh": float(utility_cost),
+        }
+
+        brief_site_payload = {
+            **site,
+            "site_title": site_title,
+            "status": status_label,
+            "nearest_charger": nearest_name,
+            "dist_miles": dist_miles,
+            "trans_dist_miles": trans_dist_miles,
+            "real_grid_stress": stress_score,
+            "source_lat": s_lat,
+            "source_lon": s_lon,
+            "site_iso_code": iso_code,
+            "site_iso_name": iso_name,
+            "site_load_display": load_display,
+            "tract_geoid": tract_geoid,
+            "j40_status": j40_status,
+            "section_30c_status": section_30c_status,
+            "is_j40_dac": is_j40_dac,
+            "is_30c_eligible": is_30c_eligible,
+        }
+        brief_financials_payload = {
+            "gross_capex": round(float(capex.gross_capex), 2),
+            "section_30c_credit": round(float(tax_credit), 2),
+            "net_capex": round(float(net_capex), 2),
+            "annual_noi": round(float(payback["annual_noi"]), 2),
+            "simple_payback_years": (
+                round(float(payback["simple_payback_years"]), 2)
+                if payback["is_viable"] and payback["simple_payback_years"] is not None
+                else None
+            ),
+            "five_year_roi_pct": (
+                round(float(payback["five_year_roi_pct"]), 1)
+                if payback["five_year_roi_pct"] is not None
+                else None
+            ),
+            "total_mw": capex.total_mw,
+            "civil_cost": round(float(capex.civil_cost), 2),
+            "make_ready_cost": round(float(capex.make_ready_cost), 2),
+            "make_ready_multiplier": capex.make_ready_multiplier,
+            "hardware_cost": round(float(capex.hardware_cost), 2),
+            "annual_kwh": round(float(payback["annual_kwh"]), 2),
+            "annual_revenue": round(float(payback["annual_revenue"]), 2),
+            "annual_energy_cost": round(float(payback["annual_energy_cost"]), 2),
+            "annual_om_cost": round(float(payback["annual_om_cost"]), 2),
+            "annual_operating_cost": round(float(payback["annual_operating_cost"]), 2),
+            "five_year_net_profit": round(float(payback["five_year_net_profit"]), 2),
+            "is_viable": bool(payback["is_viable"]),
+            "ports": int(ports),
+            "power_kw": int(kw_val),
+            "architecture": str(arch),
+            "utilization_pct": float(util_pct),
+            "retail_price_kwh": float(retail_price),
+            "utility_cost_kwh": float(utility_cost),
+            "monthly_om_per_port": float(monthly_om),
+            "pwa_met": bool(pwa_met),
+            "apply_30c": bool(apply_30c),
+            "eligible_for_30c": eligible_for_30c,
+            "iso_code": iso_code,
+        }
+
+        safe_slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in site_title).strip("_")
+        safe_slug = "_".join(part for part in safe_slug.split("_") if part)[:48] or "candidate_site"
+
+        def _build_site_brief_html_bytes() -> bytes:
+            return render_site_brief_html(
+                brief_site_payload,
+                brief_financials_payload,
+            ).encode("utf-8")
+
+        st.markdown("---")
+        st.download_button(
+            "📄 Export Site Brief (HTML)",
+            data=_build_site_brief_html_bytes,
+            file_name=f"site_brief_{safe_slug}.html",
+            mime="text/html",
+            on_click="ignore",
+            width="stretch",
+            key=f"dossier_export_site_brief_html_{site_widget_key}",
+            help="Download a self-contained, print-ready HTML financial & telemetry brief (Print to PDF in any browser).",
         )
 
 
