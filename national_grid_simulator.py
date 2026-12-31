@@ -193,7 +193,6 @@ from simulator import (
     canonicalize_polygon_geojson,
     clear_focus_state,
     compute_zoom_for_bounds,
-    fetch_custom_sites_dataset,
     fetch_real_time_grid_load,
     fetch_transmission_lines,
     format_load_display,
@@ -366,9 +365,6 @@ from simulator import (
     extract_transmission_paths as extract_transmission_paths,
 )
 from simulator import (
-    fetch_iso_full_dataset as fetch_iso_full_dataset,
-)
-from simulator import (
     format_ports_display as format_ports_display,
 )
 from simulator import (
@@ -440,9 +436,10 @@ except ImportError:
     execute_regional_queries = None
 
 try:
-    from tract_eligibility import build_candidates_query
+    from tract_eligibility import build_candidates_query, build_custom_sites_query
 except ImportError:
     build_candidates_query = None
+    build_custom_sites_query = None
 
 try:
     from ui_theme import DEFAULT_BASEMAP_STYLE
@@ -611,6 +608,83 @@ def fetch_regional_dataset(
         return df, chargers_df, trans_df, tract_table_available, site_truncated, trans_truncated
 
     return _run_with_db_reconnect("regional", _execute)
+
+
+def fetch_iso_full_dataset(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    df, chargers_df, _, tract_table_available, site_truncated, _ = fetch_regional_dataset(
+        polygon_geojson,
+        candidate_cap=candidate_cap,
+        charger_cap=charger_cap,
+        show_transmission=False,
+    )
+    return df, chargers_df, tract_table_available, site_truncated
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_custom_sites_dataset(
+    points_json: str,
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
+    safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+
+    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+        if not callable(build_custom_sites_query):
+            raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+        if not callable(execute_regional_queries):
+            raise RuntimeError("db_pool.execute_regional_queries is unavailable")
+
+        pool = get_db_pool()
+        charger_cols = get_ev_chargers_columns()
+        chargers_sql = _build_chargers_query(charger_cols)
+        custom_sql = build_custom_sites_query(
+            include_tracts=True,
+            charger_columns=charger_cols,
+        )
+        fallback_sql = build_custom_sites_query(
+            include_tracts=False,
+            charger_columns=charger_cols,
+        )
+        custom_params = (points_json, safe_candidate_cap)
+        truncated: list[str] = []
+        query_metadata: dict[str, Any] = {}
+
+        def _merge_chargers(
+            raw_df: pd.DataFrame,
+            raw_chargers_df: pd.DataFrame,
+            _truncated: list[str] = truncated,
+        ) -> pd.DataFrame:
+            if len(raw_chargers_df) > charger_cap:
+                _truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                bounded_chargers = raw_chargers_df.iloc[:charger_cap].copy()
+            else:
+                bounded_chargers = raw_chargers_df
+            return merge_simulator_target_chargers(raw_df, bounded_chargers)
+
+        df, chargers_df, _ = execute_regional_queries(
+            pool=pool,
+            candidates_query=custom_sql,
+            chargers_query=chargers_sql,
+            transmission_query=TRANSMISSION_QUERY,
+            polygon_str=polygon_geojson,
+            show_transmission=False,
+            candidates_params=custom_params,
+            chargers_params=(polygon_geojson, charger_cap + 1),
+            fallback_candidates_query=fallback_sql,
+            fallback_candidates_params=custom_params,
+            charger_merger=_merge_chargers,
+            query_metadata=query_metadata,
+        )
+        tract_table_available = bool(query_metadata.get("tract_table_available", True))
+        return df, chargers_df, tract_table_available, truncated
+
+    return _run_with_db_reconnect("custom-site", _execute)
 
 
 try:
