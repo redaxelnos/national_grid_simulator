@@ -20,10 +20,9 @@ from a11y_helpers import (
 )
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
-    BASELINE_REGION_LOAD_PCT as BASELINE_REGION_LOAD_PCT,
-)
-from grid_domain import (
+    ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
     CONTROL_CUSTOM_BOUNDARY,
+    CONTROL_SELECT_REGION,
     CONTROL_UPLOAD_CUSTOM_SITES,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
@@ -35,6 +34,9 @@ from grid_domain import (
     get_iso_for_point,
     get_or_fetch_iso_load,
     resolve_site_iso,
+)
+from grid_domain import (
+    BASELINE_REGION_LOAD_PCT as BASELINE_REGION_LOAD_PCT,
 )
 from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
@@ -89,8 +91,10 @@ from shortlist_utils import (
     COMPARISON_WARNING_STATE_KEY,
     MAX_COMPARISON_SITES,
     SHORTLIST_DISPLAY_COLUMNS,
+    enrich_dataframe_with_financials,
     export_shortlist_csv,
     export_shortlist_geojson,
+    make_site_key,
     pin_sites_to_basket,
     sync_basket_with_ranked_df,
 )
@@ -167,30 +171,38 @@ from simulator import (
     MAX_SAFE_ARCS,
     MAX_TRANSMISSION_ROWS,
     PDK_STYLE_MAP,
+    URL_WARNINGS_STATE_KEY,
+    _build_site_index_cached,
     _compute_suitability_scores_cached,
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
     _enrich_candidate_sites_cached,
     _resolve_dataset_isos_cached,
+    build_share_query_params,
     build_viewport_deck_layers,
     canonicalize_polygon_geojson,
     clear_focus_state,
     compute_zoom_for_bounds,
     fetch_custom_sites_dataset,
+    fetch_iso_full_dataset,
     fetch_real_time_grid_load,
     fetch_transmission_lines,
     format_load_display,
+    hydrate_session_from_query_params,
     normalize_ranking_weights_key,
     parse_map_selection,
     render_accessible_candidates_table,
     render_custom_boundary_selector,
     render_dossier_section,
+    render_share_link_control,
     render_sidebar,
     render_sidebar_telemetry_status,
     reset_db_connection,
     resolve_effective_render_mode,
+    resolve_pending_url_selections,
     snapshot_iso_loads_key,
     sync_focus_state_for_scope,
+    sync_state_to_query_params,
 )
 from simulator import (
     HAS_TRACT_LOOKUP as HAS_TRACT_LOOKUP,
@@ -292,16 +304,13 @@ from simulator import (
     _get_eia_http_session as _get_eia_http_session,
 )
 from simulator import (
+    _get_read_sql_connectable as _get_read_sql_connectable,
+)
+from simulator import (
     _get_secret as _get_secret,
 )
 from simulator import (
     _get_secret_with_source as _get_secret_with_source,
-)
-from simulator import (
-    _is_conn_closed as _is_conn_closed,
-)
-from simulator import (
-    _is_connection_error as _is_connection_error,
 )
 from simulator import (
     _iso_loads_from_key as _iso_loads_from_key,
@@ -320,9 +329,6 @@ from simulator import (
 )
 from simulator import (
     _render_comparison_panel as _render_comparison_panel,
-)
-from simulator import (
-    _run_with_db_reconnect as _run_with_db_reconnect,
 )
 from simulator import (
     _safe_float as _safe_float,
@@ -349,13 +355,7 @@ from simulator import (
     enrich_candidate_sites as enrich_candidate_sites,
 )
 from simulator import (
-    execute_regional_queries as execute_regional_queries,
-)
-from simulator import (
     extract_transmission_paths as extract_transmission_paths,
-)
-from simulator import (
-    fetch_iso_full_dataset as fetch_iso_full_dataset,
 )
 from simulator import (
     fetch_regional_dataset as fetch_regional_dataset,
@@ -383,9 +383,6 @@ from simulator import (
 )
 from simulator import (
     get_voltage_width as get_voltage_width,
-)
-from simulator import (
-    merge_simulator_target_chargers as merge_simulator_target_chargers,
 )
 from simulator import (
     normalize_text_field as normalize_text_field,
@@ -425,18 +422,14 @@ from spatial_validation import (
 )
 
 try:
-    from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
+    from ui_theme import inject_accessible_theme
 except ImportError:
-    DEFAULT_BASEMAP_STYLE = "Dark Matter"
     inject_accessible_theme = None
 
 try:
     import a11y_controls as _a11y_controls
 except ImportError:
     _a11y_controls = None
-
-_ORIG_FETCH_ISO_FULL_DATASET = fetch_iso_full_dataset
-_ORIG_FETCH_REGIONAL_DATASET = fetch_regional_dataset
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
@@ -478,6 +471,10 @@ def render_app() -> None:
     st.session_state.setdefault(COMPARISON_BASKET_STATE_KEY, [])
     st.session_state.setdefault(COMPARISON_WARNING_STATE_KEY, None)
 
+    # Hydrate validated URL query parameters once on session load before widgets render
+    query_params_proxy = getattr(st, "query_params", None)
+    hydrate_session_from_query_params(query_params_proxy, st.session_state)
+
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls (always rendered)
     # ---------------------------------------------------------
@@ -506,6 +503,16 @@ def render_app() -> None:
     sync_focus_state_for_scope(st.session_state, scope_signature)
 
     if not active_polygon:
+        early_share_params = build_share_query_params(
+            iso_key=selected_iso_key,
+            visual_mode=sidebar_state.visual_mode,
+            j40_filter=sidebar_state.j40_filter,
+            weights=sidebar_state.shortlist_weights,
+            focus_point=st.session_state.get("lod_focus_point"),
+            include_iso=(input_mode == CONTROL_SELECT_REGION),
+        )
+        sync_state_to_query_params(query_params_proxy, early_share_params)
+        render_share_link_control(early_share_params, input_mode=input_mode, st_mod=st)
         if input_mode == CONTROL_UPLOAD_CUSTOM_SITES:
             if custom_upload_filename is None:
                 st.info(
@@ -584,161 +591,22 @@ def render_app() -> None:
                         charger_cap=chg_cap,
                     )
                 )
-                df = cached_df
-                chargers_df = cached_chargers_df
-                truncated_layers.extend(site_trunc)
-                if sidebar_state.show_transmission:
-                    cached_trans_df, trans_trunc = fetch_transmission_lines(
-                        polygon_str, transmission_cap=trans_cap
-                    )
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(trans_trunc)
-                else:
-                    trans_df = pd.DataFrame()
-            elif (
-                fetch_iso_full_dataset is not _ORIG_FETCH_ISO_FULL_DATASET
-                and fetch_regional_dataset is _ORIG_FETCH_REGIONAL_DATASET
-            ):
-                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                    fetch_iso_full_dataset(
-                        polygon_str,
-                        candidate_cap=cand_cap,
-                        charger_cap=chg_cap,
-                    )
-                )
-                df = cached_df
-                chargers_df = cached_chargers_df
-                truncated_layers.extend(site_trunc)
-                if sidebar_state.show_transmission:
-                    cached_trans_df, trans_trunc = fetch_transmission_lines(
-                        polygon_str, transmission_cap=trans_cap
-                    )
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(trans_trunc)
-                else:
-                    trans_df = pd.DataFrame()
             else:
-                loaded_with_trans: set[tuple[str, int, int, int]] = st.session_state.setdefault(
-                    "_loaded_regional_with_trans", set()
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
                 )
-                loaded_no_trans: set[tuple[str, int, int]] = st.session_state.setdefault(
-                    "_loaded_regional_no_trans", set()
-                )
-                trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
-                site_cache_key = (polygon_str, cand_cap, chg_cap)
+            df = cached_df
+            chargers_df = cached_chargers_df
+            truncated_layers.extend(site_trunc)
 
-                if sidebar_state.show_transmission:
-                    if (
-                        site_cache_key in loaded_no_trans
-                        and trans_cache_key not in loaded_with_trans
-                    ):
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=False,
-                        )
-                        cached_trans_df, trans_trunc = fetch_transmission_lines(
-                            polygon_str, transmission_cap=trans_cap
-                        )
-                    else:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            cached_trans_df,
-                            tract_table_available,
-                            site_trunc,
-                            trans_trunc,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=True,
-                        )
-                        loaded_with_trans.add(trans_cache_key)
-                    df = cached_df
-                    chargers_df = cached_chargers_df
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(site_trunc)
-                    truncated_layers.extend(trans_trunc)
-                else:
-                    if trans_cache_key in loaded_with_trans:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=True,
-                        )
-                    else:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=False,
-                        )
-                        loaded_no_trans.add(site_cache_key)
-                    df = cached_df
-                    chargers_df = cached_chargers_df
-                    trans_df = pd.DataFrame()
-                    truncated_layers.extend(site_trunc)
+            if sidebar_state.show_transmission:
+                cached_trans_df, trans_trunc = fetch_transmission_lines(
+                    polygon_str, transmission_cap=trans_cap
+                )
+                trans_df = cached_trans_df
+                truncated_layers.extend(trans_trunc)
+            else:
+                trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
@@ -760,8 +628,6 @@ def render_app() -> None:
                 st.error("Unable to load spatial grid data right now. Please try again later.")
             if st.button("🔄 Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
-                st.session_state.pop("_loaded_regional_with_trans", None)
-                st.session_state.pop("_loaded_regional_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
@@ -861,6 +727,19 @@ def render_app() -> None:
         iso_loads_key,
         chargers_df,
     )
+
+    resolve_pending_url_selections(st.session_state, ranked_df, chargers_df)
+    comparison_basket = sync_basket_with_ranked_df(
+        st.session_state.get(COMPARISON_BASKET_STATE_KEY, []),
+        ranked_df,
+    )
+    st.session_state[COMPARISON_BASKET_STATE_KEY] = comparison_basket
+
+    url_warnings = st.session_state.get(URL_WARNINGS_STATE_KEY) or []
+    if url_warnings:
+        warning_summary = " ".join(str(msg) for msg in url_warnings)
+        st.warning(f"⚠️ **Shared URL Notice:** {warning_summary}")
+        alert_live.announce(f"Shared URL notice: {warning_summary}")
 
     if not df.empty:
         active_isos: dict[str, str] = dict(
@@ -1103,14 +982,24 @@ def render_app() -> None:
             st.rerun()
 
     def _build_csv_payload() -> bytes:
-        return export_shortlist_csv(ranked_df) if not ranked_df.empty else b""
+        if ranked_df.empty:
+            return b""
+        active_assumptions = st.session_state.get(ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY)
+        if active_assumptions is not None:
+            return export_shortlist_csv(
+                enrich_dataframe_with_financials(ranked_df, assumptions=active_assumptions)
+            )
+        return export_shortlist_csv(ranked_df)
 
     def _build_geojson_payload() -> bytes:
-        return (
-            export_shortlist_geojson(ranked_df)
-            if not ranked_df.empty
-            else b'{"type":"FeatureCollection","features":[]}'
-        )
+        if ranked_df.empty:
+            return b'{"type":"FeatureCollection","features":[]}'
+        active_assumptions = st.session_state.get(ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY)
+        if active_assumptions is not None:
+            return export_shortlist_geojson(
+                enrich_dataframe_with_financials(ranked_df, assumptions=active_assumptions)
+            )
+        return export_shortlist_geojson(ranked_df)
 
     with csv_col:
         st.download_button(
@@ -1160,8 +1049,16 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
     # ---------------------------------------------------------
+    site_index = _build_site_index_cached(
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        iso_loads_key,
+        ranked_df,
+        chargers_df,
+    )
     selected_site, site_type = parse_map_selection(map_selection)
-    render_dossier_section(
+    resolved_site, resolved_site_type = render_dossier_section(
         selected_site=selected_site,
         site_type=site_type,
         table_selection=table_selection,
@@ -1175,8 +1072,31 @@ def render_app() -> None:
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         comparison_basket=comparison_basket,
+        site_index=site_index,
         st_mod=st,
     )
+
+    # ---------------------------------------------------------
+    # Stateless URL Query Parameter Sync & Copy Shareable Link
+    # ---------------------------------------------------------
+    active_site_key: str | None = None
+    if resolved_site is not None and resolved_site_type in {"candidate", "charger"}:
+        active_site_key = make_site_key(resolved_site)
+
+    active_pin_keys = [make_site_key(item) for item in comparison_basket[:MAX_COMPARISON_SITES]]
+    share_params = build_share_query_params(
+        iso_key=selected_iso_key,
+        visual_mode=sidebar_state.visual_mode,
+        j40_filter=sidebar_state.j40_filter,
+        weights=sidebar_state.shortlist_weights,
+        focus_point=st.session_state.get("lod_focus_point"),
+        selected_site_key=active_site_key,
+        pinned_site_keys=active_pin_keys,
+        include_iso=(input_mode == CONTROL_SELECT_REGION),
+    )
+    sync_state_to_query_params(query_params_proxy, share_params)
+    st.markdown("---")
+    render_share_link_control(share_params, input_mode=input_mode, st_mod=st)
 
 
 if __name__ == "__main__":

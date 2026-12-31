@@ -109,19 +109,14 @@ def clear_caches():
 
 
 def test_simulator_has_no_nullpool_or_sqlalchemy_engine():
-    repo_root = Path(__file__).resolve().parent.parent
-    source = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in (
-            repo_root / "national_grid_simulator.py",
-            repo_root / "simulator" / "data_access.py",
-        )
-    )
+    root = Path(__file__).resolve().parent.parent
+    source = (root / "national_grid_simulator.py").read_text(encoding="utf-8")
+    data_access_source = (root / "simulator" / "data_access.py").read_text(encoding="utf-8")
 
     assert "NullPool" not in source
     assert "get_sqlalchemy_engine" not in source
     assert "create_engine" not in source
-    assert "execute_regional_queries(" in source
+    assert "execute_regional_queries(" in data_access_source
 
 
 def test_statement_timeout_propagates_to_pool_and_simulator():

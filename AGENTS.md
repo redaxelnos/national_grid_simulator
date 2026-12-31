@@ -71,11 +71,11 @@ print('All national_grid_simulator dependencies imported successfully')
 
 ### 5. Unit Test Suite
 
-Install the exact-pinned `pytest` version used in CI and run the unit test suite via `python -m pytest` (ensuring the repository root is on `sys.path`; see `.github/workflows/ci.yml` for the current pre-existing `--ignore`/`--deselect` list on `main`):
+Install the exact-pinned `pytest` version used in CI and run the full offline unit and AppTest suite via `python -m pytest` (ensuring the repository root is on `sys.path`). Tests that require live network APIs or a live PostGIS database are tagged with `@pytest.mark.live` or `@pytest.mark.postgis` (enforced with `--strict-markers` in `pyproject.toml`) and excluded from default offline CI runs:
 
 ```bash
 pip install pytest==9.2.0
-python -m pytest -v
+python -m pytest -v -m "not live and not postgis"
 ```
 
 ## Additional Local Code Quality Checks
