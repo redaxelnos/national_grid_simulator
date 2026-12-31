@@ -61,13 +61,25 @@ from grid_domain import (
     BASELINE_REGION_LOAD_PCT as BASELINE_REGION_LOAD_PCT,
 )
 from grid_domain import (
+    DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE as DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
+)
+from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
+)
+from grid_domain import (
+    DEFAULT_NATIONAL_DEMAND_CHARGE_KW as DEFAULT_NATIONAL_DEMAND_CHARGE_KW,
 )
 from grid_domain import (
     DEFAULT_NATIONAL_UTILITY_RATE_KWH as DEFAULT_NATIONAL_UTILITY_RATE_KWH,
 )
 from grid_domain import (
+    DEFAULT_PEAK_COINCIDENCE_PCT as DEFAULT_PEAK_COINCIDENCE_PCT,
+)
+from grid_domain import (
     DEFAULT_RETAIL_PRICE_KWH as DEFAULT_RETAIL_PRICE_KWH,
+)
+from grid_domain import (
+    EIA_CACHE_TTL_SECONDS as EIA_CACHE_TTL_SECONDS,
 )
 from grid_domain import (
     HOURS_PER_YEAR as HOURS_PER_YEAR,
@@ -76,10 +88,19 @@ from grid_domain import (
     ISO_COMMERCIAL_RATE_PRESETS as ISO_COMMERCIAL_RATE_PRESETS,
 )
 from grid_domain import (
+    ISO_DEMAND_CHARGE_PRESETS as ISO_DEMAND_CHARGE_PRESETS,
+)
+from grid_domain import (
     ISO_FOOTPRINTS as ISO_FOOTPRINTS,
 )
 from grid_domain import (
+    MAX_PEAK_COINCIDENCE_PCT as MAX_PEAK_COINCIDENCE_PCT,
+)
+from grid_domain import (
     MAX_UTILIZATION_PCT as MAX_UTILIZATION_PCT,
+)
+from grid_domain import (
+    MIN_PEAK_COINCIDENCE_PCT as MIN_PEAK_COINCIDENCE_PCT,
 )
 from grid_domain import (
     MIN_UTILIZATION_PCT as MIN_UTILIZATION_PCT,
@@ -407,6 +428,12 @@ from simulator import (
     get_db_pool as get_db_pool,
 )
 from simulator import (
+    get_eia_diagnostics as get_eia_diagnostics,
+)
+from simulator import (
+    get_eia_telemetry_manager as get_eia_telemetry_manager,
+)
+from simulator import (
     get_ev_chargers_columns as get_ev_chargers_columns,
 )
 from simulator import (
@@ -429,6 +456,9 @@ from simulator import (
 )
 from simulator import (
     reset_drawn_boundary_state as reset_drawn_boundary_state,
+)
+from simulator import (
+    run_eia_diagnostic_probe as run_eia_diagnostic_probe,
 )
 from simulator import (
     verify_site_tract as verify_site_tract,
@@ -1175,7 +1205,11 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Side-by-Side Site Comparison Basket & Curated Exports
     # ---------------------------------------------------------
-    _render_comparison_panel(comparison_basket, primary_iso_code)
+    _render_comparison_panel(
+        comparison_basket,
+        primary_iso_code,
+        render_mode=sidebar_state.render_mode,
+    )
 
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector

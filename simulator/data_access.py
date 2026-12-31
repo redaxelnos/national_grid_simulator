@@ -25,20 +25,17 @@ from sqlalchemy.pool import NullPool
 
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
-    ARC_TARGET_RGBA,
-    BASELINE_REGION_LOAD_PCT,
-    DEFAULT_EIA_BACKOFFS,
     DEFAULT_EIA_MAX_WORKERS,
-    DEFAULT_EIA_RETRIES,
-    DEFAULT_EIA_TIMEOUT,
     DEFAULT_EIA_TOTAL_BUDGET_SECONDS,
     DISTANCE_DESERT_THRESHOLD,
+    EIA_BACKGROUND_BACKOFFS,
+    EIA_BACKGROUND_MAX_RETRIES,
+    EIA_BACKGROUND_TIMEOUT,
     EIA_CACHE_TTL_SECONDS,
-    HUB_CORE_RGBA,
-    HUB_HALO_RGBA,
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     STRESS_CRITICAL_THRESHOLD,
+    EIATelemetryManager,
     classify_distance_tiers,
     classify_stress_tiers,
     compute_grid_stresses,
@@ -46,19 +43,26 @@ from grid_domain import (
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
-    get_last_good_iso_load,
     is_unmapped_iso,
     probe_eia_region_load,
-    record_last_good_iso_load,
     redact_eia_secret,
     resolve_site_isos,
     round_distance_columns,
 )
 from grid_domain import (
+    DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE as DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
+)
+from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
 )
 from grid_domain import (
+    DEFAULT_NATIONAL_DEMAND_CHARGE_KW as DEFAULT_NATIONAL_DEMAND_CHARGE_KW,
+)
+from grid_domain import (
     DEFAULT_NATIONAL_UTILITY_RATE_KWH as DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+)
+from grid_domain import (
+    DEFAULT_PEAK_COINCIDENCE_PCT as DEFAULT_PEAK_COINCIDENCE_PCT,
 )
 from grid_domain import (
     DEFAULT_RETAIL_PRICE_KWH as DEFAULT_RETAIL_PRICE_KWH,
@@ -70,7 +74,16 @@ from grid_domain import (
     ISO_COMMERCIAL_RATE_PRESETS as ISO_COMMERCIAL_RATE_PRESETS,
 )
 from grid_domain import (
+    ISO_DEMAND_CHARGE_PRESETS as ISO_DEMAND_CHARGE_PRESETS,
+)
+from grid_domain import (
+    MAX_PEAK_COINCIDENCE_PCT as MAX_PEAK_COINCIDENCE_PCT,
+)
+from grid_domain import (
     MAX_UTILIZATION_PCT as MAX_UTILIZATION_PCT,
+)
+from grid_domain import (
+    MIN_PEAK_COINCIDENCE_PCT as MIN_PEAK_COINCIDENCE_PCT,
 )
 from grid_domain import (
     MIN_UTILIZATION_PCT as MIN_UTILIZATION_PCT,
@@ -93,6 +106,7 @@ from grid_domain import (
 from grid_domain import (
     estimate_national_site_defaults as estimate_national_site_defaults,
 )
+from grid_domain.legends import ARC_TARGET_RGBA, HUB_CORE_RGBA, HUB_HALO_RGBA
 from shortlist_utils import compute_suitability_scores
 from spatial_validation import (
     CONUS_BOUNDS as CONUS_BOUNDS,
@@ -112,7 +126,6 @@ from spatial_validation import (
 from spatial_validation import (
     validate_custom_polygon as validate_custom_polygon,
 )
-from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 # Optional / sibling modules loaded defensively across PR revisions
 try:
@@ -1198,12 +1211,21 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
+@st.cache_resource(show_spinner=False)
+def get_eia_telemetry_manager() -> EIATelemetryManager:
+    """Return the process-scoped background EIA-930 telemetry manager."""
+    return EIATelemetryManager(
+        ttl_seconds=float(EIA_CACHE_TTL_SECONDS),
+        max_workers=DEFAULT_EIA_MAX_WORKERS,
+    )
+
+
 def probe_eia_endpoint(
     respondent: str,
-    timeout: float | tuple[float, float] = DEFAULT_EIA_TIMEOUT,
+    timeout: float | tuple[float, float] = EIA_BACKGROUND_TIMEOUT,
     *,
-    retries: int = DEFAULT_EIA_RETRIES,
-    backoffs: tuple[float, ...] = DEFAULT_EIA_BACKOFFS,
+    retries: int = EIA_BACKGROUND_MAX_RETRIES,
+    backoffs: tuple[float, ...] = EIA_BACKGROUND_BACKOFFS,
     total_budget: float | None = DEFAULT_EIA_TOTAL_BUDGET_SECONDS,
 ) -> dict[str, Any]:
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
@@ -1219,36 +1241,36 @@ def probe_eia_endpoint(
     )
 
 
-@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
+def _clear_eia_cache() -> None:
+    get_eia_telemetry_manager().invalidate_all()
+
+
 def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
-    probe = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)(
-        respondent
-    )
-    if probe["computed_load_pct"] is not None and not probe["error"]:
-        return (
-            float(probe["computed_load_pct"]),
-            True,
-            f"EIA-930 {respondent} ({probe['latest_period']})",
-        )
-    status = probe["http_status"]
-    err = probe["error"] or "EIA-930 response unavailable"
-    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
-    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
-    return BASELINE_REGION_LOAD_PCT, False, source
+    """Compatibility wrapper reading non-blocking EIA-930 snapshots."""
+    return fetch_real_time_grid_load(respondent)
+
+
+_fetch_eia_cached.clear = _clear_eia_cache  # type: ignore[attr-defined]
 
 
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    load_pct, is_live, source = _fetch_eia_cached(respondent)
-    if is_live:
-        record_last_good_iso_load(respondent, load_pct, source)
-        return load_pct, True, source
+    """Return the latest in-memory EIA-930 snapshot immediately and refresh in background."""
+    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
+    return get_eia_telemetry_manager().get_load(respondent, probe_fn=probe_fn)
 
-    cached_good = get_last_good_iso_load(respondent)
-    if cached_good is not None:
-        stale_pct, stale_source = cached_good
-        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
 
-    return load_pct, False, source
+fetch_real_time_grid_load._is_nonblocking_snapshot_reader = True  # type: ignore[attr-defined]
+
+
+def get_eia_diagnostics(respondent: str) -> dict[str, Any]:
+    """Return stored EIA-930 diagnostic metadata without triggering network I/O."""
+    return get_eia_telemetry_manager().get_diagnostics(respondent)
+
+
+def run_eia_diagnostic_probe(respondent: str) -> dict[str, Any]:
+    """Execute an explicit on-demand EIA-930 diagnostic probe and persist its metadata."""
+    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
+    return get_eia_telemetry_manager().run_diagnostic_probe(respondent, probe_fn=probe_fn)
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
