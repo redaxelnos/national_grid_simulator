@@ -278,10 +278,41 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
             return sample_candidates.copy()
         return sample_chargers.copy()
 
+    class _FakeCursor:
+        def __init__(self):
+            self.description = None
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def execute(self, query, params=None):
+            if "information_schema.columns" in query:
+                self.description = [("column_name",)]
+                self._rows = [("ev_network",), ("ev_dc_fast_num",)]
+                return
+            if "census_tracts_eligibility" in query:
+                raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+            if "FROM fuel_stations" in query:
+                df = sample_candidates
+            elif "transmission_lines" in query:
+                self.description = [("voltage",), ("geom_json",)]
+                self._rows = []
+                return
+            else:
+                df = sample_chargers
+            self.description = [(col,) for col in df.columns]
+            self._rows = [tuple(row) for row in df.itertuples(index=False, name=None)]
+
+        def fetchall(self):
+            return list(self._rows)
+
     fake_conn = MagicMock()
-    fake_cursor = MagicMock()
-    fake_cursor.fetchall.return_value = [("ev_network",), ("ev_dc_fast_num",)]
-    fake_conn.cursor.return_value = fake_cursor
+    fake_conn.closed = 0
+    fake_conn.cursor.side_effect = lambda: _FakeCursor()
 
     st.cache_data.clear()
     st.cache_resource.clear()
