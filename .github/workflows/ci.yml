@@ -119,15 +119,12 @@ jobs:
           vcs_pin_re = re.compile(r'^[A-Za-z0-9_.-]+\s*@\s*git\+https://.+@[0-9a-f]{40}(#.*)?$')
           data = Path('requirements.txt').read_bytes()
           assert b'\r' not in data, 'requirements.txt contains CRLF line endings'
-          git_sha_pin = re.compile(r'@\s*git\+.*@[0-9a-f]{40}(?:[#\s]|$)')
           for i, line in enumerate(data.decode('utf-8').splitlines(), 1):
               stripped = line.strip()
               if not stripped or stripped.startswith('#'):
                   continue
               assert '==' in stripped or vcs_pin_re.match(stripped), f'Line {i} is not exact-pinned: {line}'
           print('requirements.txt format verified (LF + exact == or commit-SHA VCS pins)')
-              assert '==' in stripped or git_sha_pin.search(stripped), f'Line {i} is not exact-pinned: {line}'
-          print('requirements.txt format verified (LF + exact pins)')
           "
 
       - name: Install Python dependencies and verification tools
@@ -159,9 +156,6 @@ jobs:
           import streamlit_folium
           print('All national_grid_simulator dependencies imported successfully')
           "
-
-      - name: Run unit and AppTest verification suite
-        run: pytest
 
   test:
     runs-on: ubuntu-latest

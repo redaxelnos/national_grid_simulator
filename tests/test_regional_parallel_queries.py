@@ -109,8 +109,14 @@ def clear_caches():
 
 
 def test_simulator_has_no_nullpool_or_sqlalchemy_engine():
-    source_path = Path(__file__).resolve().parent.parent / "national_grid_simulator.py"
-    source = source_path.read_text(encoding="utf-8")
+    repo_root = Path(__file__).resolve().parent.parent
+    source = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (
+            repo_root / "national_grid_simulator.py",
+            repo_root / "simulator" / "data_access.py",
+        )
+    )
 
     assert "NullPool" not in source
     assert "get_sqlalchemy_engine" not in source
