@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import html
 import math
+import threading
+import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -27,12 +32,15 @@ from shortlist_utils import (
     export_shortlist_geojson,
     format_coordinates,
     is_site_pinned,
+    lookup_ranked_rows_by_keys,
     make_site_key,
     pin_site_to_basket,
     unpin_site_from_basket,
 )
 from simulator.data_access import (
     HAS_TRACT_LOOKUP,
+    RANKING_CACHE_MAX_ENTRIES,
+    RANKING_CACHE_TTL,
     _safe_float,
     format_30c_status,
     format_j40_status,
@@ -47,6 +55,222 @@ except ImportError:
     _a11y_controls = None
 
 
+@dataclass(frozen=True)
+class SiteIndex:
+    """Immutable lightweight columnar index of candidate sites and active EV hubs."""
+
+    site_ids: tuple[str, ...]
+    site_positions: Mapping[str, tuple[str, int]]
+    site_labels: Mapping[str, str]
+    site_centers: Mapping[str, tuple[float, float]]
+
+    def __len__(self) -> int:
+        return len(self.site_ids)
+
+    def __bool__(self) -> bool:
+        return bool(self.site_ids)
+
+
+_SITE_INDEX_STORE_LOCK = threading.Lock()
+_SITE_INDEX_STORE: OrderedDict[str, SiteIndex] = OrderedDict()
+
+
+def _column_values(df: pd.DataFrame, column: str) -> list[Any]:
+    """Return column values as a Python list, or a list of None if the column is absent."""
+    if column in df.columns:
+        return df[column].tolist()
+    return [None] * len(df)
+
+
+def _first_present(primary: Any, secondary: Any) -> Any:
+    """Match ``primary or secondary`` semantics while safely handling pandas NA scalars."""
+    if primary is None or primary == "":
+        return secondary
+    try:
+        return primary if primary else secondary
+    except TypeError:
+        return secondary
+
+
+def build_site_index(
+    ranked_df: pd.DataFrame | None,
+    chargers_df: pd.DataFrame | None,
+) -> SiteIndex:
+    """Build a lightweight columnar site index without iterrows() or eager row.to_dict()."""
+    site_ids: list[str] = []
+    site_positions: dict[str, tuple[str, int]] = {}
+    site_labels: dict[str, str] = {}
+    site_centers: dict[str, tuple[float, float]] = {}
+
+    if ranked_df is not None and not ranked_df.empty:
+        index_vals = ranked_df.index.tolist()
+        site_titles = _column_values(ranked_df, "site_title")
+        site_names = _column_values(ranked_df, "site_name")
+        source_lats = _column_values(ranked_df, "source_lat")
+        source_lons = _column_values(ranked_df, "source_lon")
+        statuses = _column_values(ranked_df, "status")
+
+        for pos, (idx, raw_title, raw_name, raw_lat, raw_lon, raw_status) in enumerate(
+            zip(
+                index_vals,
+                site_titles,
+                site_names,
+                source_lats,
+                source_lons,
+                statuses,
+                strict=True,
+            )
+        ):
+            s_title = normalize_text_field(
+                _first_present(raw_title, raw_name),
+                f"Candidate Site #{idx}",
+            )
+            s_lat = _safe_float(raw_lat, 0.0)
+            s_lon = _safe_float(raw_lon, 0.0)
+            status_txt = normalize_text_field(raw_status, "Candidate")
+            site_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
+            if site_id not in site_positions:
+                site_ids.append(site_id)
+                site_positions[site_id] = ("candidate", pos)
+                site_labels[site_id] = f"{s_title} — {status_txt}"
+                site_centers[site_id] = (s_lat, s_lon)
+
+    if chargers_df is not None and not chargers_df.empty:
+        index_vals = chargers_df.index.tolist()
+        site_titles = _column_values(chargers_df, "site_title")
+        station_names = _column_values(chargers_df, "station_name")
+        lats = _column_values(chargers_df, "lat")
+        lons = _column_values(chargers_df, "lon")
+        ev_networks = _column_values(chargers_df, "ev_network")
+        ports_displays = _column_values(chargers_df, "ports_display")
+
+        for pos, (idx, raw_title, raw_station, raw_lat, raw_lon, raw_net, raw_ports) in enumerate(
+            zip(
+                index_vals,
+                site_titles,
+                station_names,
+                lats,
+                lons,
+                ev_networks,
+                ports_displays,
+                strict=True,
+            )
+        ):
+            c_title = normalize_text_field(
+                _first_present(raw_title, raw_station),
+                f"Active Hub #{idx}",
+            )
+            c_lat = _safe_float(raw_lat, 0.0)
+            c_lon = _safe_float(raw_lon, 0.0)
+            net_txt = normalize_text_field(raw_net, "Unspecified Network")
+            ports_txt = normalize_text_field(raw_ports, "Active Hub")
+            site_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
+            if site_id not in site_positions:
+                site_ids.append(site_id)
+                site_positions[site_id] = ("charger", pos)
+                site_labels[site_id] = f"{c_title} — {net_txt} ({ports_txt})"
+                site_centers[site_id] = (c_lat, c_lon)
+
+    return SiteIndex(
+        site_ids=tuple(site_ids),
+        site_positions=MappingProxyType(site_positions),
+        site_labels=MappingProxyType(site_labels),
+        site_centers=MappingProxyType(site_centers),
+    )
+
+
+def _store_site_index(site_index: SiteIndex) -> str:
+    token = uuid.uuid4().hex
+    with _SITE_INDEX_STORE_LOCK:
+        _SITE_INDEX_STORE[token] = site_index
+        _SITE_INDEX_STORE.move_to_end(token)
+        while len(_SITE_INDEX_STORE) > RANKING_CACHE_MAX_ENTRIES:
+            _SITE_INDEX_STORE.popitem(last=False)
+    return token
+
+
+@st.cache_data(
+    ttl=RANKING_CACHE_TTL,
+    max_entries=RANKING_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _build_site_index_token_cached(
+    candidate_enrichment_key: tuple[Any, ...],
+    normalized_weights: tuple[float, float, float],
+    chg_dataset_key: str,
+    iso_loads_key: tuple[tuple[str, float, bool, str], ...],
+    _ranked_df: pd.DataFrame,
+    _chargers_df: pd.DataFrame,
+) -> str:
+    """Build and register a deeply immutable SiteIndex under a cache_data-managed token."""
+    return _store_site_index(build_site_index(_ranked_df, _chargers_df))
+
+
+def _clear_site_index_cache() -> None:
+    _build_site_index_token_cached.clear()
+    with _SITE_INDEX_STORE_LOCK:
+        _SITE_INDEX_STORE.clear()
+
+
+def _build_site_index_cached(
+    candidate_enrichment_key: tuple[Any, ...],
+    normalized_weights: tuple[float, float, float],
+    chg_dataset_key: str,
+    iso_loads_key: tuple[tuple[str, float, bool, str], ...],
+    _ranked_df: pd.DataFrame,
+    _chargers_df: pd.DataFrame,
+) -> SiteIndex:
+    """Return a cached immutable SiteIndex keyed on enrichment, weights, chargers, and ISO loads."""
+    token = _build_site_index_token_cached(
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        iso_loads_key,
+        _ranked_df,
+        _chargers_df,
+    )
+    with _SITE_INDEX_STORE_LOCK:
+        cached = _SITE_INDEX_STORE.get(token)
+        if cached is not None:
+            _SITE_INDEX_STORE.move_to_end(token)
+            return cached
+
+    rebuilt = build_site_index(_ranked_df, _chargers_df)
+    with _SITE_INDEX_STORE_LOCK:
+        _SITE_INDEX_STORE[token] = rebuilt
+        _SITE_INDEX_STORE.move_to_end(token)
+        while len(_SITE_INDEX_STORE) > RANKING_CACHE_MAX_ENTRIES:
+            _SITE_INDEX_STORE.popitem(last=False)
+    return rebuilt
+
+
+_build_site_index_cached.clear = _clear_site_index_cache  # type: ignore[attr-defined]
+
+
+def resolve_site_from_index(
+    site_index: SiteIndex,
+    site_id: str | None,
+    ranked_df: pd.DataFrame | None,
+    chargers_df: pd.DataFrame | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Lazily materialize a single selected site row dictionary via iloc."""
+    if not site_id:
+        return None, None
+    entry = site_index.site_positions.get(site_id)
+    if entry is None:
+        return None, None
+    source_kind, pos = entry
+    if source_kind == "candidate":
+        if ranked_df is not None and 0 <= pos < len(ranked_df):
+            return ranked_df.iloc[pos].to_dict(), "candidate"
+        return None, None
+    if source_kind == "charger":
+        if chargers_df is not None and 0 <= pos < len(chargers_df):
+            return chargers_df.iloc[pos].to_dict(), "charger"
+        return None, None
+    return None, None
+
+
 def build_site_catalog(
     ranked_df: pd.DataFrame,
     chargers_df: pd.DataFrame,
@@ -55,45 +279,14 @@ def build_site_catalog(
     dict[str, str],
     dict[str, tuple[float, float]],
 ]:
-    """Build a unified catalog of candidate sites and active EV hubs for keyboard selection."""
+    """Build a unified catalog of candidate sites and active EV hubs (compatibility wrapper)."""
+    site_index = build_site_index(ranked_df, chargers_df)
     site_catalog: dict[str, tuple[dict[str, Any], str]] = {}
-    site_labels: dict[str, str] = {}
-    site_centers: dict[str, tuple[float, float]] = {}
-
-    if not ranked_df.empty:
-        for idx, row in ranked_df.iterrows():
-            row_dict = row.to_dict()
-            s_title = normalize_text_field(
-                row_dict.get("site_title") or row_dict.get("site_name"),
-                f"Candidate Site #{idx}",
-            )
-            s_lat = _safe_float(row_dict.get("source_lat"), 0.0)
-            s_lon = _safe_float(row_dict.get("source_lon"), 0.0)
-            status_txt = normalize_text_field(row_dict.get("status"), "Candidate")
-            site_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
-            if site_id not in site_catalog:
-                site_catalog[site_id] = (row_dict, "candidate")
-                site_labels[site_id] = f"{s_title} — {status_txt}"
-                site_centers[site_id] = (s_lat, s_lon)
-
-    if not chargers_df.empty:
-        for idx, row in chargers_df.iterrows():
-            row_dict = row.to_dict()
-            c_title = normalize_text_field(
-                row_dict.get("site_title") or row_dict.get("station_name"),
-                f"Active Hub #{idx}",
-            )
-            c_lat = _safe_float(row_dict.get("lat"), 0.0)
-            c_lon = _safe_float(row_dict.get("lon"), 0.0)
-            net_txt = normalize_text_field(row_dict.get("ev_network"), "Unspecified Network")
-            ports_txt = normalize_text_field(row_dict.get("ports_display"), "Active Hub")
-            site_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
-            if site_id not in site_catalog:
-                site_catalog[site_id] = (row_dict, "charger")
-                site_labels[site_id] = f"{c_title} — {net_txt} ({ports_txt})"
-                site_centers[site_id] = (c_lat, c_lon)
-
-    return site_catalog, site_labels, site_centers
+    for site_id in site_index.site_ids:
+        row_dict, source_kind = resolve_site_from_index(site_index, site_id, ranked_df, chargers_df)
+        if row_dict is not None and source_kind is not None:
+            site_catalog[site_id] = (row_dict, source_kind)
+    return site_catalog, dict(site_index.site_labels), dict(site_index.site_centers)
 
 
 def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
@@ -151,11 +344,12 @@ def _lookup_ranked_site(
     if ranked_df is None or ranked_df.empty:
         return base
     target_key = make_site_key(base)
-    for record in ranked_df.to_dict(orient="records"):
-        if make_site_key(record) == target_key:
-            merged = dict(base)
-            merged.update(record)
-            return merged
+    matched = lookup_ranked_rows_by_keys(ranked_df, (target_key,), keep="first")
+    record = matched.get(target_key)
+    if record is not None:
+        merged = dict(base)
+        merged.update(record)
+        return merged
     return base
 
 
@@ -400,6 +594,7 @@ def render_dossier_section(
     summary_iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]],
     comparison_basket: list[dict[str, Any]] | None = None,
+    site_index: SiteIndex | None = None,
     st_mod: Any = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Render the Site Due Diligence Dossier and synchronized keyboard selector."""
@@ -409,7 +604,13 @@ def render_dossier_section(
     with dossier_title_col:
         render_heading("Site Due Diligence Dossier", level=2, visual_level=3, emoji="📋")
 
-    site_catalog, site_labels, site_centers = build_site_catalog(ranked_df, chargers_df)
+    active_index = (
+        site_index if site_index is not None else build_site_index(ranked_df, chargers_df)
+    )
+    site_ids = active_index.site_ids
+    site_positions = active_index.site_positions
+    site_labels = active_index.site_labels
+    site_centers = active_index.site_centers
 
     if selected_site is None:
         rows = [
@@ -432,27 +633,27 @@ def render_dossier_section(
         p_lat = _safe_float(selected_site.get("source_lat", selected_site.get("lat")), 0.0)
         p_lon = _safe_float(selected_site.get("source_lon", selected_site.get("lon")), 0.0)
         candidate_id = f"{site_type}:{p_title}:{p_lat:.5f}:{p_lon:.5f}"
-        if candidate_id in site_catalog:
+        if candidate_id in site_positions:
             pointer_selected_id = candidate_id
 
     sync_map_fn = getattr(_a11y_controls, "sync_selection_from_map", None)
     synced_select_fn = getattr(_a11y_controls, "render_synced_selectbox", None)
     focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
 
-    if callable(sync_map_fn) and site_catalog:
+    if callable(sync_map_fn) and site_positions:
         sync_map_fn(
             state_prefix="national_site",
             selector_key="nat_keyboard_site_selector",
             map_selected_id=pointer_selected_id,
-            valid_ids=site_catalog.keys(),
+            valid_ids=site_positions,
         )
 
     keyboard_selected_id: str | None = None
     with dossier_selector_col:
-        if callable(synced_select_fn) and site_catalog:
+        if callable(synced_select_fn) and site_positions:
             keyboard_selected_id = synced_select_fn(
                 label="Site Selector (Keyboard & Screen Reader Alternative)",
-                options=list(site_catalog.keys()),
+                options=site_ids,
                 format_func=lambda sid: site_labels.get(sid, str(sid)),
                 state_prefix="national_site",
                 selector_key="nat_keyboard_site_selector",
@@ -461,22 +662,35 @@ def render_dossier_section(
                 center_lookup=site_centers,
                 map_key_prefix="national_map_view",
                 focus_min_zoom=10.5,
+                valid_ids=site_positions,
             )
 
-    if selected_site is None and keyboard_selected_id and keyboard_selected_id in site_catalog:
-        catalog_site, site_type = site_catalog[keyboard_selected_id]
-        selected_site = dict(catalog_site)
+    if selected_site is None and keyboard_selected_id and keyboard_selected_id in site_positions:
+        selected_site, site_type = resolve_site_from_index(
+            active_index, keyboard_selected_id, ranked_df, chargers_df
+        )
     elif (
         s.session_state.get("national_site_source") == "selector"
         and keyboard_selected_id
-        and keyboard_selected_id in site_catalog
+        and keyboard_selected_id in site_positions
         and pointer_selected_id != keyboard_selected_id
     ):
-        catalog_site, site_type = site_catalog[keyboard_selected_id]
-        selected_site = dict(catalog_site)
-    elif pointer_selected_id and pointer_selected_id in site_catalog:
-        catalog_site, site_type = site_catalog[pointer_selected_id]
-        selected_site = dict(catalog_site)
+        selected_site, site_type = resolve_site_from_index(
+            active_index, keyboard_selected_id, ranked_df, chargers_df
+        )
+    elif pointer_selected_id and pointer_selected_id in site_positions:
+        hydrated_site, hydrated_type = resolve_site_from_index(
+            active_index, pointer_selected_id, ranked_df, chargers_df
+        )
+        if hydrated_site is not None:
+            if (
+                hydrated_type == "charger"
+                and selected_site is not None
+                and selected_site.get("ports") is not None
+                and not selected_site.get("ports_display")
+            ):
+                hydrated_site.pop("ports_display", None)
+            selected_site, site_type = hydrated_site, hydrated_type
 
     def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
         if callable(focus_map_fn):

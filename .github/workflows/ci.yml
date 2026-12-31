@@ -31,7 +31,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install ruff==0.17.6 pytest pyyaml
+          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 
       - name: Compile all Python files
         run: python -m compileall -q .
@@ -90,7 +90,7 @@ jobs:
           "
 
       - name: Run unit tests
-        run: python -m pytest -q tests/test_a11y.py tests/test_a11y_controls.py tests/test_ui_theme.py tests/test_tract_lookup.py tests/test_national_tract_eligibility.py
+        run: python -m pytest -v -m "not live and not postgis"
 
   verify-lockfile:
     runs-on: ubuntu-latest
@@ -132,10 +132,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -148,55 +148,4 @@ jobs:
           pip install pytest==9.2.0
 
       - name: Run unit tests
-        # Ignore the 2 test files with pre-existing collection errors on main
-        # and deselect pre-existing failing/flaky tests on main (tracked
-        # separately) so CI enforces all 94 passing tests and any newly added
-        # tests. Use `python -m pytest` so the repository root is on sys.path.
-        run: |
-          python -m pytest -v \
-            --ignore=test_spatial_controls.py \
-            --ignore=tests/test_national_grid_simulator.py \
-            --deselect=tests/test_a11y.py::test_national_grid_simulator_has_no_unicode_bullets_and_uses_helpers \
-            --deselect=tests/test_a11y.py::test_national_grid_simulator_surfaces_insight_and_hides_emojis \
-            --deselect=tests/test_a11y_controls.py::test_national_grid_simulator_fixes_charger_core_id_and_wires_controls \
-            --deselect=tests/test_database_error_handling.py::test_connection_failure_sanitizes_ui_error_and_logs_server_side \
-            --deselect=tests/test_database_error_handling.py::test_query_failure_rolls_back_sanitizes_ui_error_and_logs_server_side \
-            --deselect=tests/test_db_pool.py::test_concurrent_sessions_receive_distinct_connections \
-            --deselect=tests/test_db_pool.py::test_broken_connection_evicted_on_operational_and_wrapped_errors \
-            --deselect=tests/test_db_pool.py::test_non_connection_error_rolls_back_and_reuses_connection \
-            --deselect=tests/test_db_pool.py::test_stale_closed_connection_in_pool_is_discarded_on_checkout \
-            --deselect=tests/test_db_pool.py::test_pool_exhaustion_raises_pool_error_cleanly \
-            --deselect=tests/test_db_pool.py::test_apptest_sessions_cursor_cleanup_and_disconnect_recovery \
-            --deselect=tests/test_db_pool.py::test_apptest_handles_pool_error_without_unbound_local_error \
-            --deselect=tests/test_db_pool.py::test_apptest_transmission_cursor_closes_on_query_failure \
-            --deselect=tests/test_db_pool.py::test_simulator_source_uses_pool_and_parallel_queries \
-            --deselect=tests/test_folium_map_security.py::test_empty_secrets_emits_no_carto_key_in_folium_html \
-            --deselect=tests/test_folium_map_security.py::test_canary_carto_api_key_is_never_leaked_in_folium_html \
-            --deselect=tests/test_folium_map_security.py::test_all_basemap_styles_render_keyless_urls_and_draw_controls \
-            --deselect=tests/test_folium_map_security.py::test_missing_secrets_file_renders_keyless_tiles_without_crashing \
-            --deselect=tests/test_folium_map_security.py::test_tile_proxy_url_secret_is_used_without_leaking_carto_key \
-            --deselect=tests/test_folium_map_security.py::test_tile_proxy_url_supports_builtin_openstreetmap_tiles \
-            --deselect=tests/test_grid_domain.py::test_simulator_wires_pooled_session_and_lazy_iso_lookups \
-            --deselect=tests/test_national_simulator.py::test_multi_iso_border_selection_binds_per_site_iso_and_load \
-            --deselect=tests/test_national_simulator.py::test_national_simulator_plain_language_and_label_consistency \
-            --deselect=tests/test_payback_estimator.py::test_all_iso_footprints_have_commercial_rate_presets \
-            --deselect=tests/test_payback_estimator.py::test_estimate_national_site_defaults_iso_rates_and_gap_sensitivity \
-            --deselect=tests/test_payback_estimator.py::test_calculate_national_section_30c_credit_rules \
-            --deselect=tests/test_payback_estimator.py::test_calculate_payback_metrics_viable_and_non_viable \
-            --deselect=tests/test_payback_estimator.py::test_streamlit_national_drawer_candidate_and_charger \
-            --deselect=tests/test_shortlist.py::test_national_simulator_app_wires_draw_export_dataframe_and_downloads \
-            --deselect=tests/test_spatial_bounds.py::test_streamlit_config_max_message_size_bounded \
-            --deselect=tests/test_spatial_bounds.py::test_validate_custom_polygon_unit_cases \
-            --deselect=tests/test_spatial_bounds.py::test_app_rejects_whole_world_polygon_before_querying \
-            --deselect=tests/test_spatial_bounds.py::test_app_rejects_high_vertex_polygon_before_querying \
-            --deselect=tests/test_spatial_bounds.py::test_app_rejects_self_intersecting_polygon_before_querying \
-            --deselect=tests/test_spatial_bounds.py::test_app_valid_custom_polygon_dispatches_bounded_queries_with_timeout \
-            --deselect=tests/test_spatial_bounds.py::test_app_preset_miso_iso_works_with_bounded_queries \
-            --deselect=tests/test_spatial_bounds.py::test_app_displays_truncation_warning_when_results_capped \
-            --deselect=tests/test_spatial_query_caching.py::test_non_spatial_widgets_and_j40_filter_hit_cache_without_mutation \
-            --deselect=tests/test_spatial_query_caching.py::test_transmission_toggle_and_region_switching_cache_separately \
-            --deselect=tests/test_spatial_query_caching.py::test_transient_query_error_rolls_back_and_recovers_without_caching_failure \
-            --deselect=tests/test_spatial_query_caching.py::test_dropped_connection_clears_cached_resource_and_reconnects \
-            --deselect=tests/test_spatial_query_caching.py::test_transmission_transient_error_reuses_cached_sites_on_retry \
-            --deselect=tests/test_tract_lookup.py::test_live_pittsburgh_tract_lookup_under_two_seconds \
-            --deselect=tests/test_ui_theme.py::test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes
+        run: python -m pytest -v -m "not live and not postgis"

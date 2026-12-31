@@ -202,3 +202,142 @@ def test_map_navigation_controls_live_region_and_plain_labels():
     assert "mount_live_region(" in source
     for emoji in ('"🧭 ', '"\u2795 ', '"\u2796 ', '"🔄 ', '"⬆️ ', '"⬇️ ', '"⬅️ ', '"➡️ '):
         assert emoji not in source
+
+
+def test_sync_selection_from_map_reuses_o1_containers_without_iterating():
+    from collections.abc import Mapping
+    from collections.abc import Set as AbstractSet
+
+    class _NoIterSet(AbstractSet):
+        def __init__(self, items: set[str]) -> None:
+            self._items = items
+
+        def __contains__(self, item: object) -> bool:
+            return item in self._items
+
+        def __iter__(self):
+            raise AssertionError("sync_selection_from_map should not iterate an AbstractSet")
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+    class _NoIterMapping(Mapping):
+        def __init__(self, data: dict[str, int]) -> None:
+            self._data = data
+
+        def __getitem__(self, key: str) -> int:
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __iter__(self):
+            raise AssertionError("sync_selection_from_map should not iterate a Mapping")
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    # 1) AbstractSet: O(1) lookup, zero iteration
+    fake_state: dict[str, object] = {}
+    with patch.object(a11y_controls.st, "session_state", fake_state):
+        selected = a11y_controls.sync_selection_from_map(
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            map_selected_id="site-a",
+            valid_ids=_NoIterSet({"site-a", "site-b"}),
+        )
+        assert selected == "site-a"
+        assert fake_state["national_site_source"] == "map"
+        assert fake_state["nat_keyboard_site_selector"] == "site-a"
+
+    # 2) Mapping: O(1) lookup, clears stale selection when filtered out
+    fake_state_map: dict[str, object] = {
+        "national_site_selected_id": "removed-site",
+        "nat_keyboard_site_selector": "removed-site",
+    }
+    with patch.object(a11y_controls.st, "session_state", fake_state_map):
+        selected = a11y_controls.sync_selection_from_map(
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            map_selected_id=None,
+            valid_ids=_NoIterMapping({"site-a": 0}),
+        )
+        assert selected is None
+        assert fake_state_map["nat_keyboard_site_selector"] is None
+
+    # 3) dict_keys: works directly in O(1)
+    backing = {"site-a": 0, "site-b": 1}
+    fake_state_keys: dict[str, object] = {}
+    with patch.object(a11y_controls.st, "session_state", fake_state_keys):
+        selected = a11y_controls.sync_selection_from_map(
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            map_selected_id="site-b",
+            valid_ids=backing.keys(),
+        )
+        assert selected == "site-b"
+
+
+def test_render_synced_selectbox_o1_valid_ids_and_no_options_copy():
+    from collections.abc import Mapping
+
+    class _NoIterMapping(Mapping):
+        def __init__(self, data: dict[str, int]) -> None:
+            self._data = data
+
+        def __getitem__(self, key: str) -> int:
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __iter__(self):
+            raise AssertionError("render_synced_selectbox should not iterate valid_ids Mapping")
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    options_tuple = ("site-a", "site-b", "site-c")
+    options_list = ["site-a", "site-b", "site-c"]
+    valid_map = _NoIterMapping({"site-a": 0, "site-b": 1, "site-c": 2})
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_selectbox(label, **kwargs):
+        captured_calls.append({"label": label, **kwargs})
+        return kwargs.get("key") and fake_state.get(kwargs["key"])
+
+    # Tuple options passed without copying list(options)
+    fake_state: dict[str, object] = {"national_site_selected_id": "site-b"}
+    with (
+        patch.object(a11y_controls.st, "session_state", fake_state),
+        patch.object(a11y_controls.st, "selectbox", side_effect=_fake_selectbox),
+    ):
+        selected = a11y_controls.render_synced_selectbox(
+            label="Site Selector",
+            options=options_tuple,
+            format_func=str,
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            valid_ids=valid_map,
+        )
+        assert selected == "site-b"
+        assert captured_calls[-1]["options"] is options_tuple
+
+    # List options passed without copying list(options)
+    fake_state = {"national_site_selected_id": "stale-id"}
+    with (
+        patch.object(a11y_controls.st, "session_state", fake_state),
+        patch.object(a11y_controls.st, "selectbox", side_effect=_fake_selectbox),
+    ):
+        selected = a11y_controls.render_synced_selectbox(
+            label="Site Selector",
+            options=options_list,
+            format_func=str,
+            state_prefix="national_site",
+            selector_key="nat_keyboard_site_selector",
+            valid_ids=valid_map,
+        )
+        assert selected is None
+        assert fake_state["nat_keyboard_site_selector"] is None
+        assert captured_calls[-1]["options"] is options_list

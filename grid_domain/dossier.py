@@ -170,7 +170,17 @@ def _enrich_from_chargers_df(
             match_row = chargers_df.loc[best_idx]
 
     if match_row is not None:
+        raw_ports = merged.get("ports")
+        has_explicit_ports = raw_ports is not None and not (
+            isinstance(raw_ports, float) and math.isnan(raw_ports)
+        )
         for col, val in match_row.to_dict().items():
+            if (
+                col == "ports_display"
+                and has_explicit_ports
+                and not _clean_text(merged.get("ports_display"), "")
+            ):
+                continue
             existing = merged.get(col)
             if (
                 col not in merged
