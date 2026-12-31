@@ -101,6 +101,8 @@ class AppFakeConnection:
         self.dsn = dsn
         self.connect_kwargs = kwargs
         self.autocommit = False
+
+
 class _AppFakeConnection:
     def __init__(self, dsn=None, **kwargs):
         self.dsn = dsn
