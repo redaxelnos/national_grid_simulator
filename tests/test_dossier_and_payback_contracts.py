@@ -278,10 +278,44 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
             return sample_candidates.copy()
         return sample_chargers.copy()
 
-    fake_conn = MagicMock()
-    fake_cursor = MagicMock()
-    fake_cursor.fetchall.return_value = [("ev_network",), ("ev_dc_fast_num",)]
-    fake_conn.cursor.return_value = fake_cursor
+    class _FakeCursor:
+        def __init__(self):
+            self.description = None
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def execute(self, query, params=None):
+            if "information_schema.columns" in query:
+                self.description = [("column_name",)]
+                self._rows = [("ev_network",), ("ports",)]
+            elif "census_tracts_eligibility" in query:
+                raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+            elif "FROM fuel_stations" in query:
+                self.description = [(c,) for c in sample_candidates.columns]
+                self._rows = [
+                    tuple(r) for r in sample_candidates.itertuples(index=False, name=None)
+                ]
+            elif "FROM ev_chargers" in query:
+                self.description = [(c,) for c in sample_chargers.columns]
+                self._rows = [tuple(r) for r in sample_chargers.itertuples(index=False, name=None)]
+            else:
+                self.description = [("voltage",), ("geojson",)]
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    def _fake_connect(*args, **kwargs):
+        conn = MagicMock()
+        conn.closed = 0
+        conn.autocommit = True
+        conn.cursor.side_effect = lambda: _FakeCursor()
+        return conn
 
     st.cache_data.clear()
     st.cache_resource.clear()
@@ -289,7 +323,7 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
     empty_map_selection = SimpleNamespace(selection={"objects": {}})
 
     with (
-        patch("psycopg2.connect", return_value=fake_conn),
+        patch("psycopg2.connect", side_effect=_fake_connect),
         patch("pandas.read_sql", side_effect=_fake_read_sql),
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=empty_map_selection),
