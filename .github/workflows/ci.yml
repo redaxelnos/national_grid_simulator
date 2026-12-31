@@ -127,7 +127,7 @@ jobs:
           print('requirements.txt format verified (LF + exact == or commit-SHA VCS pins)')
           "
 
-      - name: Install Python dependencies and verification tools
+      - name: Verify clean Python 3.11 install
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -159,6 +159,7 @@ jobs:
 
       - name: Run unit and AppTest verification suite
         run: python -m pytest -v -m "not live and not postgis"
+
   test:
     runs-on: ubuntu-latest
 
