@@ -153,3 +153,11 @@ def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> Non
     assert '["Dark Matter", "Voyager", "Positron"]' in src
     assert "tooltip=False" in src
     assert 'tooltip={"html"' not in src
+
+
+def test_accessible_css_preserves_folium_light_mode_selectors_after_iframe_retitle() -> None:
+    css = get_accessible_css(include_iso_badge=True)
+    assert 'iframe[title="streamlit_folium.st_folium"]' in css
+    assert 'iframe[data-a11y-folium-map="true"]' in css
+    assert 'iframe[title*="Custom Boundary Drawing Map"]' in css
+    assert "color-scheme: light;" in css

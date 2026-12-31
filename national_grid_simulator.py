@@ -28,9 +28,13 @@ from a11y_controls import (
 )
 
 from a11y_helpers import (
-    flush_live_announcement,
+    CAPEX_STATUS_CHANNEL,
+    RENDER_ALERT_CHANNEL,
+    SHORTLIST_STATUS_CHANNEL,
     inject_a11y_styles,
+    mount_and_flush_live_channels,
     mount_live_region,
+    queue_channel_announcement,
     render_heading,
     render_semantic_list,
     render_viz_summary,
@@ -2613,11 +2617,20 @@ def render_app() -> None:
     kpi_live = mount_live_region("national-kpi-status", politeness="polite")
     briefing_live = mount_live_region("national-briefing-status", politeness="polite")
     shortlist_live = mount_live_region("national-shortlist-status", politeness="polite")
-    mount_live_region("national-capex-status", politeness="polite")
-    flush_live_announcement(shortlist_live, "national_pending_shortlist_status")
-    flush_live_announcement(render_alert_live, "national_pending_alert_status")
+    capex_live = mount_live_region("national-capex-status", politeness="polite")
+    live_channels = mount_and_flush_live_channels(
+        regions={
+            CAPEX_STATUS_CHANNEL.channel_id: capex_live,
+            SHORTLIST_STATUS_CHANNEL.channel_id: shortlist_live,
+            RENDER_ALERT_CHANNEL.channel_id: render_alert_live,
+        }
+    )
 
-    st.title("⚡ Nationwide EV Grid Command & Corridor Reach Simulator")
+    render_heading(
+        "Nationwide EV Grid Command & Corridor Reach Simulator",
+        level=1,
+        emoji="⚡",
+    )
 
     st.session_state.setdefault(COMPARISON_BASKET_STATE_KEY, [])
     st.session_state.setdefault(COMPARISON_WARNING_STATE_KEY, None)
@@ -2625,7 +2638,7 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Sidebar Spatial & Visual Controls (always rendered)
     # ---------------------------------------------------------
-    sidebar_state = render_sidebar(st_mod=st)
+    sidebar_state = render_sidebar(st_mod=st, live_channels=live_channels)
     active_polygon = sidebar_state.active_polygon
     input_mode = sidebar_state.input_mode
     selected_iso_key = sidebar_state.selected_iso_key
@@ -2643,6 +2656,7 @@ def render_app() -> None:
             map_center=sidebar_state.map_center,
             map_zoom=sidebar_state.map_zoom,
             active_polygon=active_polygon,
+            live_channels=live_channels,
         )
 
     scope_polygon_str = canonicalize_polygon_geojson(active_polygon) if active_polygon else "none"
@@ -2865,7 +2879,7 @@ def render_app() -> None:
         except psycopg2.pool.PoolError:
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
-            if st.button("🔄 Retry Connection", key="retry_db_connection"):
+            if st.button("Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
                 st.cache_resource.clear()
                 st.cache_data.clear()
@@ -2881,7 +2895,7 @@ def render_app() -> None:
                 logger.exception("Database query failed")
                 alert_live.announce("Unable to load spatial grid data right now.")
                 st.error("Unable to load spatial grid data right now. Please try again later.")
-            if st.button("🔄 Retry Connection", key="retry_db_connection"):
+            if st.button("Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
                 st.session_state.pop("_loaded_regional_with_trans", None)
                 st.session_state.pop("_loaded_regional_no_trans", None)
@@ -3132,7 +3146,7 @@ def render_app() -> None:
         with caption_col:
             st.caption(map_status_caption)
         with reset_col:
-            if st.button("🌐 Reset ISO View", key="reset_iso_view_map_btn", width="stretch"):
+            if st.button("Reset ISO View", key="reset_iso_view_map_btn", width="stretch"):
                 clear_focus_state(st.session_state)
                 st.session_state["national_map_view_lat"] = float(centroid.y)
                 st.session_state["national_map_view_lon"] = float(centroid.x)
@@ -3204,9 +3218,9 @@ def render_app() -> None:
 
     with pin_col:
         pin_label = (
-            f"📌 Pin Selected Rows ({len(pre_selected_rows)})"
+            f"Pin Selected Rows ({len(pre_selected_rows)})"
             if pre_selected_rows
-            else "📌 Pin Selected Rows"
+            else "Pin Selected Rows"
         )
         if st.button(
             pin_label,
@@ -3223,6 +3237,17 @@ def render_app() -> None:
             )
             st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
             st.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+            if limit_warning:
+                queue_channel_announcement(
+                    SHORTLIST_STATUS_CHANNEL,
+                    f"{limit_warning} {len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                )
+            else:
+                queue_channel_announcement(
+                    SHORTLIST_STATUS_CHANNEL,
+                    f"Pinned {len(selected_records)} site(s) to comparison basket. "
+                    f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                )
             st.rerun()
 
     def _build_csv_payload() -> bytes:
@@ -3237,7 +3262,7 @@ def render_app() -> None:
 
     with csv_col:
         st.download_button(
-            "⬇️ Export Ranked CSV",
+            "Export Ranked CSV",
             data=_build_csv_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.csv",
             mime="text/csv",
@@ -3248,7 +3273,7 @@ def render_app() -> None:
         )
     with geojson_col:
         st.download_button(
-            "🗺️ Export GeoJSON",
+            "Export GeoJSON",
             data=_build_geojson_payload,
             file_name=f"national_ev_shortlist_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
@@ -3269,7 +3294,8 @@ def render_app() -> None:
             selection_mode="multi-row",
             key="national_shortlist_table",
         )
-        render_accessible_candidates_table(ranked_df)
+    if not ranked_df.empty or not chargers_df.empty:
+        render_accessible_candidates_table(ranked_df, chargers_df=chargers_df)
 
     # ---------------------------------------------------------
     # Side-by-Side Site Comparison Basket & Curated Exports
@@ -3294,6 +3320,8 @@ def render_app() -> None:
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         comparison_basket=comparison_basket,
+        capex_live=capex_live,
+        live_channels=live_channels,
         st_mod=st,
     )
 

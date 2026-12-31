@@ -10,7 +10,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from a11y_helpers import render_accessible_table, render_heading
+from a11y_helpers import (
+    SHORTLIST_STATUS_CHANNEL,
+    queue_channel_announcement,
+    render_accessible_table,
+    render_heading,
+)
 from grid_domain import render_site_dossier
 from shortlist_utils import (
     COMPARISON_BASKET_STATE_KEY,
@@ -91,29 +96,69 @@ def build_site_catalog(
     return site_catalog, site_labels, site_centers
 
 
-def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
-    """Render an accessible semantic HTML companion table for screen readers."""
-    if ranked_df.empty:
+def render_accessible_candidates_table(
+    ranked_df: pd.DataFrame,
+    chargers_df: pd.DataFrame | None = None,
+) -> None:
+    """Render accessible semantic HTML companion tables for candidate sites and active EV hubs."""
+    has_candidates = ranked_df is not None and not ranked_df.empty
+    has_chargers = chargers_df is not None and not chargers_df.empty
+    if not has_candidates and not has_chargers:
         return
-    desired_cols = [
-        col
-        for col in ("rank", "site_title", "suitability_score", "status", "insight")
-        if col in ranked_df.columns
-    ]
-    with st.expander("♿ Accessible Site Summary Table (Screen-Reader View)", expanded=False):
-        render_accessible_table(
-            ranked_df,
-            caption="National Candidate Sites",
-            columns=desired_cols,
-            column_labels={
-                "rank": "Rank",
-                "site_title": "Site Name",
-                "suitability_score": "Suitability Score",
-                "status": "Classification",
-                "insight": "Executive Insight",
-            },
-            key_prefix="national_shortlist_a11y_table",
-        )
+
+    with st.expander("Accessible Site Summary Table (Screen-Reader View)", expanded=False):
+        if has_candidates:
+            desired_cols = [
+                col
+                for col in ("rank", "site_title", "suitability_score", "status", "insight")
+                if col in ranked_df.columns
+            ]
+            render_accessible_table(
+                ranked_df,
+                caption="National Candidate Sites",
+                columns=desired_cols,
+                column_labels={
+                    "rank": "Rank",
+                    "site_title": "Site Name",
+                    "suitability_score": "Suitability Score",
+                    "status": "Classification",
+                    "insight": "Executive Insight",
+                },
+                key_prefix="national_shortlist_a11y_table",
+            )
+        if has_chargers and chargers_df is not None:
+            charger_cols: list[str] = []
+            if "site_title" in chargers_df.columns:
+                charger_cols.append("site_title")
+            elif "station_name" in chargers_df.columns:
+                charger_cols.append("station_name")
+            if "ev_network" in chargers_df.columns:
+                charger_cols.append("ev_network")
+            if "ports_display" in chargers_df.columns:
+                charger_cols.append("ports_display")
+            elif "ports" in chargers_df.columns:
+                charger_cols.append("ports")
+            charger_cols.extend(
+                extra_col
+                for extra_col in ("lat", "lon", "insight")
+                if extra_col in chargers_df.columns
+            )
+            render_accessible_table(
+                chargers_df,
+                caption="Active EV Charging Hubs",
+                columns=charger_cols or None,
+                column_labels={
+                    "site_title": "Hub Name",
+                    "station_name": "Hub Name",
+                    "ev_network": "EV Network",
+                    "ports_display": "Active Ports",
+                    "ports": "Active Ports",
+                    "lat": "Latitude",
+                    "lon": "Longitude",
+                    "insight": "Executive Insight",
+                },
+                key_prefix="national_chargers_a11y_table",
+            )
 
 
 def _extract_selected_table_rows(selection_obj: Any) -> list[int]:
@@ -258,14 +303,17 @@ def _render_comparison_panel(
 
     title_col, csv_col, geo_col, clear_col = st.columns([3.2, 1.3, 1.4, 0.9])
     with title_col:
-        st.markdown(
-            f"### ⚖️ Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)"
-            f"<span class='comparison-count-pill'>{count} of {MAX_COMPARISON_SITES} finalists pinned</span>",
-            unsafe_allow_html=True,
+        render_heading(
+            f"Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)",
+            level=2,
+            visual_level=3,
+            emoji="⚖️",
+            badge_text=f"{count} of {MAX_COMPARISON_SITES} finalists pinned",
+            badge_class="comparison-count-pill",
         )
     with csv_col:
         st.download_button(
-            "⬇️ Export Comparison CSV",
+            "Export Comparison CSV",
             data=_build_cmp_csv_payload,
             file_name=f"site_comparison_{primary_iso_code.lower()}.csv",
             mime="text/csv",
@@ -277,7 +325,7 @@ def _render_comparison_panel(
         )
     with geo_col:
         st.download_button(
-            "🗺️ Export Comparison GeoJSON",
+            "Export Comparison GeoJSON",
             data=_build_cmp_geojson_payload,
             file_name=f"site_comparison_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
@@ -295,6 +343,10 @@ def _render_comparison_panel(
         ):
             st.session_state[COMPARISON_BASKET_STATE_KEY] = []
             st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+            queue_channel_announcement(
+                SHORTLIST_STATUS_CHANNEL,
+                f"Cleared comparison basket. 0 of {MAX_COMPARISON_SITES} finalists pinned.",
+            )
             st.rerun()
 
     warning_msg = st.session_state.get(COMPARISON_WARNING_STATE_KEY)
@@ -322,6 +374,10 @@ def _render_comparison_panel(
     card_cols = st.columns(count)
     for idx, (col, site) in enumerate(zip(card_cols, basket, strict=True)):
         site_key = make_site_key(site)
+        site_label = normalize_text_field(
+            site.get("site_title") or site.get("site_name"),
+            f"Finalist #{idx + 1}",
+        )
         s_lat = site.get("source_lat", site.get("lat"))
         s_lon = site.get("source_lon", site.get("lon"))
         with col:
@@ -329,29 +385,40 @@ def _render_comparison_panel(
                 _build_comparison_card_html(site, best_flags, fallback_rank=idx + 1),
                 unsafe_allow_html=True,
             )
-            btn_zoom_col, btn_rm_col = st.columns(2)
-            with btn_zoom_col:
-                if st.button(
-                    "🔎 Zoom",
-                    key=f"cmp_zoom_{idx}",
-                    width="stretch",
-                ):
-                    try:
-                        st.session_state["lod_focus_point"] = (float(s_lat), float(s_lon))
-                    except (TypeError, ValueError):
-                        pass
-                    st.rerun()
-            with btn_rm_col:
-                if st.button(
-                    "Remove",
-                    key=f"cmp_remove_{idx}",
-                    width="stretch",
-                ):
-                    st.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
-                        basket, site_key
-                    )
-                    st.session_state[COMPARISON_WARNING_STATE_KEY] = None
-                    st.rerun()
+            if count >= 4:
+                zoom_container = col
+                rm_container = col
+            else:
+                zoom_container, rm_container = st.columns(2)
+
+            if zoom_container.button(
+                f"Zoom to {site_label}",
+                key=f"cmp_zoom_{idx}",
+                width="stretch",
+            ):
+                try:
+                    st.session_state["lod_focus_point"] = (float(s_lat), float(s_lon))
+                except (TypeError, ValueError):
+                    pass
+                queue_channel_announcement(
+                    SHORTLIST_STATUS_CHANNEL,
+                    f"Zoomed map to {site_label}.",
+                )
+                st.rerun()
+            if rm_container.button(
+                f"Remove {site_label}",
+                key=f"cmp_remove_{idx}",
+                width="stretch",
+            ):
+                updated_basket = unpin_site_from_basket(basket, site_key)
+                st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
+                st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                queue_channel_announcement(
+                    SHORTLIST_STATUS_CHANNEL,
+                    f"Removed {site_label} from comparison basket. "
+                    f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                )
+                st.rerun()
 
 
 def render_dossier_section(
@@ -369,6 +436,8 @@ def render_dossier_section(
     summary_iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]],
     comparison_basket: list[dict[str, Any]] | None = None,
+    capex_live: Any = None,
+    live_channels: Any = None,
     st_mod: Any = None,
 ) -> None:
     """Render the Site Due Diligence Dossier and synchronized keyboard selector."""
@@ -453,17 +522,20 @@ def render_dossier_section(
         s.session_state["national_map_view_zoom"] = float(dynamic_zoom)
 
     render_heading("Selected Site Briefing & Financial Model", level=3, visual_level=4)
-    render_heading("Interconnection & Credit Summary", level=4, visual_level="compact")
 
     if selected_site is not None and site_type == "candidate" and comparison_basket is not None:
         enriched_selected = _lookup_ranked_site(selected_site, ranked_df)
         active_key = make_site_key(enriched_selected)
+        selected_label = normalize_text_field(
+            enriched_selected.get("site_title") or enriched_selected.get("site_name"),
+            "Selected Site",
+        )
         currently_pinned = is_site_pinned(comparison_basket, enriched_selected)
         basket_count = len(comparison_basket)
         toggle_label = (
-            f"📌 Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            f"Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
             if currently_pinned
-            else f"📌 Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            else f"Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
         )
         pin_toggle_col, _ = s.columns([1.8, 4.2])
         with pin_toggle_col:
@@ -474,10 +546,14 @@ def render_dossier_section(
                 type="secondary" if currently_pinned else "primary",
             ):
                 if currently_pinned:
-                    s.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
-                        comparison_basket, active_key
-                    )
+                    updated_basket = unpin_site_from_basket(comparison_basket, active_key)
+                    s.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
                     s.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    queue_channel_announcement(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Unpinned {selected_label} from comparison basket. "
+                        f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                    )
                 else:
                     updated_basket, _status, limit_warning = pin_site_to_basket(
                         comparison_basket,
@@ -486,6 +562,17 @@ def render_dossier_section(
                     )
                     s.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
                     s.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+                    if limit_warning:
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"{limit_warning} {len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                        )
+                    else:
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"Pinned {selected_label} to comparison basket. "
+                            f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                        )
                 s.rerun()
 
     render_site_dossier(
@@ -502,4 +589,6 @@ def render_dossier_section(
         ranked_df=ranked_df,
         on_zoom_to_point=_on_dossier_zoom,
         on_reset_view=_on_dossier_reset,
+        capex_live=capex_live,
+        live_channels=live_channels,
     )

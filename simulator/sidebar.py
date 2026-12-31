@@ -10,6 +10,15 @@ import pandas as pd
 import streamlit as st
 from shapely.geometry import box
 
+from a11y_helpers import (
+    RENDER_ALERT_CHANNEL,
+    SHORTLIST_STATUS_CHANNEL,
+    announce_live_channel,
+    queue_channel_announcement,
+    render_accessible_table,
+    render_heading,
+    render_semantic_list,
+)
 from custom_sites import (
     AUTO_GENERATE_SITE_NAME,
     MAX_CUSTOM_UPLOAD_BYTES,
@@ -136,7 +145,7 @@ def reset_drawn_boundary_state(state: MutableMapping[str, Any]) -> None:
 reset_drawn_boundary = reset_drawn_boundary_state
 
 
-def render_sidebar(st_mod: Any = None) -> SidebarState:
+def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarState:
     """Render all sidebar controls unconditionally across live and fallback telemetry modes."""
     s = st if st_mod is None else st_mod
     s.session_state.setdefault("draw_map_center", list(DEFAULT_MAP_CENTER))
@@ -144,7 +153,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     s.session_state.setdefault("draw_search_label", None)
     s.session_state.setdefault("draw_reset_nonce", 0)
 
-    s.sidebar.header("🎯 Spatial Boundary Tool")
+    render_heading(
+        "Spatial Boundary Tool",
+        level=2,
+        visual_level=3,
+        emoji="🎯",
+        container=s.sidebar,
+    )
     input_mode = s.sidebar.radio(
         "Selection Mode",
         [CONTROL_SELECT_REGION, CONTROL_CUSTOM_BOUNDARY, CONTROL_UPLOAD_CUSTOM_SITES],
@@ -183,11 +198,18 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
                 "Search Address, City, or ZIP",
                 placeholder="e.g., Pittsburgh, PA or 15206",
             )
-            search_submitted = s.form_submit_button("🔍 Go to Location", width="stretch")
+            search_submitted = s.form_submit_button("Go to Location", width="stretch")
 
         if search_submitted:
             if not location_query.strip():
-                s.sidebar.warning("Enter an address, city, or ZIP code to search.")
+                warning_text = "Enter an address, city, or ZIP code to search."
+                s.sidebar.warning(warning_text)
+                announce_live_channel(
+                    RENDER_ALERT_CHANNEL,
+                    warning_text,
+                    registry=live_channels,
+                    deduplicate=False,
+                )
             else:
                 location_result = geocode_location(location_query)
                 if location_result:
@@ -197,19 +219,36 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
                     ]
                     s.session_state["draw_map_zoom"] = location_result["zoom"]
                     s.session_state["draw_search_label"] = location_result["label"]
+                    announce_live_channel(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Map centered on {location_result['label']}.",
+                        registry=live_channels,
+                        deduplicate=False,
+                    )
                 else:
-                    s.sidebar.warning(
+                    not_found_text = (
                         "No matching U.S. location found. Try another address, city, or ZIP code."
+                    )
+                    s.sidebar.warning(not_found_text)
+                    announce_live_channel(
+                        RENDER_ALERT_CHANNEL,
+                        not_found_text,
+                        registry=live_channels,
+                        deduplicate=False,
                     )
 
         if s.session_state.get("draw_search_label"):
-            s.sidebar.caption(f"📍 Centered on: {s.session_state['draw_search_label']}")
+            s.sidebar.caption(f"Centered on: {s.session_state['draw_search_label']}")
 
         map_center = list(s.session_state["draw_map_center"])
         map_zoom = s.session_state["draw_map_zoom"]
 
-        if s.sidebar.button("🔄 Reset / Clear Drawn Boundary", width="stretch"):
+        if s.sidebar.button("Reset / Clear Drawn Boundary", width="stretch"):
             reset_drawn_boundary_state(s.session_state)
+            queue_channel_announcement(
+                SHORTLIST_STATUS_CHANNEL,
+                "Drawn boundary cleared.",
+            )
             s.rerun()
     else:
         uploaded_file = s.sidebar.file_uploader(
@@ -222,7 +261,7 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
             ),
         )
         s.sidebar.download_button(
-            "⬇️ Download Sample CSV",
+            "Download Sample CSV",
             data=SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"),
             file_name="sample_custom_sites.csv",
             mime="text/csv",
@@ -235,9 +274,14 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
             file_bytes, parsed_upload = _read_and_parse_uploaded_file(uploaded_file)
 
             if parsed_upload.error or file_bytes is None:
-                s.sidebar.error(
-                    parsed_upload.error
-                    or format_upload_size_limit_error(MAX_CUSTOM_UPLOAD_BYTES + 1)
+                err_msg = parsed_upload.error or format_upload_size_limit_error(
+                    MAX_CUSTOM_UPLOAD_BYTES + 1
+                )
+                s.sidebar.error(err_msg)
+                announce_live_channel(
+                    RENDER_ALERT_CHANNEL,
+                    f"Upload error for {uploaded_file.name}: {err_msg}",
+                    registry=live_channels,
                 )
             else:
                 upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
@@ -305,14 +349,26 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
 
                 if custom_validation_result.valid_count > 0:
                     if custom_validation_result.skipped_count > 0:
+                        status_summary = (
+                            f"{custom_validation_result.valid_count:,} valid sites ready, "
+                            f"{custom_validation_result.skipped_count:,} row(s) skipped."
+                        )
                         s.sidebar.success(
-                            f"✅ {custom_validation_result.valid_count:,} valid sites ready · "
+                            f"{custom_validation_result.valid_count:,} valid sites ready · "
                             f"{custom_validation_result.skipped_count:,} row(s) skipped"
                         )
                     else:
-                        s.sidebar.success(
-                            f"✅ {custom_validation_result.valid_count:,} valid sites ready"
+                        status_summary = (
+                            f"{custom_validation_result.valid_count:,} valid sites ready."
                         )
+                        s.sidebar.success(
+                            f"{custom_validation_result.valid_count:,} valid sites ready"
+                        )
+                    announce_live_channel(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Custom upload {uploaded_file.name}: {status_summary}",
+                        registry=live_channels,
+                    )
                     active_polygon = build_buffered_bounding_polygon(
                         custom_validation_result.valid_df,
                         conus_bounds=CONUS_BOUNDS,
@@ -324,15 +380,21 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
                         map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
                         map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
                 else:
-                    s.sidebar.error(
+                    zero_valid_msg = (
                         f"0 valid continental U.S. sites found "
                         f"({custom_validation_result.skipped_count:,} row(s) skipped). "
                         "Adjust column mapping or inspect skipped rows below."
                     )
+                    s.sidebar.error(zero_valid_msg)
+                    announce_live_channel(
+                        RENDER_ALERT_CHANNEL,
+                        f"Upload validation failed for {uploaded_file.name}: {zero_valid_msg}",
+                        registry=live_channels,
+                    )
 
                 if custom_validation_result.skipped_count > 0:
                     with s.sidebar.expander(
-                        f"⚠️ View issues ({custom_validation_result.skipped_count:,} skipped)",
+                        f"View issues ({custom_validation_result.skipped_count:,} skipped)",
                         expanded=False,
                     ):
                         s.dataframe(
@@ -340,8 +402,15 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
                             hide_index=True,
                             width="stretch",
                         )
+                        render_accessible_table(
+                            custom_validation_result.issues_df,
+                            caption="Skipped Custom Site Rows",
+                            key_prefix=f"custom_issues_a11y_table_{upload_fp}",
+                            region_label="Skipped Custom Site Validation Issues",
+                            container=s,
+                        )
                         s.download_button(
-                            "⬇️ Download Validation Report (CSV)",
+                            "Download Validation Report (CSV)",
                             data=export_validation_issues_csv(custom_validation_result.issues_df),
                             file_name="custom_sites_validation_issues.csv",
                             mime="text/csv",
@@ -356,7 +425,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("🌐 Map Rendering Mode")
+    render_heading(
+        "Map Rendering Mode",
+        level=2,
+        visual_level=3,
+        emoji="🌐",
+        container=s.sidebar,
+    )
     render_mode = s.sidebar.radio(
         "Layer Mode",
         RENDER_MODES,
@@ -397,7 +472,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("📊 Infrastructure Layer Focus")
+    render_heading(
+        "Infrastructure Layer Focus",
+        level=2,
+        visual_level=3,
+        emoji="📊",
+        container=s.sidebar,
+    )
     layer_focus = s.sidebar.radio(
         "Comparative View Mode",
         [
@@ -409,7 +490,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("🗺️ Map Overlays")
+    render_heading(
+        "Map Overlays",
+        level=2,
+        visual_level=3,
+        emoji="🗺️",
+        container=s.sidebar,
+    )
     show_transmission = s.sidebar.checkbox(
         CONTROL_SHOW_TRANSMISSION,
         value=True,
@@ -423,7 +510,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("🕹️ Visual Engine Modes")
+    render_heading(
+        "Visual Engine Modes",
+        level=2,
+        visual_level=3,
+        emoji="🕹️",
+        container=s.sidebar,
+    )
     visual_mode = s.sidebar.radio(
         "3D Map Visualization Mode",
         VISUAL_MODES,
@@ -431,7 +524,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("⚖️ Equity & Policy Filters")
+    render_heading(
+        "Equity & Policy Filters",
+        level=2,
+        visual_level=3,
+        emoji="⚖️",
+        container=s.sidebar,
+    )
     env_lookup_disabled = is_lookup_disabled_by_env() if HAS_TRACT_LOOKUP else True
     live_lookup_enabled = s.sidebar.checkbox(
         "Enable On-Demand Census/ArcGIS Tract Lookup",
@@ -445,7 +544,13 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     )
 
     s.sidebar.markdown("---")
-    s.sidebar.header("🏆 Suitability Ranking Weights")
+    render_heading(
+        "Suitability Ranking Weights",
+        level=2,
+        visual_level=3,
+        emoji="🏆",
+        container=s.sidebar,
+    )
     w_ev_desert = s.sidebar.slider(
         "EV Desert Distance Weight", 0, 100, int(DEFAULT_WEIGHTS["ev_desert"]), step=5
     )
@@ -466,24 +571,34 @@ def render_sidebar(st_mod: Any = None) -> SidebarState:
     }
 
     s.sidebar.markdown("---")
-    s.sidebar.header("📐 Spatial Parameters")
+    render_heading(
+        "Spatial Parameters",
+        level=2,
+        visual_level=3,
+        emoji="📐",
+        container=s.sidebar,
+    )
     show_arcs = s.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
     camera_pitch = s.sidebar.slider("Camera Pitch", 30, 60, 52, step=1)
     camera_bearing = s.sidebar.slider("Camera Rotation", -180, 180, -22, step=2)
 
-    with s.sidebar.expander("🧠 Methodology & Critical Context", expanded=False):
-        methodology_blocks: list[str] = []
+    with s.sidebar.expander("Methodology & Critical Context", expanded=False):
         for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
-            methodology_blocks.append(f"**{heading}**")
-            methodology_blocks.extend(f"* {b}" for b in bullets)
-        methodology_blocks.extend(
-            [
-                "**EV Desert Pillars, Hubs & Impact Arcs**",
-                "* Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
-                f"* Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
-            ]
+            render_heading(heading, level=3, visual_level="compact", container=s)
+            render_semantic_list(bullets, container=s)
+        render_heading(
+            "EV Desert Pillars, Hubs & Impact Arcs",
+            level=3,
+            visual_level="compact",
+            container=s,
         )
-        s.markdown("\n\n".join(methodology_blocks))
+        render_semantic_list(
+            [
+                "Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
+                f"Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
+            ],
+            container=s,
+        )
 
     return SidebarState(
         input_mode=input_mode,
@@ -531,8 +646,8 @@ def render_sidebar_telemetry_status(
         "on",
     }
     if show_eia_debug:
-        with s.sidebar.expander("🧪 EIA-930 Diagnostics", expanded=False):
-            if s.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
+        with s.sidebar.expander("EIA-930 Diagnostics", expanded=False):
+            if s.button("Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 s.rerun()
             probe_res = probe_eia_endpoint(primary_iso_code)

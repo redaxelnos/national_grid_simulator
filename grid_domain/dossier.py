@@ -10,7 +10,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from a11y_helpers import render_heading
+from a11y_helpers import (
+    CAPEX_STATUS_CHANNEL,
+    announce_live_channel,
+    decorative_icon,
+    render_heading,
+)
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
 from grid_domain.iso import get_or_fetch_iso_load, is_unmapped_iso, resolve_site_iso
 from grid_domain.metrics import (
@@ -171,7 +176,7 @@ def _render_header_actions(
     with z_col1:
         if site_type == "hexagon":
             if st.button(
-                "🔎 Zoom to Bin",
+                "Zoom to Bin",
                 key="dossier_zoom_to_bin_btn",
                 width="stretch",
                 type="primary",
@@ -183,7 +188,7 @@ def _render_header_actions(
                 st.rerun()
         else:
             if st.button(
-                "🔎 Zoom to Detail",
+                "Zoom to Detail",
                 key="dossier_zoom_to_detail_btn",
                 width="stretch",
                 type="primary",
@@ -195,7 +200,7 @@ def _render_header_actions(
                 st.rerun()
     with z_col2:
         if focus_point and st.button(
-            "🌐 Reset ISO View",
+            "Reset ISO View",
             key="dossier_reset_iso_view_btn",
             width="stretch",
         ):
@@ -288,9 +293,18 @@ def _render_active_hub_dossier(
 
     with right_col:
         render_heading("Operational Status", level=4)
-        st.markdown("✅ **Grid Capacity:** Verified active load profile.")
-        st.markdown("✅ **Site Permitting:** Complete and Operational.")
-        st.markdown("✅ **Utility Interconnection:** Fully Energized.")
+        st.markdown(
+            f"{decorative_icon('✅')} **Grid Capacity:** Verified active load profile.",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"{decorative_icon('✅')} **Site Permitting:** Complete and Operational.",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"{decorative_icon('✅')} **Utility Interconnection:** Fully Energized.",
+            unsafe_allow_html=True,
+        )
         st.caption(
             "Existing active DC fast-charging hub serving as a regional anchor station. "
             "Candidate CAPEX and payback modeling applies only to retrofit candidate sites."
@@ -311,6 +325,8 @@ def _render_candidate_dossier(
     ranked_df: pd.DataFrame | None,
     on_zoom_to_point: Callable[[float, float], None] | None,
     on_reset_view: Callable[[], None] | None,
+    capex_live: Any = None,
+    live_channels: Any = None,
 ) -> None:
     site = _enrich_from_ranked_df(selected_site, ranked_df)
     s_lat = _safe_float(site.get("source_lat", site.get("lat")), 0.0)
@@ -469,7 +485,7 @@ def _render_candidate_dossier(
     # Right Column: Tabbed Dynamic CAPEX & 5-Year Payback Calculator
     # ---------------------------------------------------------
     with right_col:
-        st.markdown("#### ⚙️ Dynamic CAPEX & Payback Calculator")
+        render_heading("Dynamic CAPEX & Payback Calculator", level=4, emoji="⚙️")
         site_widget_key = f"{site_title}_{s_lat:.4f}_{s_lon:.4f}"
         eligible_for_30c = bool(is_30c_eligible or is_j40_dac)
 
@@ -538,17 +554,44 @@ def _render_candidate_dossier(
             )
             net_capex = capex.gross_capex - tax_credit
 
+            capex_announcement = (
+                f"{site_title}: Gross CAPEX ${round(capex.gross_capex):,}, "
+                f"Section 30C credit -${round(tax_credit):,}, "
+                f"Net Project CAPEX ${round(net_capex):,} "
+                f"({int(ports)} x {kw_val}kW ports)."
+            )
+            announce_live_channel(
+                CAPEX_STATUS_CHANNEL,
+                capex_announcement,
+                registry=live_channels,
+                region=capex_live,
+                deduplicate=True,
+            )
+
             st.markdown("---")
             st.markdown(f"**Site Peak Load:** `{capex.total_mw:.2f} MW`")
-            st.markdown(f"🚧 **Civil & Trenching:** `${round(capex.civil_cost):,}`")
             st.markdown(
-                f"🔌 **Make-Ready (Grid Mult: {capex.make_ready_multiplier}x):** "
-                f"`${round(capex.make_ready_cost):,}`"
+                f"{decorative_icon('🚧')} **Civil & Trenching:** `${round(capex.civil_cost):,}`",
+                unsafe_allow_html=True,
             )
-            st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${round(capex.hardware_cost):,}`")
+            st.markdown(
+                f"{decorative_icon('🔌')} **Make-Ready (Grid Mult: {capex.make_ready_multiplier}x):** "
+                f"`${round(capex.make_ready_cost):,}`",
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"{decorative_icon('🔋')} **DC Fast-Charging Hardware:** `${round(capex.hardware_cost):,}`",
+                unsafe_allow_html=True,
+            )
             st.markdown(f"**Gross CAPEX:** `${round(capex.gross_capex):,}`")
-            st.markdown(f"🏛️ **Section 30C Credit (Planning Estimate):** `- ${round(tax_credit):,}`")
-            st.markdown(f"💰 **Net Project CAPEX (Est.):** **`${round(net_capex):,}`**")
+            st.markdown(
+                f"{decorative_icon('🏛️')} **Section 30C Credit (Planning Estimate):** `- ${round(tax_credit):,}`",
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"{decorative_icon('💰')} **Net Project CAPEX (Est.):** **`${round(net_capex):,}`**",
+                unsafe_allow_html=True,
+            )
 
             if apply_30c and not eligible_for_30c:
                 st.info(
@@ -559,7 +602,12 @@ def _render_candidate_dossier(
             preview_placeholder = st.empty()
 
         with tab_payback:
-            st.markdown("**📈 Utilization & 5-Year Payback Estimator** *(Editable Heuristic)*")
+            render_heading(
+                "Utilization & 5-Year Payback Estimator (Editable Heuristic)",
+                level=5,
+                visual_level="compact",
+                emoji="📈",
+            )
             site_defaults = estimate_national_site_defaults(
                 dist_miles=dist_miles,
                 iso_code=iso_code,
@@ -691,6 +739,8 @@ def render_site_dossier(
     ranked_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None = None,
     on_reset_view: Callable[[], None] | None = None,
+    capex_live: Any = None,
+    live_channels: Any = None,
 ) -> None:
     """Render the Site Due Diligence Dossier for candidates, active hubs, or hexagon bins."""
     if selected_site is None or site_type is None:
@@ -730,4 +780,6 @@ def render_site_dossier(
             ranked_df=ranked_df,
             on_zoom_to_point=on_zoom_to_point,
             on_reset_view=on_reset_view,
+            capex_live=capex_live,
+            live_channels=live_channels,
         )

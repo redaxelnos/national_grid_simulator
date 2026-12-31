@@ -202,3 +202,98 @@ def test_map_navigation_controls_live_region_and_plain_labels():
     assert "mount_live_region(" in source
     for emoji in ('"🧭 ', '"\u2795 ', '"\u2796 ', '"🔄 ', '"⬆️ ', '"⬇️ ', '"⬅️ ', '"➡️ '):
         assert emoji not in source
+
+
+def test_render_accessible_folium_map_renders_summary_and_iframe_a11y_script():
+    from unittest.mock import MagicMock
+
+    script = a11y_controls.build_folium_iframe_a11y_script(
+        "Interactive 2D Custom Boundary Drawing Map"
+    )
+    assert "data-a11y-folium-map" in script
+    assert 'setAttribute("title", label)' in script
+    assert 'setAttribute("aria-label", label)' in script
+    assert "Interactive 2D Custom Boundary Drawing Map" in script
+
+    summaries: list[tuple[str, str, str | None]] = []
+    fake_folium_map = MagicMock()
+    with (
+        patch("streamlit_folium.st_folium", return_value={"last_active_drawing": None}) as mock_stf,
+        patch.object(
+            a11y_controls,
+            "render_viz_summary",
+            side_effect=lambda title, summary, region_label=None: summaries.append(
+                (title, summary, region_label)
+            ),
+        ),
+        patch("streamlit.components.v1.html") as mock_html,
+    ):
+        result = a11y_controls.render_accessible_folium_map(
+            fake_folium_map,
+            accessible_name="Interactive 2D Custom Boundary Drawing Map",
+            summary_title="2D Custom Boundary Drawing Map Summary",
+            summary_text="Centered at (40.440, -79.990).",
+            width="100%",
+            height=400,
+            center=(40.44, -79.99),
+            zoom=8.0,
+            key="interactive_map_0",
+        )
+
+    assert result == {"last_active_drawing": None}
+    mock_stf.assert_called_once()
+    mock_html.assert_called_once()
+    assert len(summaries) == 1
+    assert summaries[0][0] == "2D Custom Boundary Drawing Map Summary"
+    assert "Centered at (40.440, -79.990)." in summaries[0][1]
+    assert summaries[0][2] == "Interactive 2D Custom Boundary Drawing Map"
+
+
+def test_coordinate_boundary_form_announces_validation_error_and_uses_plain_labels():
+    from unittest.mock import MagicMock
+
+    import a11y_helpers
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def number_input(self, label, **kwargs):
+            if "North" in label:
+                return 39.0
+            if "South" in label:
+                return 41.0
+            if "West" in label:
+                return -80.0
+            return -79.0
+
+        def button(self, label, **kwargs):
+            return label == "Apply Boundary"
+
+    fake_state: dict[str, object] = {}
+    fake_st = MagicMock()
+    fake_st.session_state = fake_state
+    fake_st.expander.return_value = _Ctx()
+    fake_st.columns.side_effect = lambda spec: [
+        _Ctx() for _ in range(spec if isinstance(spec, int) else len(spec))
+    ]
+    fake_st.text_area.return_value = ""
+
+    fake_container = MagicMock()
+    fake_container.empty.side_effect = lambda: MagicMock()
+
+    orig_ctrl_st = a11y_controls.st
+    orig_helper_st = a11y_helpers.st
+    try:
+        a11y_controls.st = fake_st
+        a11y_helpers.st = fake_st
+        registry = a11y_helpers.mount_and_flush_live_channels(container=fake_container)
+        a11y_controls.render_coordinate_boundary_form(live_channels=registry)
+        fake_st.error.assert_called_once()
+        assert "North Latitude" in registry.render_alert_live.last_message
+    finally:
+        a11y_controls.st = orig_ctrl_st
+        a11y_helpers.st = orig_helper_st

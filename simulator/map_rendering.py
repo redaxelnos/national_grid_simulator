@@ -16,6 +16,10 @@ import streamlit as st
 import streamlit_folium
 from folium.plugins import Draw
 
+from a11y_helpers import (
+    RENDER_ALERT_CHANNEL,
+    announce_live_channel,
+)
 from grid_domain import build_tooltip_html
 from simulator.data_access import (
     _get_secret,
@@ -850,15 +854,24 @@ def render_custom_boundary_selector(
     map_center: list[float],
     map_zoom: float,
     active_polygon: Any = None,
+    live_channels: Any = None,
 ) -> Any:
     """Render the single custom-boundary coordinate form + Folium draw map path."""
     coord_form_fn = getattr(_a11y_controls, "render_coordinate_boundary_form", None)
     if callable(coord_form_fn):
-        form_polygon = coord_form_fn(
-            state_key="drawn_polygon_geojson",
-            source_key="custom_boundary_source",
-            map_key_prefix="boundary_map_view",
-        )
+        try:
+            form_polygon = coord_form_fn(
+                state_key="drawn_polygon_geojson",
+                source_key="custom_boundary_source",
+                map_key_prefix="boundary_map_view",
+                live_channels=live_channels,
+            )
+        except TypeError:
+            form_polygon = coord_form_fn(
+                state_key="drawn_polygon_geojson",
+                source_key="custom_boundary_source",
+                map_key_prefix="boundary_map_view",
+            )
         if form_polygon is not None:
             form_geojson = (
                 form_polygon
@@ -867,8 +880,13 @@ def render_custom_boundary_selector(
             )
             validated_form_polygon, form_validation_error = validate_custom_polygon(form_geojson)
             if form_validation_error or validated_form_polygon is None:
-                st.warning(
-                    f"⚠️ Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
+                err_msg = f"Invalid custom boundary: {form_validation_error or 'Boundary validation failed.'}"
+                st.warning(err_msg)
+                announce_live_channel(
+                    RENDER_ALERT_CHANNEL,
+                    err_msg,
+                    registry=live_channels,
+                    deduplicate=False,
                 )
                 st.session_state.pop("drawn_polygon_geojson", None)
                 st.stop()
@@ -888,21 +906,52 @@ def render_custom_boundary_selector(
     m = create_folium_map(basemap_style, map_center, map_zoom, saved_geojson=map_saved_geojson)
     draw_map_key = f"interactive_map_{st.session_state['draw_reset_nonce']}"
 
-    draw_output = streamlit_folium.st_folium(
-        m,
-        width="100%",
-        height=400,
-        center=tuple(map_center),
-        zoom=map_zoom,
-        key=draw_map_key,
+    boundary_status = (
+        "An active custom boundary polygon is loaded."
+        if map_saved_geojson is not None
+        else "No custom boundary polygon is currently drawn."
     )
+    folium_summary = (
+        f"Centered at ({map_center[0]:.3f}, {map_center[1]:.3f}), zoom {map_zoom:.1f}, "
+        f"basemap {basemap_style}. {boundary_status} "
+        "Use the Keyboard & Coordinate Boundary Input form above as a keyboard-accessible alternative."
+    )
+    accessible_folium_fn = getattr(_a11y_controls, "render_accessible_folium_map", None)
+    if callable(accessible_folium_fn):
+        draw_output = accessible_folium_fn(
+            m,
+            accessible_name="Interactive 2D Custom Boundary Drawing Map",
+            summary_title="2D Custom Boundary Drawing Map Summary",
+            summary_text=folium_summary,
+            width="100%",
+            height=400,
+            center=tuple(map_center),
+            zoom=map_zoom,
+            key=draw_map_key,
+        )
+    else:
+        draw_output = streamlit_folium.st_folium(
+            m,
+            width="100%",
+            height=400,
+            center=tuple(map_center),
+            zoom=map_zoom,
+            key=draw_map_key,
+        )
     if draw_output and draw_output.get("last_active_drawing"):
         geom_dict = draw_output["last_active_drawing"].get("geometry")
         if geom_dict:
             validated_polygon, validation_error = validate_custom_polygon(geom_dict)
             if validation_error or validated_polygon is None:
-                st.warning(
-                    f"⚠️ Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
+                err_msg = (
+                    f"Invalid custom boundary: {validation_error or 'Boundary validation failed.'}"
+                )
+                st.warning(err_msg)
+                announce_live_channel(
+                    RENDER_ALERT_CHANNEL,
+                    err_msg,
+                    registry=live_channels,
+                    deduplicate=False,
                 )
                 st.stop()
             import json as _json
@@ -913,8 +962,13 @@ def render_custom_boundary_selector(
             active_polygon = validated_polygon
     elif saved_geojson and active_polygon is None:
         if saved_validation_error or validated_saved_polygon is None:
-            st.warning(
-                f"⚠️ Invalid custom boundary: {saved_validation_error or 'Boundary validation failed.'}"
+            err_msg = f"Invalid custom boundary: {saved_validation_error or 'Boundary validation failed.'}"
+            st.warning(err_msg)
+            announce_live_channel(
+                RENDER_ALERT_CHANNEL,
+                err_msg,
+                registry=live_channels,
+                deduplicate=False,
             )
             st.session_state.pop("drawn_polygon_geojson", None)
             st.stop()
