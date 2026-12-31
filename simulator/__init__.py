@@ -143,14 +143,18 @@ from simulator.sidebar import (
     reset_drawn_boundary_state,
 )
 from simulator.site_dossier import (
+    SiteIndex,
     _build_comparison_card_html,
+    _build_site_index_cached,
     _extract_selected_table_rows,
     _format_metric_number,
     _lookup_ranked_site,
     _render_comparison_panel,
     build_site_catalog,
+    build_site_index,
     render_accessible_candidates_table,
     render_dossier_section,
+    resolve_site_from_index,
 )
 
 __all__ = [
@@ -218,6 +222,7 @@ __all__ = [
     "DataEnvelope",
     "DataStatus",
     "SidebarState",
+    "SiteIndex",
     "_append_guarded_arc_layer",
     "_append_pinned_sites_highlight_layer",
     "_bucket_points_for_lod",
@@ -225,6 +230,7 @@ __all__ = [
     "_build_chargers_query",
     "_build_comparison_card_html",
     "_build_fallback_candidates_query",
+    "_build_site_index_cached",
     "_compute_suitability_scores_cached",
     "_dataset_frame_signature",
     "_determine_location_zoom",
@@ -252,6 +258,7 @@ __all__ = [
     "_validate_geojson_coordinates",
     "build_deck_tooltip",
     "build_site_catalog",
+    "build_site_index",
     "build_viewport_deck_layers",
     "cached_fetch_tract_geoid",
     "calculate_capex",
@@ -292,6 +299,7 @@ __all__ = [
     "reset_drawn_boundary",
     "reset_drawn_boundary_state",
     "resolve_effective_render_mode",
+    "resolve_site_from_index",
     "snapshot_iso_loads_key",
     "sync_focus_state_for_scope",
     "validate_custom_polygon",

@@ -184,11 +184,14 @@ from simulator import (
     MAX_SAFE_ARCS,
     MAX_TRANSMISSION_ROWS,
     PDK_STYLE_MAP,
+    SiteIndex,
+    _build_site_index_cached,
     _compute_suitability_scores_cached,
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
     _enrich_candidate_sites_cached,
     _resolve_dataset_isos_cached,
+    build_site_index,
     build_viewport_deck_layers,
     canonicalize_polygon_geojson,
     clear_focus_state,
@@ -207,6 +210,7 @@ from simulator import (
     render_sidebar_telemetry_status,
     reset_db_connection,
     resolve_effective_render_mode,
+    resolve_site_from_index,
     snapshot_iso_loads_key,
     sync_focus_state_for_scope,
 )
@@ -2633,6 +2637,8 @@ def render_app() -> None:
     custom_points_json = sidebar_state.custom_points_json
     custom_validation_result = sidebar_state.custom_validation_result
     custom_upload_filename = sidebar_state.custom_upload_filename
+    show_transmission = sidebar_state.show_transmission
+    basemap_style = sidebar_state.basemap_style
 
     # ---------------------------------------------------------
     # Interactive Folium Map (Custom Drawing Mode)
@@ -3279,6 +3285,14 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
     # ---------------------------------------------------------
+    site_index = _build_site_index_cached(
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        iso_loads_key,
+        ranked_df,
+        chargers_df,
+    )
     selected_site, site_type = parse_map_selection(map_selection)
     render_dossier_section(
         selected_site=selected_site,
@@ -3294,6 +3308,7 @@ def render_app() -> None:
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         comparison_basket=comparison_basket,
+        site_index=site_index,
         st_mod=st,
     )
 
