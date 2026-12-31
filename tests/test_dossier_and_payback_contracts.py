@@ -40,7 +40,13 @@ def test_payback_module_has_no_streamlit_imports():
 def test_payback_exports_are_shared_across_package_and_simulator():
     exported_names = [
         "ISO_COMMERCIAL_RATE_PRESETS",
+        "ISO_DEMAND_CHARGE_PRESETS",
         "DEFAULT_NATIONAL_UTILITY_RATE_KWH",
+        "DEFAULT_NATIONAL_DEMAND_CHARGE_KW",
+        "DEFAULT_PEAK_COINCIDENCE_PCT",
+        "MIN_PEAK_COINCIDENCE_PCT",
+        "MAX_PEAK_COINCIDENCE_PCT",
+        "DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE",
         "DEFAULT_RETAIL_PRICE_KWH",
         "DEFAULT_MONTHLY_OM_PER_PORT",
         "estimate_national_site_defaults",
@@ -81,12 +87,62 @@ def test_payback_edge_cases_and_division_by_zero_guards():
     assert zero_ports["annual_noi"] == 0.0
     assert zero_ports["is_viable"] is False
     assert zero_ports["simple_payback_years"] is None
+    assert zero_ports["billed_peak_kw"] == 0.0
+    assert zero_ports["load_factor_pct"] == 0.0
+    assert zero_ports["effective_utility_cost_kwh"] is None
+
+    # Negative, NaN, and infinite demand/coincidence/fixed inputs are safely guarded
+    guarded = payback.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=350000.0,
+        utilization_pct=15.0,
+        retail_price_kwh=0.45,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+        demand_charge_kw_mo=float("nan"),
+        peak_coincidence_pct=float("inf"),
+        monthly_fixed_utility_charge=-100.0,
+    )
+    assert guarded["annual_demand_cost"] == 0.0
+    assert guarded["annual_fixed_utility_cost"] == 0.0
+    assert math.isclose(
+        guarded["billed_peak_kw"], 600.0 * (payback.DEFAULT_PEAK_COINCIDENCE_PCT / 100.0)
+    )
+    assert math.isclose(guarded["effective_utility_cost_kwh"], 0.15)
+
+    # Zero utilization produces zero billed peak and None effective utility rate (no div-by-zero)
+    zero_util = payback.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=350000.0,
+        utilization_pct=0.0,
+        retail_price_kwh=0.45,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+        demand_charge_kw_mo=22.0,
+        peak_coincidence_pct=70.0,
+    )
+    assert zero_util["billed_peak_kw"] == 0.0
+    assert zero_util["annual_demand_cost"] == 0.0
+    assert zero_util["load_factor_pct"] == 0.0
+    assert zero_util["effective_utility_cost_kwh"] is None
+    assert zero_util["is_viable"] is False
+    assert zero_util["simple_payback_years"] is None
 
     # NaN / negative distance defaults cleanly
     nan_defaults = payback.estimate_national_site_defaults(dist_miles=float("nan"), iso_code="ciso")
     assert nan_defaults["iso_code"] == "CISO"
     assert math.isclose(nan_defaults["utility_rate_kwh"], 0.26)
+    assert math.isclose(
+        nan_defaults["demand_charge_kw_mo"], payback.ISO_DEMAND_CHARGE_PRESETS["CISO"]
+    )
     assert 5.0 <= nan_defaults["utilization_pct"] <= 35.0
+    assert (
+        payback.MIN_PEAK_COINCIDENCE_PCT
+        <= nan_defaults["peak_coincidence_pct"]
+        <= payback.MAX_PEAK_COINCIDENCE_PCT
+    )
 
     # Section 30C handles zero ports and negative CAPEX safely
     assert (
@@ -189,6 +245,33 @@ st.session_state["verify_calls"] = calls
     sec_30c_cb = next(c for c in at.checkbox if "Section 30C" in c.label)
     assert sec_30c_cb.value is True
 
+    # Verify demand-charge and peak-coincidence controls render with CAISO defaults & update live
+    demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+    assert "CISO" in demand_input.label
+    assert math.isclose(demand_input.value, payback.ISO_DEMAND_CHARGE_PRESETS["CISO"], abs_tol=1e-6)
+    coincidence_input = next(n for n in at.number_input if "Peak Coincidence" in n.label)
+    assert (
+        payback.MIN_PEAK_COINCIDENCE_PCT
+        <= coincidence_input.value
+        <= payback.MAX_PEAK_COINCIDENCE_PCT
+    )
+    assert "regional heuristic" in all_captions.lower()
+    assert "Effective Blended Utility Cost:" in all_md
+    assert "Blended Utility:" in all_md
+
+    # Lowering peak coincidence updates billed peak demand live
+    coincidence_input.set_value(40.0).run()
+    assert not at.exception
+    updated_md = "\n".join(m.value for m in at.markdown)
+    assert "240.0 kW" in updated_md
+
+    # High demand charge triggers non-viable warning
+    demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+    demand_input.set_value(95.0).run()
+    assert not at.exception
+    assert "Not viable" in "\n".join(m.value for m in at.markdown)
+    assert "Not viable" in "\n".join(w.value for w in at.warning)
+
 
 def test_dossier_active_hub_and_hexagon_contracts():
     hub_script = """
@@ -219,6 +302,8 @@ render_site_dossier(selected_site=hub, site_type="charger")
     assert "Verified active load profile" in hub_md
     assert "Unknown Charger" not in hub_md
     assert "Dynamic CAPEX & Payback Calculator" not in hub_md
+    assert "Billed Monthly Peak Demand:" not in hub_md
+    assert not any("Demand Charge" in n.label for n in at_hub.number_input)
     assert "Arc target sanity check:" not in hub_captions
 
     hex_script = """
