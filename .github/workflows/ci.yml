@@ -127,6 +127,39 @@ jobs:
           print('requirements.txt format verified (LF + exact == or commit-SHA VCS pins)')
           "
 
+      - name: Verify clean Python 3.11 install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff==0.17.6 pytest==9.2.0
+
+      - name: Compile all Python files
+        run: python -m compileall -q .
+
+      - name: Lint and format check with Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Verify direct dependency imports
+        run: |
+          python -c "
+          import folium
+          import numpy
+          import pandas
+          import psycopg2
+          import pydeck
+          import requests
+          import shapely
+          import sqlalchemy
+          import streamlit
+          import streamlit_folium
+          print('All national_grid_simulator dependencies imported successfully')
+          "
+
+      - name: Run unit and AppTest verification suite
+        run: python -m pytest -v -m "not live and not postgis"
+
   test:
     runs-on: ubuntu-latest
 
