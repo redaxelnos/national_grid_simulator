@@ -50,10 +50,19 @@ from grid_domain import (
     round_distance_columns,
 )
 from grid_domain import (
+    DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE as DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
+)
+from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
 )
 from grid_domain import (
+    DEFAULT_NATIONAL_DEMAND_CHARGE_KW as DEFAULT_NATIONAL_DEMAND_CHARGE_KW,
+)
+from grid_domain import (
     DEFAULT_NATIONAL_UTILITY_RATE_KWH as DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+)
+from grid_domain import (
+    DEFAULT_PEAK_COINCIDENCE_PCT as DEFAULT_PEAK_COINCIDENCE_PCT,
 )
 from grid_domain import (
     DEFAULT_RETAIL_PRICE_KWH as DEFAULT_RETAIL_PRICE_KWH,
@@ -65,7 +74,16 @@ from grid_domain import (
     ISO_COMMERCIAL_RATE_PRESETS as ISO_COMMERCIAL_RATE_PRESETS,
 )
 from grid_domain import (
+    ISO_DEMAND_CHARGE_PRESETS as ISO_DEMAND_CHARGE_PRESETS,
+)
+from grid_domain import (
+    MAX_PEAK_COINCIDENCE_PCT as MAX_PEAK_COINCIDENCE_PCT,
+)
+from grid_domain import (
     MAX_UTILIZATION_PCT as MAX_UTILIZATION_PCT,
+)
+from grid_domain import (
+    MIN_PEAK_COINCIDENCE_PCT as MIN_PEAK_COINCIDENCE_PCT,
 )
 from grid_domain import (
     MIN_UTILIZATION_PCT as MIN_UTILIZATION_PCT,
@@ -88,6 +106,7 @@ from grid_domain import (
 from grid_domain import (
     estimate_national_site_defaults as estimate_national_site_defaults,
 )
+from grid_domain.legends import ARC_TARGET_RGBA, HUB_CORE_RGBA, HUB_HALO_RGBA
 from shortlist_utils import compute_suitability_scores
 from spatial_validation import (
     CONUS_BOUNDS as CONUS_BOUNDS,
@@ -107,7 +126,6 @@ from spatial_validation import (
 from spatial_validation import (
     validate_custom_polygon as validate_custom_polygon,
 )
-from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 # Optional / sibling modules loaded defensively across PR revisions
 try:

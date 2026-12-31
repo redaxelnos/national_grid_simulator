@@ -44,7 +44,8 @@ def create_connection_pool(
     **connect_kwargs: Any,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
-    connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
+    if statement_timeout_ms is not None:
+        connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
     return AutocommitThreadedConnectionPool(
         minconn=minconn,
         maxconn=maxconn,
@@ -117,6 +118,9 @@ def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
         except _CONNECTION_ERRORS:
             if attempt >= STALE_CONNECTION_MAX_RETRIES:
                 raise
+
+
+_ORIG_PD_READ_SQL = pd.read_sql
 
 
 def fetch_dataframe(pool: ThreadedConnectionPool, query: str, params=None) -> pd.DataFrame:
