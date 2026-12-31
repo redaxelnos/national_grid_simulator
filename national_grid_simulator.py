@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 import warnings
 
 import pandas as pd
@@ -40,6 +43,7 @@ from grid_domain import (
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    DEFAULT_EIA_BATCH_DEADLINE_SECONDS,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
     MODE_STRESS_INDEX,
@@ -48,6 +52,7 @@ from grid_domain import (
     format_distance,
     format_stress_index,
     get_iso_for_point,
+    get_last_good_iso_load,
     get_or_fetch_iso_load,
     resolve_site_iso,
 )
@@ -583,6 +588,7 @@ def render_app() -> None:
 
     # ---------------------------------------------------------
     # Primary Balancing Authority EIA-930 Status & Diagnostics
+    # (Started concurrently so PostGIS spatial queries never block on EIA-930)
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -590,18 +596,75 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
-    primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
-    render_sidebar_telemetry_status(
-        primary_iso_code=primary_iso_code,
-        primary_load=primary_load,
-        primary_is_live=primary_is_live,
-        primary_load_source=primary_load_source,
-        st_mod=st,
+    primary_telemetry_start = time.monotonic()
+    primary_telemetry_executor = ThreadPoolExecutor(max_workers=1)
+    primary_telemetry_future = primary_telemetry_executor.submit(
+        fetch_real_time_grid_load, primary_iso_code
     )
-    if not primary_is_live and not _get_secret("EIA_API_KEY"):
-        st.warning(
-            "⚠️ Live EIA-930 telemetry is running in baseline fallback mode because `EIA_API_KEY` is not configured."
+    primary_telemetry_rendered = False
+
+    def _finalize_primary_telemetry() -> tuple[float, bool, str]:
+        nonlocal primary_telemetry_rendered
+        remaining = max(
+            0.0,
+            DEFAULT_EIA_BATCH_DEADLINE_SECONDS - (time.monotonic() - primary_telemetry_start),
         )
+        try:
+            load_val, is_live_val, source_val = primary_telemetry_future.result(timeout=remaining)
+        except concurrent.futures.TimeoutError:
+            primary_telemetry_future.cancel()
+            cached_good = get_last_good_iso_load(primary_iso_code)
+            if cached_good is not None:
+                stale_pct, stale_source = cached_good
+                load_val = float(stale_pct)
+                is_live_val = True
+                source_val = (
+                    f"Stale cache · {stale_source} "
+                    f"(retry failed: EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
+                )
+            else:
+                load_val = BASELINE_REGION_LOAD_PCT
+                is_live_val = False
+                source_val = (
+                    f"Baseline Fallback ({primary_iso_code}, "
+                    f"EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
+                )
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+            logger.warning(
+                "Primary EIA-930 telemetry failed for %s (%s); using fallback",
+                primary_iso_code,
+                type(exc).__name__,
+            )
+            cached_good = get_last_good_iso_load(primary_iso_code)
+            if cached_good is not None:
+                stale_pct, stale_source = cached_good
+                load_val = float(stale_pct)
+                is_live_val = True
+                source_val = (
+                    f"Stale cache · {stale_source} "
+                    f"(retry failed: worker error ({type(exc).__name__}))"
+                )
+            else:
+                load_val = BASELINE_REGION_LOAD_PCT
+                is_live_val = False
+                source_val = f"Baseline Fallback ({primary_iso_code}, EIA-930 offline)"
+        finally:
+            primary_telemetry_executor.shutdown(wait=False, cancel_futures=True)
+
+        if not primary_telemetry_rendered:
+            primary_telemetry_rendered = True
+            render_sidebar_telemetry_status(
+                primary_iso_code=primary_iso_code,
+                primary_load=load_val,
+                primary_is_live=is_live_val,
+                primary_load_source=source_val,
+                st_mod=st,
+            )
+            if not is_live_val and not _get_secret("EIA_API_KEY"):
+                st.warning(
+                    "⚠️ Live EIA-930 telemetry is running in baseline fallback mode because `EIA_API_KEY` is not configured."
+                )
+        return load_val, is_live_val, source_val
 
     # ---------------------------------------------------------
     # PostGIS Spatial Queries (Full ISO Store)
@@ -614,6 +677,7 @@ def render_app() -> None:
         )
         validated_active, active_validation_error = validate_custom_polygon(active_geojson)
         if active_validation_error or validated_active is None:
+            _finalize_primary_telemetry()
             st.warning(
                 f"⚠️ Invalid custom boundary: {active_validation_error or 'Boundary validation failed.'}"
             )
@@ -670,6 +734,7 @@ def render_app() -> None:
             else:
                 trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
+            _finalize_primary_telemetry()
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
             if st.button("🔄 Retry Connection", key="retry_db_connection"):
@@ -679,6 +744,7 @@ def render_app() -> None:
                 st.rerun()
             st.stop()
         except Exception as exc:
+            _finalize_primary_telemetry()
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 alert_live.announce("DATABASE_URL secret is not configured.")
                 st.warning(
@@ -694,6 +760,8 @@ def render_app() -> None:
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
+
+    _finalize_primary_telemetry()
 
     if custom_validation_result is not None and custom_validation_result.skipped_count > 0:
         st.warning(

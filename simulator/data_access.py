@@ -26,7 +26,11 @@ from sqlalchemy.pool import NullPool
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
     BASELINE_REGION_LOAD_PCT,
+    DEFAULT_EIA_BACKOFFS,
     DEFAULT_EIA_MAX_WORKERS,
+    DEFAULT_EIA_RETRIES,
+    DEFAULT_EIA_TIMEOUT,
+    DEFAULT_EIA_TOTAL_BUDGET_SECONDS,
     DISTANCE_DESERT_THRESHOLD,
     EIA_CACHE_TTL_SECONDS,
     KPI_CRITICAL_STRESS_SITES,
@@ -39,8 +43,10 @@ from grid_domain import (
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
+    get_last_good_iso_load,
     is_unmapped_iso,
     probe_eia_region_load,
+    record_last_good_iso_load,
     redact_eia_secret,
     resolve_site_isos,
     round_distance_columns,
@@ -1189,7 +1195,12 @@ def _get_eia_http_session() -> requests.Session:
 
 
 def probe_eia_endpoint(
-    respondent: str, timeout: tuple[float, float] = (5.0, 25.0)
+    respondent: str,
+    timeout: float | tuple[float, float] = DEFAULT_EIA_TIMEOUT,
+    *,
+    retries: int = DEFAULT_EIA_RETRIES,
+    backoffs: tuple[float, ...] = DEFAULT_EIA_BACKOFFS,
+    total_budget: float | None = DEFAULT_EIA_TOTAL_BUDGET_SECONDS,
 ) -> dict[str, Any]:
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     return probe_eia_region_load(
@@ -1198,6 +1209,9 @@ def probe_eia_endpoint(
         key_source=key_source,
         session=_get_eia_http_session(),
         timeout=timeout,
+        retries=retries,
+        backoffs=backoffs,
+        total_budget=total_budget,
     )
 
 
@@ -1221,17 +1235,12 @@ def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
 
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     load_pct, is_live, source = _fetch_eia_cached(respondent)
-    try:
-        last_good = st.session_state.setdefault("eia_last_good", {})
-    except (AttributeError, RuntimeError, KeyError):
-        return load_pct, is_live, source
-
     if is_live:
-        last_good[respondent] = (load_pct, source)
+        record_last_good_iso_load(respondent, load_pct, source)
         return load_pct, True, source
 
-    cached_good = last_good.get(respondent)
-    if cached_good:
+    cached_good = get_last_good_iso_load(respondent)
+    if cached_good is not None:
         stale_pct, stale_source = cached_good
         return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
 
