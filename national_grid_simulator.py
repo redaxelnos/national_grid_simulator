@@ -7,6 +7,7 @@ import logging
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+import warnings
 
 import pandas as pd
 import psycopg2
@@ -197,6 +198,9 @@ from simulator import (
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
     _enrich_candidate_sites_cached,
+    _extract_selected_table_rows,
+    _get_secret,
+    _render_comparison_panel,
     _resolve_dataset_isos_cached,
     build_share_query_params,
     build_viewport_deck_layers,
@@ -208,6 +212,7 @@ from simulator import (
     fetch_real_time_grid_load,
     fetch_transmission_lines,
     format_load_display,
+    get_voltage_color,
     hydrate_session_from_query_params,
     normalize_ranking_weights_key,
     parse_map_selection,
@@ -306,10 +311,13 @@ from simulator import (
     _build_fallback_candidates_query as _build_fallback_candidates_query,
 )
 from simulator import (
+    _charger_column_flags as _charger_column_flags,
+)
+from simulator import (
     _determine_location_zoom as _determine_location_zoom,
 )
 from simulator import (
-    _extract_selected_table_rows as _extract_selected_table_rows,
+    _fetch_capped_chargers as _fetch_capped_chargers,
 )
 from simulator import (
     _fetch_eia_cached as _fetch_eia_cached,
@@ -327,9 +335,6 @@ from simulator import (
     _get_read_sql_connectable as _get_read_sql_connectable,
 )
 from simulator import (
-    _get_secret as _get_secret,
-)
-from simulator import (
     _get_secret_with_source as _get_secret_with_source,
 )
 from simulator import (
@@ -339,16 +344,25 @@ from simulator import (
     _lookup_ranked_site as _lookup_ranked_site,
 )
 from simulator import (
+    _merge_target_chargers as _merge_target_chargers,
+)
+from simulator import (
     _normalize_line_coords as _normalize_line_coords,
 )
 from simulator import (
     _project_layer_df as _project_layer_df,
 )
 from simulator import (
+    _read_sql_with_tract_fallback as _read_sql_with_tract_fallback,
+)
+from simulator import (
     _redact_api_error as _redact_api_error,
 )
 from simulator import (
-    _render_comparison_panel as _render_comparison_panel,
+    _resolve_dataset_isos as _resolve_dataset_isos,
+)
+from simulator import (
+    _run_with_db_reconnect as _run_with_db_reconnect,
 )
 from simulator import (
     _safe_float as _safe_float,
@@ -399,10 +413,10 @@ from simulator import (
     get_tract_eligibility_table as get_tract_eligibility_table,
 )
 from simulator import (
-    get_voltage_color as get_voltage_color,
+    get_voltage_width as get_voltage_width,
 )
 from simulator import (
-    get_voltage_width as get_voltage_width,
+    merge_simulator_target_chargers as merge_simulator_target_chargers,
 )
 from simulator import (
     normalize_text_field as normalize_text_field,
@@ -438,10 +452,19 @@ from spatial_validation import (
     _validate_geojson_coordinates as _validate_geojson_coordinates,
 )
 from spatial_validation import (
-    validate_custom_polygon as validate_custom_polygon,
+    validate_custom_polygon,
 )
 
 try:
+    from db_pool import (
+        create_connection_pool as create_connection_pool,
+    )
+    from db_pool import (
+        execute_regional_queries as execute_regional_queries,
+    )
+except ImportError:
+    create_connection_pool = None
+    execute_regional_queries = None
     from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
 except ImportError:
     DEFAULT_BASEMAP_STYLE = "Dark Matter"
@@ -451,6 +474,18 @@ try:
     import a11y_controls as _a11y_controls
 except ImportError:
     _a11y_controls = None
+
+try:
+    from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
+except ImportError:
+    DEFAULT_BASEMAP_STYLE = "Dark Matter"
+    inject_accessible_theme = None
+
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
