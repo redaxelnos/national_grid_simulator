@@ -594,6 +594,40 @@ def test_create_connection_pool_uses_bounded_threaded_pool():
         pool.closeall()
 
 
+def test_create_connection_pool_respects_custom_timeout_and_explicit_options():
+    created_conns: list[PoolFakeConnection] = []
+
+    def fake_connect(*args, **kwargs):
+        conn = PoolFakeConnection(len(created_conns) + 1, autocommit=False)
+        created_conns.append(conn)
+        return conn
+
+    with patch("psycopg2.connect", side_effect=fake_connect) as mock_connect:
+        custom_timeout_pool = db_pool.create_connection_pool(
+            "postgresql://user:pass@localhost/db",
+            statement_timeout_ms=5000,
+            connect_timeout=3,
+        )
+        mock_connect.assert_called_with(
+            dsn="postgresql://user:pass@localhost/db",
+            options="-c statement_timeout=5000",
+            connect_timeout=3,
+        )
+        custom_timeout_pool.closeall()
+
+        explicit_options_pool = db_pool.create_connection_pool(
+            "postgresql://user:pass@localhost/db",
+            options="-c statement_timeout=2500 -c application_name=sim",
+            connect_timeout=4,
+        )
+        mock_connect.assert_called_with(
+            dsn="postgresql://user:pass@localhost/db",
+            options="-c statement_timeout=2500 -c application_name=sim",
+            connect_timeout=4,
+        )
+        explicit_options_pool.closeall()
+
+
 def test_db_connection_checks_out_returns_and_closes_cursor():
     conn = PoolFakeConnection(1, autocommit=True)
     pool = FakePool([conn])
