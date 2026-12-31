@@ -279,36 +279,34 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
         return sample_chargers.copy()
 
     class _FakeCursor:
-        def __init__(self):
-            self.description = None
-            self._rows = []
+        def __init__(self) -> None:
+            self.description: list[tuple[str]] | None = None
+            self._rows: list[tuple] = []
 
-        def __enter__(self):
+        def __enter__(self) -> _FakeCursor:
             return self
 
-        def __exit__(self, exc_type, exc_val, exc_tb):
+        def __exit__(self, *args: object) -> bool:
             return False
 
-        def execute(self, query, params=None):
+        def execute(self, query: str, params=None) -> None:
             if "information_schema.columns" in query:
                 self.description = [("column_name",)]
                 self._rows = [("ev_network",), ("ev_dc_fast_num",)]
                 return
-            if "census_tracts_eligibility" in query:
-                raise RuntimeError('relation "census_tracts_eligibility" does not exist')
-            if "FROM fuel_stations" in query:
-                df = sample_candidates
-            elif "transmission_lines" in query:
+            if "FROM fuel_stations" not in query and "transmission_lines" in query:
                 self.description = [("voltage",), ("geom_json",)]
                 self._rows = []
                 return
-            else:
-                df = sample_chargers
-            self.description = [(col,) for col in df.columns]
-            self._rows = [tuple(row) for row in df.itertuples(index=False, name=None)]
+            df_res = _fake_read_sql(query, None, params=params)
+            self.description = [(col,) for col in df_res.columns]
+            self._rows = [tuple(row) for row in df_res.itertuples(index=False, name=None)]
 
-        def fetchall(self):
+        def fetchall(self) -> list[tuple]:
             return list(self._rows)
+
+        def close(self) -> None:
+            return None
 
     fake_conn = MagicMock()
     fake_conn.closed = 0

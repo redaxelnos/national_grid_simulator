@@ -173,6 +173,7 @@ from simulator import (
     MAX_TRANSMISSION_ROWS,
     PDK_STYLE_MAP,
     URL_WARNINGS_STATE_KEY,
+    _build_site_index_cached,
     _compute_suitability_scores_cached,
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
@@ -187,8 +188,8 @@ from simulator import (
     clear_focus_state,
     compute_zoom_for_bounds,
     fetch_custom_sites_dataset,
+    fetch_iso_full_dataset,
     fetch_real_time_grid_load,
-    fetch_regional_dataset,
     fetch_transmission_lines,
     format_load_display,
     get_voltage_color,
@@ -317,12 +318,6 @@ from simulator import (
     _get_secret_with_source as _get_secret_with_source,
 )
 from simulator import (
-    _is_conn_closed as _is_conn_closed,
-)
-from simulator import (
-    _is_connection_error as _is_connection_error,
-)
-from simulator import (
     _iso_loads_from_key as _iso_loads_from_key,
 )
 from simulator import (
@@ -362,6 +357,9 @@ from simulator import (
     cached_fetch_tract_geoid as cached_fetch_tract_geoid,
 )
 from simulator import (
+    create_connection_pool as create_connection_pool,
+)
+from simulator import (
     create_folium_map as create_folium_map,
 )
 from simulator import (
@@ -374,7 +372,7 @@ from simulator import (
     extract_transmission_paths as extract_transmission_paths,
 )
 from simulator import (
-    fetch_iso_full_dataset as fetch_iso_full_dataset,
+    fetch_regional_dataset as fetch_regional_dataset,
 )
 from simulator import (
     format_ports_display as format_ports_display,
@@ -471,8 +469,6 @@ if not logger.handlers:
     _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
-
-_ORIG_FETCH_ISO_FULL_DATASET = fetch_iso_full_dataset
 
 
 def _safe_inject_theme() -> None:
@@ -627,158 +623,33 @@ def render_app() -> None:
                         charger_cap=chg_cap,
                     )
                 )
-                df = cached_df
-                chargers_df = cached_chargers_df
-                truncated_layers.extend(site_trunc)
-                if sidebar_state.show_transmission:
-                    cached_trans_df, trans_trunc = fetch_transmission_lines(
-                        polygon_str, transmission_cap=trans_cap
-                    )
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(trans_trunc)
-                else:
-                    trans_df = pd.DataFrame()
-            elif fetch_iso_full_dataset is not _ORIG_FETCH_ISO_FULL_DATASET:
-                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                    fetch_iso_full_dataset(
-                        polygon_str,
-                        candidate_cap=cand_cap,
-                        charger_cap=chg_cap,
-                    )
-                )
-                df = cached_df
-                chargers_df = cached_chargers_df
-                truncated_layers.extend(site_trunc)
-                if sidebar_state.show_transmission:
-                    cached_trans_df, trans_trunc = fetch_transmission_lines(
-                        polygon_str, transmission_cap=trans_cap
-                    )
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(trans_trunc)
-                else:
-                    trans_df = pd.DataFrame()
             else:
-                loaded_with_trans: set[tuple[str, int, int, int]] = st.session_state.setdefault(
-                    "_loaded_regional_with_trans", set()
+                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
+                    fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
                 )
-                loaded_no_trans: set[tuple[str, int, int]] = st.session_state.setdefault(
-                    "_loaded_regional_no_trans", set()
-                )
-                trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
-                site_cache_key = (polygon_str, cand_cap, chg_cap)
+            df = cached_df
+            chargers_df = cached_chargers_df
+            truncated_layers.extend(site_trunc)
 
-                if sidebar_state.show_transmission:
-                    if (
-                        site_cache_key in loaded_no_trans
-                        and trans_cache_key not in loaded_with_trans
-                    ):
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=False,
+            if sidebar_state.show_transmission:
+                cached_trans_df, trans_trunc = fetch_transmission_lines(
+                    polygon_str, transmission_cap=trans_cap
+                )
+                if (
+                    not cached_trans_df.empty
+                    and "voltage" in cached_trans_df.columns
+                    and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
+                ):
+                    trans_df = cached_trans_df.assign(
+                        color=cached_trans_df["voltage"].apply(
+                            lambda v: get_voltage_color(v, sidebar_state.basemap_style)
                         )
-                        cached_trans_df, trans_trunc = fetch_transmission_lines(
-                            polygon_str, transmission_cap=trans_cap
-                        )
-                    else:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            cached_trans_df,
-                            tract_table_available,
-                            site_trunc,
-                            trans_trunc,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=True,
-                        )
-                        loaded_with_trans.add(trans_cache_key)
-                    df = cached_df
-                    chargers_df = cached_chargers_df
-                    if (
-                        not cached_trans_df.empty
-                        and "voltage" in cached_trans_df.columns
-                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
-                    ):
-                        trans_df = cached_trans_df.assign(
-                            color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
-                            )
-                        )
-                    else:
-                        trans_df = cached_trans_df
-                    truncated_layers.extend(site_trunc)
-                    truncated_layers.extend(trans_trunc)
+                    )
                 else:
-                    if trans_cache_key in loaded_with_trans:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=True,
-                        )
-                    else:
-                        (
-                            cached_df,
-                            cached_chargers_df,
-                            _,
-                            tract_table_available,
-                            site_trunc,
-                            _,
-                        ) = fetch_regional_dataset(
-                            polygon_str,
-                            candidate_cap=cand_cap,
-                            charger_cap=chg_cap,
-                            transmission_cap=trans_cap,
-                            show_transmission=False,
-                        )
-                        loaded_no_trans.add(site_cache_key)
-                    df = cached_df
-                    chargers_df = cached_chargers_df
-                    trans_df = pd.DataFrame()
-                    truncated_layers.extend(site_trunc)
+                    trans_df = cached_trans_df
+                truncated_layers.extend(trans_trunc)
+            else:
+                trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
@@ -800,8 +671,6 @@ def render_app() -> None:
                 st.error("Unable to load spatial grid data right now. Please try again later.")
             if st.button("🔄 Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
-                st.session_state.pop("_loaded_regional_with_trans", None)
-                st.session_state.pop("_loaded_regional_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
@@ -1219,6 +1088,14 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
     # ---------------------------------------------------------
+    site_index = _build_site_index_cached(
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        iso_loads_key,
+        ranked_df,
+        chargers_df,
+    )
     selected_site, site_type = parse_map_selection(map_selection)
     resolved_site, resolved_site_type = render_dossier_section(
         selected_site=selected_site,
@@ -1234,6 +1111,7 @@ def render_app() -> None:
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         comparison_basket=comparison_basket,
+        site_index=site_index,
         st_mod=st,
     )
 

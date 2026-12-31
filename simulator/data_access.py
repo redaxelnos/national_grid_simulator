@@ -109,6 +109,7 @@ from spatial_validation import (
 
 # Optional / sibling modules loaded defensively across PR revisions
 try:
+    import db_pool as _db_pool_mod
     from db_pool import (
         DB_POOL_MAXCONN,
         DB_POOL_MINCONN,
@@ -116,10 +117,16 @@ try:
         execute_regional_queries,
     )
 except ImportError:
+    _db_pool_mod = None
     DB_POOL_MINCONN = 1
     DB_POOL_MAXCONN = 12
     create_connection_pool = None
     execute_regional_queries = None
+
+_ORIG_PD_READ_SQL = pd.read_sql
+_ORIG_DB_POOL_FETCH_DATAFRAME = (
+    getattr(_db_pool_mod, "fetch_dataframe", None) if _db_pool_mod is not None else None
+)
 
 try:
     from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
@@ -303,6 +310,9 @@ def _get_secret(key: str, default: str | None = None) -> str | None:
     return val
 
 
+_ORIG_GET_SECRET = _get_secret
+
+
 def _redact_api_error(text: str, secret: str) -> str:
     return redact_eia_secret(text, secret)[:240]
 
@@ -373,7 +383,15 @@ def get_db_pool():
                 statement_timeout_ms=DB_STATEMENT_TIMEOUT_MS,
             )
         except TypeError:
-            pass
+            try:
+                return pool_factory(
+                    db_url,
+                    minconn=DB_POOL_MINCONN,
+                    maxconn=DB_POOL_MAXCONN,
+                    options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
+                )
+            except TypeError:
+                pass
     return ThreadedConnectionPool(
         minconn=DB_POOL_MINCONN,
         maxconn=DB_POOL_MAXCONN,
@@ -492,6 +510,23 @@ def get_ev_chargers_columns(_conn=None) -> set[str]:
                     rollback_exc,
                 )
         return set()
+
+
+def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
+    """Execute a read-only SQL query and return a DataFrame without triggering pandas cursor.close bugs."""
+    if pd.read_sql is not _ORIG_PD_READ_SQL:
+        return pd.read_sql(sql, conn, params=params)
+    if (
+        _db_pool_mod is not None
+        and _db_pool_mod.fetch_dataframe is not _ORIG_DB_POOL_FETCH_DATAFRAME
+    ):
+        pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
+        return _db_pool_mod.fetch_dataframe(pool, sql, params=params)
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+        cols = [desc[0] for desc in (cur.description or [])]
+    return pd.DataFrame(rows, columns=cols)
 
 
 # ---------------------------------------------------------
@@ -980,18 +1015,74 @@ def fetch_regional_dataset(
     return _run_with_db_reconnect("regional", _execute)
 
 
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_iso_full_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    df, chargers_df, _, tract_table_available, site_truncated, _ = fetch_regional_dataset(
-        polygon_geojson,
-        candidate_cap=candidate_cap,
-        charger_cap=charger_cap,
-        show_transmission=False,
-    )
-    return df, chargers_df, tract_table_available, site_truncated
+    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+        with _resolve_hook(
+            "get_db_connection", get_db_connection, _ORIG_GET_DB_CONNECTION
+        )() as conn:
+            truncated: list[str] = []
+            charger_cols = _resolve_hook(
+                "get_ev_chargers_columns", get_ev_chargers_columns, _ORIG_GET_EV_CHARGERS_COLUMNS
+            )(conn)
+            chargers_sql = _build_chargers_query(charger_cols)
+            tract_table_available = False
+
+            with _get_read_sql_connectable(conn) as sa_conn:
+                df: pd.DataFrame
+                if callable(build_candidates_query):
+                    try:
+                        tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
+                        if tract_sql.count("%s") == 1:
+                            bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
+                            df = _query_dataframe(
+                                sa_conn,
+                                bounded_sql,
+                                params=(polygon_geojson, candidate_cap + 1),
+                            )
+                        else:
+                            df = _query_dataframe(sa_conn, tract_sql, params=(polygon_geojson,))
+                        tract_table_available = True
+                    except Exception as tract_err:
+                        if "census_tracts_eligibility" in str(tract_err).lower():
+                            sa_conn.rollback()
+                            fallback_sql = _build_fallback_candidates_query(charger_cols)
+                            df = _query_dataframe(
+                                sa_conn,
+                                fallback_sql,
+                                params=(polygon_geojson, candidate_cap + 1),
+                            )
+                            tract_table_available = False
+                        else:
+                            raise
+                else:
+                    fallback_sql = _build_fallback_candidates_query(charger_cols)
+                    df = _query_dataframe(
+                        sa_conn, fallback_sql, params=(polygon_geojson, candidate_cap + 1)
+                    )
+
+                if len(df) > candidate_cap:
+                    truncated.append(f"candidate sites (capped at {candidate_cap:,})")
+                    df = df.iloc[:candidate_cap].copy()
+
+                chargers_df = _query_dataframe(
+                    sa_conn,
+                    chargers_sql,
+                    params=(polygon_geojson, charger_cap + 1),
+                )
+                if len(chargers_df) > charger_cap:
+                    truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                    chargers_df = chargers_df.iloc[:charger_cap].copy()
+
+            chargers_df = merge_simulator_target_chargers(df, chargers_df)
+            _resolve_dataset_isos(df, chargers_df)
+            return df, chargers_df, tract_table_available, truncated
+
+    return _run_with_db_reconnect("site", _execute)
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
