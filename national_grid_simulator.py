@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import sys
+import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import psycopg2
@@ -40,6 +44,7 @@ from grid_domain import (
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_SELECT_REGION,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    DEFAULT_EIA_BATCH_DEADLINE_SECONDS,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
     MODE_STRESS_INDEX,
@@ -48,6 +53,7 @@ from grid_domain import (
     format_distance,
     format_stress_index,
     get_iso_for_point,
+    get_last_good_iso_load,
     get_or_fetch_iso_load,
     resolve_site_iso,
 )
@@ -193,6 +199,9 @@ from simulator import (
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
     _enrich_candidate_sites_cached,
+    _extract_selected_table_rows,
+    _get_secret,
+    _render_comparison_panel,
     _resolve_dataset_isos_cached,
     build_share_query_params,
     build_viewport_deck_layers,
@@ -203,6 +212,7 @@ from simulator import (
     fetch_real_time_grid_load,
     fetch_transmission_lines,
     format_load_display,
+    get_voltage_color,
     hydrate_session_from_query_params,
     normalize_ranking_weights_key,
     parse_map_selection,
@@ -295,10 +305,16 @@ from simulator import (
     _build_comparison_card_html as _build_comparison_card_html,
 )
 from simulator import (
+    _build_fallback_candidates_query as _build_fallback_candidates_query,
+)
+from simulator import (
+    _charger_column_flags as _charger_column_flags,
+)
+from simulator import (
     _determine_location_zoom as _determine_location_zoom,
 )
 from simulator import (
-    _extract_selected_table_rows as _extract_selected_table_rows,
+    _fetch_capped_chargers as _fetch_capped_chargers,
 )
 from simulator import (
     _fetch_eia_cached as _fetch_eia_cached,
@@ -313,7 +329,7 @@ from simulator import (
     _get_eia_http_session as _get_eia_http_session,
 )
 from simulator import (
-    _get_secret as _get_secret,
+    _get_read_sql_connectable as _get_read_sql_connectable,
 )
 from simulator import (
     _get_secret_with_source as _get_secret_with_source,
@@ -325,16 +341,25 @@ from simulator import (
     _lookup_ranked_site as _lookup_ranked_site,
 )
 from simulator import (
+    _merge_target_chargers as _merge_target_chargers,
+)
+from simulator import (
     _normalize_line_coords as _normalize_line_coords,
 )
 from simulator import (
     _project_layer_df as _project_layer_df,
 )
 from simulator import (
+    _read_sql_with_tract_fallback as _read_sql_with_tract_fallback,
+)
+from simulator import (
     _redact_api_error as _redact_api_error,
 )
 from simulator import (
-    _render_comparison_panel as _render_comparison_panel,
+    _resolve_dataset_isos as _resolve_dataset_isos,
+)
+from simulator import (
+    _run_with_db_reconnect as _run_with_db_reconnect,
 )
 from simulator import (
     _safe_float as _safe_float,
@@ -388,10 +413,10 @@ from simulator import (
     get_tract_eligibility_table as get_tract_eligibility_table,
 )
 from simulator import (
-    get_voltage_color as get_voltage_color,
+    get_voltage_width as get_voltage_width,
 )
 from simulator import (
-    get_voltage_width as get_voltage_width,
+    merge_simulator_target_chargers as merge_simulator_target_chargers,
 )
 from simulator import (
     normalize_text_field as normalize_text_field,
@@ -427,8 +452,24 @@ from spatial_validation import (
     _validate_geojson_coordinates as _validate_geojson_coordinates,
 )
 from spatial_validation import (
-    validate_custom_polygon as validate_custom_polygon,
+    validate_custom_polygon,
 )
+
+try:
+    from db_pool import (
+        create_connection_pool as create_connection_pool,
+    )
+    from db_pool import (
+        execute_regional_queries as execute_regional_queries,
+    )
+except ImportError:
+    create_connection_pool = None
+    execute_regional_queries = None
+
+try:
+    import a11y_controls as _a11y_controls
+except ImportError:
+    _a11y_controls = None
 
 try:
     from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
@@ -436,10 +477,11 @@ except ImportError:
     DEFAULT_BASEMAP_STYLE = "Dark Matter"
     inject_accessible_theme = None
 
-try:
-    import a11y_controls as _a11y_controls
-except ImportError:
-    _a11y_controls = None
+warnings.filterwarnings(
+    "ignore",
+    message="pandas only supports SQLAlchemy connectable",
+    category=UserWarning,
+)
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
@@ -542,6 +584,7 @@ def render_app() -> None:
 
     # ---------------------------------------------------------
     # Primary Balancing Authority EIA-930 Status & Diagnostics
+    # (Started concurrently so PostGIS spatial queries never block on EIA-930)
     # ---------------------------------------------------------
     if selected_iso_info is not None:
         primary_iso_code = selected_iso_info["code"]
@@ -549,18 +592,75 @@ def render_app() -> None:
         centroid = active_polygon.centroid
         primary_iso_code, _ = resolve_site_iso(centroid.x, centroid.y)
 
-    primary_load, primary_is_live, primary_load_source = fetch_real_time_grid_load(primary_iso_code)
-    render_sidebar_telemetry_status(
-        primary_iso_code=primary_iso_code,
-        primary_load=primary_load,
-        primary_is_live=primary_is_live,
-        primary_load_source=primary_load_source,
-        st_mod=st,
+    primary_telemetry_start = time.monotonic()
+    primary_telemetry_executor = ThreadPoolExecutor(max_workers=1)
+    primary_telemetry_future = primary_telemetry_executor.submit(
+        fetch_real_time_grid_load, primary_iso_code
     )
-    if not primary_is_live and not _get_secret("EIA_API_KEY"):
-        st.warning(
-            "⚠️ Live EIA-930 telemetry is running in baseline fallback mode because `EIA_API_KEY` is not configured."
+    primary_telemetry_rendered = False
+
+    def _finalize_primary_telemetry() -> tuple[float, bool, str]:
+        nonlocal primary_telemetry_rendered
+        remaining = max(
+            0.0,
+            DEFAULT_EIA_BATCH_DEADLINE_SECONDS - (time.monotonic() - primary_telemetry_start),
         )
+        try:
+            load_val, is_live_val, source_val = primary_telemetry_future.result(timeout=remaining)
+        except concurrent.futures.TimeoutError:
+            primary_telemetry_future.cancel()
+            cached_good = get_last_good_iso_load(primary_iso_code)
+            if cached_good is not None:
+                stale_pct, stale_source = cached_good
+                load_val = float(stale_pct)
+                is_live_val = True
+                source_val = (
+                    f"Stale cache · {stale_source} "
+                    f"(retry failed: EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
+                )
+            else:
+                load_val = BASELINE_REGION_LOAD_PCT
+                is_live_val = False
+                source_val = (
+                    f"Baseline Fallback ({primary_iso_code}, "
+                    f"EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
+                )
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+            logger.warning(
+                "Primary EIA-930 telemetry failed for %s (%s); using fallback",
+                primary_iso_code,
+                type(exc).__name__,
+            )
+            cached_good = get_last_good_iso_load(primary_iso_code)
+            if cached_good is not None:
+                stale_pct, stale_source = cached_good
+                load_val = float(stale_pct)
+                is_live_val = True
+                source_val = (
+                    f"Stale cache · {stale_source} "
+                    f"(retry failed: worker error ({type(exc).__name__}))"
+                )
+            else:
+                load_val = BASELINE_REGION_LOAD_PCT
+                is_live_val = False
+                source_val = f"Baseline Fallback ({primary_iso_code}, EIA-930 offline)"
+        finally:
+            primary_telemetry_executor.shutdown(wait=False, cancel_futures=True)
+
+        if not primary_telemetry_rendered:
+            primary_telemetry_rendered = True
+            render_sidebar_telemetry_status(
+                primary_iso_code=primary_iso_code,
+                primary_load=load_val,
+                primary_is_live=is_live_val,
+                primary_load_source=source_val,
+                st_mod=st,
+            )
+            if not is_live_val and not _get_secret("EIA_API_KEY"):
+                st.warning(
+                    "⚠️ Live EIA-930 telemetry is running in baseline fallback mode because `EIA_API_KEY` is not configured."
+                )
+        return load_val, is_live_val, source_val
 
     # ---------------------------------------------------------
     # PostGIS Spatial Queries (Full ISO Store)
@@ -573,6 +673,7 @@ def render_app() -> None:
         )
         validated_active, active_validation_error = validate_custom_polygon(active_geojson)
         if active_validation_error or validated_active is None:
+            _finalize_primary_telemetry()
             st.warning(
                 f"⚠️ Invalid custom boundary: {active_validation_error or 'Boundary validation failed.'}"
             )
@@ -629,6 +730,7 @@ def render_app() -> None:
             else:
                 trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
+            _finalize_primary_telemetry()
             alert_live.announce("Database connection pool is currently exhausted.")
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
             if st.button("🔄 Retry Connection", key="retry_db_connection"):
@@ -640,6 +742,7 @@ def render_app() -> None:
                 st.rerun()
             st.stop()
         except (psycopg2.Error, SQLAlchemyError, OSError, RuntimeError) as exc:
+            _finalize_primary_telemetry()
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 alert_live.announce("DATABASE_URL secret is not configured.")
                 st.warning(
@@ -657,6 +760,8 @@ def render_app() -> None:
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
+
+    _finalize_primary_telemetry()
 
     if custom_validation_result is not None and custom_validation_result.skipped_count > 0:
         st.warning(
