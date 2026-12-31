@@ -11,6 +11,21 @@ import pydeck as pdk
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from a11y_controls import (
+    focus_map_on as focus_map_on,
+)
+from a11y_controls import (
+    render_coordinate_boundary_form as render_coordinate_boundary_form,
+)
+from a11y_controls import (
+    render_map_navigation_controls as render_map_navigation_controls,
+)
+from a11y_controls import (
+    render_synced_selectbox as render_synced_selectbox,
+)
+from a11y_controls import (
+    sync_selection_from_map as sync_selection_from_map,
+)
 from a11y_helpers import (
     flush_live_announcement,
     inject_a11y_styles,
@@ -481,8 +496,6 @@ def render_app() -> None:
     custom_points_json = sidebar_state.custom_points_json
     custom_validation_result = sidebar_state.custom_validation_result
     custom_upload_filename = sidebar_state.custom_upload_filename
-    show_transmission = sidebar_state.show_transmission
-    basemap_style = sidebar_state.basemap_style
 
     # ---------------------------------------------------------
     # Interactive Folium Map (Custom Drawing Mode)
@@ -596,18 +609,18 @@ def render_app() -> None:
             chargers_df = cached_chargers_df
             truncated_layers.extend(site_trunc)
 
-            if show_transmission:
+            if sidebar_state.show_transmission:
                 cached_trans_df, trans_trunc = fetch_transmission_lines(
                     polygon_str, transmission_cap=trans_cap
                 )
                 if (
                     not cached_trans_df.empty
                     and "voltage" in cached_trans_df.columns
-                    and basemap_style != DEFAULT_BASEMAP_STYLE
+                    and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
                 ):
                     trans_df = cached_trans_df.assign(
                         color=cached_trans_df["voltage"].apply(
-                            lambda v: get_voltage_color(v, basemap_style)
+                            lambda v: get_voltage_color(v, sidebar_state.basemap_style)
                         )
                     )
                 else:
@@ -701,6 +714,7 @@ def render_app() -> None:
         sidebar_state.j40_filter,
         tract_table_available,
         iso_loads_key,
+        sidebar_state.basemap_style,
     )
 
     df, _iso_loads, metric_label, metric_val, tract_warnings = _enrich_candidate_sites_cached(
@@ -712,6 +726,7 @@ def render_app() -> None:
         tract_table_available,
         iso_loads_key,
         df,
+        basemap_style=sidebar_state.basemap_style,
     )
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
@@ -738,6 +753,7 @@ def render_app() -> None:
         chg_cap,
         iso_loads_key,
         chargers_df,
+        basemap_style=sidebar_state.basemap_style,
     )
 
     resolve_pending_url_selections(st.session_state, ranked_df, chargers_df)
@@ -868,6 +884,7 @@ def render_app() -> None:
         force_arcs=sidebar_state.force_arcs,
         focus_point=focus_point,
         pinned_sites=comparison_basket,
+        basemap_style=sidebar_state.basemap_style,
     )
 
     guard_bits: list[str] = []
@@ -932,6 +949,7 @@ def render_app() -> None:
             show_chargers=show_chargers,
             show_transmission=sidebar_state.show_transmission,
             render_mode=effective_render_mode,
+            basemap_style=sidebar_state.basemap_style,
             pinned_count=len(comparison_basket),
         ),
         unsafe_allow_html=True,
