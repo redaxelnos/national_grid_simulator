@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import html
 import math
 import sys
 from pathlib import Path
@@ -178,7 +179,7 @@ st.session_state["verify_calls"] = calls
     assert "Justice40 DAC Status: Yes (CEJST v1.0 DAC)" in all_md
     assert "IRS Section 30C Status: Yes (Eligible 30C Tract)" in all_md
     assert "Local Grid Oversight" in all_md
-    assert "Dynamic CAPEX & Payback Calculator" in all_md
+    assert "Dynamic CAPEX & Payback Calculator" in html.unescape(all_md)
     assert "Section 30C Credit (Planning Estimate):" in all_md
     assert "Arc target sanity check:" not in all_captions
     assert "Arc target sanity check:" not in all_md
@@ -278,10 +279,42 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
             return sample_candidates.copy()
         return sample_chargers.copy()
 
+    class _FakeCursor:
+        def __init__(self):
+            self.description = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, query, params=None):
+            if "information_schema.columns" in query:
+                self.description = [("column_name",)]
+                self._rows = [("ev_network",), ("ev_dc_fast_num",)]
+            elif "census_tracts_eligibility" in query:
+                raise RuntimeError('relation "census_tracts_eligibility" does not exist')
+            elif "FROM fuel_stations" in query:
+                self.description = [(col,) for col in sample_candidates.columns]
+                self._rows = [tuple(row) for row in sample_candidates.itertuples(index=False)]
+            elif "FROM ev_chargers" in query:
+                self.description = [(col,) for col in sample_chargers.columns]
+                self._rows = [tuple(row) for row in sample_chargers.itertuples(index=False)]
+            else:
+                self.description = [("voltage",), ("geojson",)]
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            return None
+
     fake_conn = MagicMock()
-    fake_cursor = MagicMock()
-    fake_cursor.fetchall.return_value = [("ev_network",), ("ev_dc_fast_num",)]
-    fake_conn.cursor.return_value = fake_cursor
+    fake_conn.closed = 0
+    fake_conn.cursor.side_effect = lambda: _FakeCursor()
 
     st.cache_data.clear()
     st.cache_resource.clear()
@@ -334,7 +367,7 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
         assert "06019001407" in all_md
         assert "Yes (CEJST v1.0 DAC)" in all_md
         assert "Yes (Eligible 30C Tract)" in all_md
-        assert "Dynamic CAPEX & Payback Calculator" in all_md
+        assert "Dynamic CAPEX & Payback Calculator" in html.unescape(all_md)
         assert "Arc target sanity check:" not in all_captions
 
         # Now select active hub via synced keyboard selector

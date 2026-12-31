@@ -352,7 +352,7 @@ def test_render_app_wires_ranked_df_reset_button_and_dynamic_legend():
         and node.func.attr == "button"
         and node.args
         and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == "🌐 Reset ISO View"
+        and node.args[0].value == "Reset ISO View"
     ]
     assert reset_button_lines
     selected_site_line = (

@@ -665,6 +665,18 @@ def _run_render_app_with_mocks(
     )
     monkeypatch.setattr(
         ngs,
+        "fetch_regional_dataset",
+        lambda polygon_str, candidate_cap=ngs.MAX_CANDIDATE_ROWS, charger_cap=ngs.MAX_CHARGER_ROWS, transmission_cap=ngs.MAX_TRANSMISSION_ROWS, show_transmission=True, simplify_tolerance=ngs.DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE: (
+            enriched_candidates,
+            chargers_df,
+            pd.DataFrame(),
+            True,
+            [],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        ngs,
         "fetch_transmission_lines",
         lambda polygon_str, transmission_cap: (pd.DataFrame(), []),
     )
@@ -714,14 +726,14 @@ def test_render_app_defers_shortlist_exports_until_clicked(monkeypatch: pytest.M
     csv_btn = fake_st.download_buttons["national_download_csv"]
     geo_btn = fake_st.download_buttons["national_download_geojson"]
 
-    assert csv_btn["label"] == "⬇️ Export Ranked CSV"
+    assert csv_btn["label"] == "Export Ranked CSV"
     assert csv_btn["mime"] == "text/csv"
     assert csv_btn["on_click"] == "ignore"
     assert csv_btn["disabled"] is False
     assert csv_btn["width"] == "stretch"
     assert callable(csv_btn["data"])
 
-    assert geo_btn["label"] == "🗺️ Export GeoJSON"
+    assert geo_btn["label"] == "Export GeoJSON"
     assert geo_btn["mime"] == "application/geo+json"
     assert geo_btn["on_click"] == "ignore"
     assert geo_btn["disabled"] is False
