@@ -40,18 +40,15 @@ def create_connection_pool(
     minconn: int = DB_POOL_MINCONN,
     maxconn: int = DB_POOL_MAXCONN,
     statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
+    **connect_kwargs: Any,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
+    connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
     return AutocommitThreadedConnectionPool(
         minconn=minconn,
         maxconn=maxconn,
         dsn=dsn,
-        options=f"-c statement_timeout={statement_timeout_ms}",
-    **connect_kwargs,
-) -> ThreadedConnectionPool:
-    """Create a bounded psycopg2 ThreadedConnectionPool with autocommit enabled."""
-    return AutocommitThreadedConnectionPool(
-        minconn=minconn, maxconn=maxconn, dsn=dsn, **connect_kwargs
+        **connect_kwargs,
     )
 
 
