@@ -7,28 +7,16 @@ import logging
 import sys
 import time
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, TypeVar
-from urllib.parse import urlparse
 
 import pandas as pd
 import psycopg2
 import pydeck as pdk
 import streamlit as st
-from folium.plugins import Draw
 from psycopg2.pool import ThreadedConnectionPool
-from shapely.geometry import box
-from streamlit_folium import st_folium
-
-from a11y_controls import (
-    focus_map_on,
-    render_coordinate_boundary_form,
-    render_map_navigation_controls,
-    render_synced_selectbox,
-    sync_selection_from_map,
-)
 
 from a11y_helpers import (
     flush_live_announcement,
@@ -198,10 +186,7 @@ from simulator import (
     canonicalize_polygon_geojson,
     clear_focus_state,
     compute_zoom_for_bounds,
-    fetch_custom_sites_dataset,
-    fetch_iso_full_dataset,
     fetch_real_time_grid_load,
-    fetch_transmission_lines,
     format_load_display,
     normalize_ranking_weights_key,
     parse_map_selection,
@@ -210,7 +195,6 @@ from simulator import (
     render_dossier_section,
     render_sidebar,
     render_sidebar_telemetry_status,
-    reset_db_connection,
     resolve_effective_render_mode,
     snapshot_iso_loads_key,
     sync_focus_state_for_scope,
@@ -324,12 +308,6 @@ from simulator import (
     _get_secret_with_source as _get_secret_with_source,
 )
 from simulator import (
-    _is_conn_closed as _is_conn_closed,
-)
-from simulator import (
-    _is_connection_error as _is_connection_error,
-)
-from simulator import (
     _iso_loads_from_key as _iso_loads_from_key,
 )
 from simulator import (
@@ -376,18 +354,6 @@ from simulator import (
 )
 from simulator import (
     geocode_location as geocode_location,
-)
-from simulator import (
-    get_db_connection as get_db_connection,
-)
-from simulator import (
-    get_db_pool as get_db_pool,
-)
-from simulator import (
-    get_ev_chargers_columns as get_ev_chargers_columns,
-)
-from simulator import (
-    get_sqlalchemy_engine as get_sqlalchemy_engine,
 )
 from simulator import (
     get_tract_eligibility_table as get_tract_eligibility_table,
@@ -467,13 +433,8 @@ except ImportError:
 try:
     from tract_lookup import (
         TractLookupError,
-        fetch_tract_geoid,
         format_30c_status,
         format_j40_status,
-        is_lookup_disabled_by_env,
-        load_eligibility_table,
-        make_unverified_result,
-        resolve_tract_from_geoid,
     )
 
     HAS_TRACT_LOOKUP = True
@@ -495,12 +456,12 @@ except ImportError:
             "critical_rgba": [255, 107, 158, 255],
             "moderate_rgba": [245, 166, 35, 245],
             "prime_rgba": [86, 180, 233, 235],
-            "hub_rgba": list(HUB_CORE_RGBA),
-            "hub_halo_rgba": list(HUB_HALO_RGBA),
+            "hub_rgba": [86, 227, 159, 255],
+            "hub_halo_rgba": [86, 227, 159, 180],
             "arc_critical_rgba": [255, 107, 158, 210],
             "arc_moderate_rgba": [245, 166, 35, 205],
             "arc_prime_rgba": [86, 180, 233, 200],
-            "arc_target_rgba": list(ARC_TARGET_RGBA),
+            "arc_target_rgba": [86, 227, 159, 210],
             "voltage_high_rgba": [255, 107, 158, 240],
             "voltage_mid_rgba": [245, 166, 35, 235],
             "voltage_low_rgba": [86, 180, 233, 230],
@@ -527,126 +488,6 @@ logger.setLevel(logging.INFO)
 # ---------------------------------------------------------
 # Constants & Planning Defaults
 # ---------------------------------------------------------
-TRACT_METADATA = load_tract_metadata()
-DATASET_VINTAGE = TRACT_METADATA.get("dataset_vintage", DEFAULT_VINTAGE)
-
-DB_STATEMENT_TIMEOUT_MS = 15000
-MAX_CANDIDATE_ROWS = 5000
-MAX_CHARGER_ROWS = 5000
-MAX_TRANSMISSION_ROWS = 2500
-DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE = 0.001
-DEFAULT_TRANSMISSION_COORD_PRECISION = 5
-FULL_ISO_CANDIDATE_CAP = 50000
-FULL_ISO_CHARGER_CAP = 50000
-FULL_ISO_TRANSMISSION_CAP = 25000
-MAX_HALO_CHARGERS = 1500
-MAX_SAFE_ARCS = 12000
-MAX_FORCED_ARCS = 5000
-DEFAULT_TOP_N_ARCS = 1000
-MAX_ARC_SPAN_MILES = 150.0
-LOD_CANDIDATE_RENDER_CAP = 4500
-LOD_CHARGER_RENDER_CAP = 4500
-LOD_TRANSMISSION_RENDER_CAP = 2500
-SPATIAL_CACHE_TTL = 3600
-SPATIAL_CACHE_MAX_ENTRIES = 32
-ENRICHMENT_CACHE_TTL = 1800
-ENRICHMENT_CACHE_MAX_ENTRIES = 64
-RANKING_CACHE_TTL = 1800
-RANKING_CACHE_MAX_ENTRIES = 128
-
-CANDIDATE_LAYER_COLUMNS: tuple[str, ...] = (
-    "source_lon",
-    "source_lat",
-    "pillar_color",
-    "elevation",
-    "site_title",
-    "status",
-    "dist_miles_str",
-    "trans_dist_miles_str",
-    "stress_display",
-    "site_iso_name",
-    "site_iso_code",
-    "site_load_display",
-    "target_lat",
-    "target_lon",
-    "nearest_charger",
-    "dist_miles",
-)
-CANDIDATE_SCATTER_REQUIRED_COLUMNS: tuple[str, ...] = (
-    "source_lon",
-    "source_lat",
-    "pillar_color",
-)
-CANDIDATE_COLUMN_REQUIRED_COLUMNS: tuple[str, ...] = (
-    "source_lon",
-    "source_lat",
-    "pillar_color",
-    "elevation",
-)
-CHARGER_CORE_LAYER_COLUMNS: tuple[str, ...] = (
-    "lon",
-    "lat",
-    "color_core",
-    "site_title",
-    "status",
-    "dist_miles_str",
-    "trans_dist_miles_str",
-    "stress_display",
-    "site_iso_name",
-    "site_iso_code",
-    "site_load_display",
-    "dist_miles",
-)
-CHARGER_CORE_REQUIRED_COLUMNS: tuple[str, ...] = (
-    "lon",
-    "lat",
-    "color_core",
-)
-CHARGER_HALO_LAYER_COLUMNS: tuple[str, ...] = (
-    "lon",
-    "lat",
-    "color_halo",
-)
-ARC_LAYER_COLUMNS: tuple[str, ...] = (
-    "source_lon",
-    "source_lat",
-    "target_lon",
-    "target_lat",
-    "arc_color",
-    "arc_target_color",
-    "arc_width",
-    "arc_height",
-)
-TRANSMISSION_LAYER_COLUMNS: tuple[str, ...] = (
-    "path",
-    "color",
-    "width",
-)
-
-RENDER_MODES = [
-    "Bucketed LOD Columns (Fastest)",
-    "Uncapped Scatter / Columns (All Points)",
-    "HexagonLayer (All Points)",
-    "HeatmapLayer (All Points)",
-]
-
-DEFAULT_MAP_CENTER = [39.8283, -98.5795]
-DEFAULT_MAP_ZOOM = 4
-
-STYLE_MAP = {
-    "Positron": "positron",
-    "Voyager": "voyager",
-    "Dark Matter": "darkmatter",
-}
-
-PDK_STYLE_MAP: dict[str, str] = {
-    "Positron": "light",
-    "Voyager": "road",
-    "Dark Matter": "dark",
-}
-
-NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
-NOMINATIM_HEADERS = {"User-Agent": "NationalEVGridSimulator/1.0"}
 STREET_ADDRESS_TYPES = {
     "house",
     "building",
@@ -672,6 +513,127 @@ STREET_ADDRESS_CLASSES = {
     "tourism",
     "leisure",
 }
+
+
+# ---------------------------------------------------------
+# Database Connection Pool
+# ---------------------------------------------------------
+@st.cache_resource
+def get_db_pool():
+    db_url = _get_secret("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("MISSING_DATABASE_URL")
+    if callable(create_connection_pool):
+        try:
+            return create_connection_pool(
+                db_url,
+                minconn=DB_POOL_MINCONN,
+                maxconn=DB_POOL_MAXCONN,
+                statement_timeout_ms=DB_STATEMENT_TIMEOUT_MS,
+            )
+        except TypeError:
+            pass
+    return ThreadedConnectionPool(
+        minconn=DB_POOL_MINCONN,
+        maxconn=DB_POOL_MAXCONN,
+        dsn=db_url,
+        options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
+    )
+
+
+def _is_connection_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _is_conn_closed(conn: Any) -> bool:
+    closed = getattr(conn, "closed", 0)
+    if isinstance(closed, (int, bool)):
+        return bool(closed)
+    return False
+
+
+@contextmanager
+def get_db_connection():
+    db_pool = get_db_pool()
+    conn = None
+    is_broken = False
+    try:
+        for _ in range(DB_POOL_MAXCONN):
+            candidate = db_pool.getconn()
+            if not _is_conn_closed(candidate):
+                conn = candidate
+                break
+            db_pool.putconn(candidate, close=True)
+        if conn is None:
+            raise psycopg2.InterfaceError(
+                "Unable to acquire an open database connection from pool."
+            )
+        yield conn
+    except Exception as exc:
+        if _is_connection_error(exc) or (conn is not None and _is_conn_closed(conn)):
+            is_broken = True
+        elif conn is not None:
+            try:
+                conn.rollback()
+            except psycopg2.Error:
+                is_broken = True
+        raise
+    finally:
+        if conn is not None:
+            if _is_conn_closed(conn):
+                is_broken = True
+            try:
+                db_pool.putconn(conn, close=is_broken)
+            except (psycopg2.Error, psycopg2.pool.PoolError):
+                try:
+                    db_pool.putconn(conn, close=True)
+                except (psycopg2.Error, psycopg2.pool.PoolError) as close_exc:
+                    logger.debug("Ignoring pool close error: %s", close_exc)
+
+
+def reset_db_connection() -> None:
+    if hasattr(get_db_pool, "clear"):
+        get_db_pool.clear()
+    if hasattr(get_ev_chargers_columns, "clear"):
+        get_ev_chargers_columns.clear()
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, show_spinner=False)
+def get_ev_chargers_columns(_conn=None) -> set[str]:
+    query = """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'ev_chargers'
+          AND table_schema = ANY(current_schemas(false));
+    """
+    try:
+        if _conn is not None:
+            with _conn.cursor() as cur:
+                cur.execute(query)
+                return {row[0] for row in cur.fetchall()}
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                return {row[0] for row in cur.fetchall()}
+    except (psycopg2.OperationalError, psycopg2.InterfaceError):
+        raise
+    except (psycopg2.Error, OSError, RuntimeError):
+        if _conn is not None:
+            try:
+                _conn.rollback()
+            except (psycopg2.Error, OSError) as rollback_exc:
+                logger.debug(
+                    "Ignoring rollback error after ev_chargers schema lookup failure: %s",
+                    rollback_exc,
+                )
+        return set()
 
 
 def merge_simulator_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
@@ -841,6 +803,109 @@ def fetch_regional_dataset(
         return df, chargers_df, trans_df, tract_table_available, site_truncated, trans_truncated
 
     return _run_with_db_reconnect("regional", _execute)
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_iso_full_dataset(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    df, chargers_df, _, tract_table_available, site_truncated, _ = fetch_regional_dataset(
+        polygon_geojson,
+        candidate_cap=candidate_cap,
+        charger_cap=charger_cap,
+        show_transmission=False,
+    )
+    return df, chargers_df, tract_table_available, site_truncated
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_custom_sites_dataset(
+    points_json: str,
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
+    charger_cap: int = MAX_CHARGER_ROWS,
+) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
+    safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+
+    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+        if not callable(build_custom_sites_query):
+            raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
+        if not callable(execute_regional_queries):
+            raise RuntimeError("db_pool.execute_regional_queries is unavailable")
+
+        pool = get_db_pool()
+        charger_cols = get_ev_chargers_columns()
+        chargers_sql = _build_chargers_query(charger_cols)
+        custom_sql = build_custom_sites_query(
+            include_tracts=True,
+            charger_columns=charger_cols,
+        )
+        fallback_sql = build_custom_sites_query(
+            include_tracts=False,
+            charger_columns=charger_cols,
+        )
+        custom_params = (points_json, safe_candidate_cap)
+        truncated: list[str] = []
+        query_metadata: dict[str, Any] = {}
+
+        def _merge_chargers(
+            raw_df: pd.DataFrame,
+            raw_chargers_df: pd.DataFrame,
+            _truncated: list[str] = truncated,
+        ) -> pd.DataFrame:
+            if len(raw_chargers_df) > charger_cap:
+                _truncated.append(f"EV chargers (capped at {charger_cap:,})")
+                bounded_chargers = raw_chargers_df.iloc[:charger_cap].copy()
+            else:
+                bounded_chargers = raw_chargers_df
+            return merge_simulator_target_chargers(raw_df, bounded_chargers)
+
+        df, chargers_df, _ = execute_regional_queries(
+            pool=pool,
+            candidates_query=custom_sql,
+            chargers_query=chargers_sql,
+            transmission_query=TRANSMISSION_QUERY,
+            polygon_str=polygon_geojson,
+            show_transmission=False,
+            candidates_params=custom_params,
+            chargers_params=(polygon_geojson, charger_cap + 1),
+            fallback_candidates_query=fallback_sql,
+            fallback_candidates_params=custom_params,
+            charger_merger=_merge_chargers,
+            query_metadata=query_metadata,
+        )
+        tract_table_available = bool(query_metadata.get("tract_table_available", True))
+        return df, chargers_df, tract_table_available, truncated
+
+    return _run_with_db_reconnect("custom-site", _execute)
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_transmission_lines(
+    polygon_geojson: str,
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+    simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+) -> tuple[pd.DataFrame, list[str]]:
+    tolerance = max(0.0, float(simplify_tolerance))
+
+    def _execute() -> tuple[pd.DataFrame, list[str]]:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    TRANSMISSION_QUERY,
+                    (polygon_geojson, tolerance, transmission_cap + 1),
+                )
+                rows = cur.fetchall()
+        truncated: list[str] = []
+        if len(rows) > transmission_cap:
+            truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+            rows = rows[:transmission_cap]
+        return extract_transmission_paths(rows), truncated
+
+    return _run_with_db_reconnect("transmission", _execute)
 
 
 try:
@@ -1182,18 +1247,6 @@ def render_app() -> None:
                     chargers_df = cached_chargers_df
                     trans_df = pd.DataFrame()
                     truncated_layers.extend(site_trunc)
-            df = cached_df
-            chargers_df = cached_chargers_df
-            truncated_layers.extend(site_trunc)
-
-            if sidebar_state.show_transmission:
-                cached_trans_df, trans_trunc = fetch_transmission_lines(
-                    polygon_str, transmission_cap=trans_cap
-                )
-                trans_df = cached_trans_df
-                truncated_layers.extend(trans_trunc)
-            else:
-                trans_df = pd.DataFrame()
         except psycopg2.pool.PoolError:
             _finalize_primary_telemetry()
             alert_live.announce("Database connection pool is currently exhausted.")
@@ -1224,7 +1277,7 @@ def render_app() -> None:
                 st.rerun()
             st.stop()
 
-    primary_load, primary_is_live, primary_load_source = _finalize_primary_telemetry()
+    _finalize_primary_telemetry()
 
     if custom_validation_result is not None and custom_validation_result.skipped_count > 0:
         st.warning(

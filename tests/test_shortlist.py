@@ -665,6 +665,18 @@ def _run_render_app_with_mocks(
     )
     monkeypatch.setattr(
         ngs,
+        "fetch_regional_dataset",
+        lambda *args, **kwargs: (
+            enriched_candidates,
+            chargers_df,
+            pd.DataFrame(),
+            True,
+            [],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        ngs,
         "fetch_transmission_lines",
         lambda polygon_str, transmission_cap: (pd.DataFrame(), []),
     )

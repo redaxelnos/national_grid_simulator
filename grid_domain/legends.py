@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ev_grid_shared import legends as _impl
+
 PILLAR_CRITICAL_RGBA = [255, 107, 158, 255]
 PILLAR_MODERATE_RGBA = [245, 166, 35, 245]
 PILLAR_PRIME_RGBA = [86, 180, 233, 235]
@@ -21,7 +23,6 @@ HUB_HALO_RGBA = [86, 227, 159, 180]
 VOLTAGE_HIGH_RGBA = [255, 107, 158, 195]
 VOLTAGE_MID_RGBA = [245, 166, 35, 185]
 VOLTAGE_LOW_RGBA = [86, 180, 233, 175]
-from ev_grid_shared import legends as _impl
 
 
 def get_voltage_color(voltage_kv: float, basemap_style: str = "Dark Matter") -> list[int]:
