@@ -28,15 +28,25 @@ from simulator import data_access, sidebar
 
 @pytest.fixture(autouse=True)
 def _reset_eia_manager():
+    prior = data_access.get_eia_telemetry_manager()
+    prior.wait_for_idle(timeout=2.0)
+    prior.shutdown(wait=True, timeout=2.0)
     st.cache_resource.clear()
     st.cache_data.clear()
+    pre_existing = {
+        t.ident for t in threading.enumerate() if t.name.startswith("eia-telemetry-worker-")
+    }
     yield
     manager = data_access.get_eia_telemetry_manager()
     manager.wait_for_idle(timeout=2.0)
     manager.shutdown(wait=True, timeout=2.0)
     st.cache_resource.clear()
     st.cache_data.clear()
-    leaked = [t for t in threading.enumerate() if t.name.startswith("eia-telemetry-worker-")]
+    leaked = [
+        t
+        for t in threading.enumerate()
+        if t.name.startswith("eia-telemetry-worker-") and t.ident not in pre_existing
+    ]
     assert leaked == [], f"Leaked background EIA threads after teardown: {leaked}"
 
 

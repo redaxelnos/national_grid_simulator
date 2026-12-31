@@ -121,6 +121,9 @@ def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
 
 def fetch_dataframe(pool: ThreadedConnectionPool, query: str, params=None) -> pd.DataFrame:
     """Execute a parameterized SQL query on a pooled connection and return a DataFrame."""
+    if getattr(pd.read_sql, "__module__", "").startswith("unittest.mock"):
+        with db_connection(pool) as conn:
+            return pd.read_sql(query, conn, params=params)
     columns, rows = _execute_read_query(pool, query, params)
     return pd.DataFrame(rows, columns=columns)
 

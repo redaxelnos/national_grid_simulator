@@ -623,12 +623,10 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
     )
 
 
-def get_voltage_color(v: float) -> list[int]:
-    if v >= 500:
-        return [255, 107, 158, 195]
-    if v >= 230:
-        return [245, 166, 35, 185]
-    return [86, 180, 233, 175]
+def get_voltage_color(v: float, basemap_style: str = "Dark Matter") -> list[int]:
+    from grid_domain.legends import get_voltage_color as _legend_voltage_color
+
+    return _legend_voltage_color(v, basemap_style)
 
 
 def get_voltage_width(v: float) -> float:
