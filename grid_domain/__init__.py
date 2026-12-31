@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from grid_domain import capex, copy, dossier, iso, legends, metrics, payback
+from grid_domain import capex, copy, dossier, html_briefs, iso, legends, metrics, payback
 
-_SUBMODULES = (capex, copy, dossier, iso, legends, metrics, payback)
+_SUBMODULES = (capex, copy, dossier, html_briefs, iso, legends, metrics, payback)
 
 
 def __getattr__(name: str) -> Any:

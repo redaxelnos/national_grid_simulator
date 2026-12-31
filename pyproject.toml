@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "National grid simulator Streamlit application"
 requires-python = ">=3.11"
 dependencies = [
-    "ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@dd44e2465458a6f2daab8f7e2fcfe2443e3478ba#subdirectory=packages/ev-grid-shared",
     "ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared",
     "folium",
     "numpy",
@@ -16,6 +15,13 @@ dependencies = [
     "sqlalchemy",
     "streamlit",
     "streamlit-folium",
+]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"
+markers = [
+    "live: tests that call live external network APIs (Census, TIGERweb, etc.)",
+    "postgis: tests that require a live PostGIS database server",
 ]
 [tool.ruff]
 target-version = "py311"

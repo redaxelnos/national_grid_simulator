@@ -16,6 +16,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import national_grid_simulator as ngs
+import simulator.sidebar as sb
 from custom_sites import (
     AUTO_GENERATE_SITE_NAME,
     CONUS_BOUNDS,
@@ -30,7 +31,7 @@ from custom_sites import (
     serialize_custom_points_payload,
     validate_custom_sites,
 )
-from grid_domain import CONTROL_UPLOAD_CUSTOM_SITES
+from grid_domain import CONTROL_SELECT_REGION, CONTROL_UPLOAD_CUSTOM_SITES
 from shortlist_utils import (
     DEFAULT_WEIGHTS,
     compute_suitability_scores,
@@ -865,3 +866,294 @@ def test_fetch_iso_and_custom_datasets_reconnect_retries() -> None:
         ngs.fetch_iso_full_dataset(poly_json)
 
     assert mock_reset_fail.call_count == 2
+
+
+# ---------------------------------------------------------
+# 6. Session-State Upload Pipeline Caching & Deferred Issues CSV
+# ---------------------------------------------------------
+class _NullCtx:
+    def __enter__(self) -> _NullCtx:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+class _FakeSidebarStreamlit:
+    """Minimal Streamlit stub for exercising simulator.sidebar.render_sidebar()."""
+
+    def __init__(
+        self,
+        *,
+        input_mode: str = CONTROL_UPLOAD_CUSTOM_SITES,
+        uploaded_file: object | None = None,
+        session_state: dict[str, object] | None = None,
+        selectbox_overrides: dict[str, object] | None = None,
+    ) -> None:
+        self.session_state: dict[str, object] = {} if session_state is None else session_state
+        self.input_mode = input_mode
+        self.uploaded_file = uploaded_file
+        self.selectbox_overrides = {} if selectbox_overrides is None else selectbox_overrides
+        self.download_buttons: dict[str, dict[str, object]] = {}
+        self.errors: list[str] = []
+        self.sidebar = self
+
+    def header(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def markdown(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def caption(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def success(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def warning(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def error(self, message: str, *args: object, **kwargs: object) -> None:
+        self.errors.append(str(message))
+
+    def dataframe(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def expander(self, *args: object, **kwargs: object) -> _NullCtx:
+        return _NullCtx()
+
+    def columns(self, spec: object, **kwargs: object) -> list[_NullCtx]:
+        count = spec if isinstance(spec, int) else len(spec)  # type: ignore[arg-type]
+        return [_NullCtx() for _ in range(count)]
+
+    def radio(self, label: str, options: list[object], index: int = 0, **kwargs: object) -> object:
+        if label == "Selection Mode":
+            return self.input_mode
+        return options[index]
+
+    def selectbox(
+        self, label: str, options: list[object], index: int = 0, **kwargs: object
+    ) -> object:
+        if label in self.selectbox_overrides:
+            return self.selectbox_overrides[label]
+        return options[index]
+
+    def checkbox(self, label: str, value: bool = False, **kwargs: object) -> bool:
+        return value
+
+    def slider(
+        self,
+        label: str,
+        min_value: float = 0,
+        max_value: float = 100,
+        value: float = 0,
+        **kwargs: object,
+    ) -> float:
+        return value
+
+    def file_uploader(self, *args: object, **kwargs: object) -> object | None:
+        return self.uploaded_file
+
+    def download_button(
+        self,
+        label: str,
+        data: object,
+        file_name: str | None = None,
+        mime: str | None = None,
+        **kwargs: object,
+    ) -> bool:
+        key = str(kwargs.get("key", label))
+        self.download_buttons[key] = {
+            "label": label,
+            "data": data,
+            "file_name": file_name,
+            "mime": mime,
+            "on_click": kwargs.get("on_click"),
+        }
+        return False
+
+
+class _StubUploadedFile:
+    def __init__(
+        self,
+        payload: bytes,
+        name: str = "sites.csv",
+        *,
+        file_id: str | None = "upload-1",
+        size: int | None = None,
+    ) -> None:
+        self._payload = payload
+        self.name = name
+        if file_id is not None:
+            self.file_id = file_id
+        self.size = len(payload) if size is None else size
+        self.getvalue_calls = 0
+
+    def getvalue(self) -> bytes:
+        self.getvalue_calls += 1
+        return self._payload
+
+
+def test_sidebar_upload_pipeline_caches_across_reruns_and_recomputes_on_mapping_change() -> None:
+    csv_bytes = (
+        b"site_name,alt_name,lat,lon\n"
+        b"Columbus Plaza,Alt Columbus,39.9612,-82.9988\n"
+        b"Bad Row,Alt Bad,not_a_number,-82.5\n"
+    )
+    upload = _StubUploadedFile(csv_bytes, name="sites.csv", file_id="file-abc")
+    session_state: dict[str, object] = {}
+
+    with (
+        patch.object(sb, "parse_uploaded_file", wraps=parse_uploaded_file) as mock_parse,
+        patch.object(sb, "compute_upload_fingerprint", wraps=compute_upload_fingerprint) as mock_fp,
+        patch.object(sb, "detect_column_mapping", wraps=detect_column_mapping) as mock_detect,
+        patch.object(sb, "validate_custom_sites", wraps=validate_custom_sites) as mock_validate,
+        patch.object(
+            sb, "build_buffered_bounding_polygon", wraps=build_buffered_bounding_polygon
+        ) as mock_poly,
+        patch.object(
+            sb, "serialize_custom_points_payload", wraps=serialize_custom_points_payload
+        ) as mock_serialize,
+        patch.object(
+            sb, "export_validation_issues_csv", wraps=export_validation_issues_csv
+        ) as mock_export_issues,
+    ):
+        st1 = _FakeSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state1 = sb.render_sidebar(st_mod=st1)
+
+        # Second rerun with the exact same upload and column mapping hits both caches
+        st2 = _FakeSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state2 = sb.render_sidebar(st_mod=st2)
+
+        assert upload.getvalue_calls == 1
+        assert mock_fp.call_count == 1
+        assert mock_parse.call_count == 1
+        assert mock_detect.call_count == 1
+        assert mock_validate.call_count == 1
+        assert mock_poly.call_count == 1
+        assert mock_serialize.call_count == 1
+        assert mock_export_issues.call_count == 0
+        assert state2.custom_points_json == state1.custom_points_json
+        assert state2.custom_validation_result is state1.custom_validation_result
+        assert state2.active_polygon == state1.active_polygon
+
+        # Changing the Site Name column mapping reuses parse cache but recomputes validation
+        st3 = _FakeSidebarStreamlit(
+            uploaded_file=upload,
+            session_state=session_state,
+            selectbox_overrides={"Site Name Column": "alt_name"},
+        )
+        state3 = sb.render_sidebar(st_mod=st3)
+
+        assert upload.getvalue_calls == 1
+        assert mock_fp.call_count == 1
+        assert mock_parse.call_count == 1
+        assert mock_detect.call_count == 1
+        assert mock_validate.call_count == 2
+        assert mock_poly.call_count == 2
+        assert mock_serialize.call_count == 2
+        assert mock_export_issues.call_count == 0
+        assert state3.custom_points_json is not None
+        assert "Alt Columbus" in state3.custom_points_json
+
+        # Deferred download button callable runs export_validation_issues_csv only on click
+        issue_btn_keys = [
+            k for k in st3.download_buttons if k.startswith("download_custom_issues_")
+        ]
+        assert len(issue_btn_keys) == 1
+        issue_btn = st3.download_buttons[issue_btn_keys[0]]
+        assert issue_btn["on_click"] == "ignore"
+        assert callable(issue_btn["data"])
+        assert mock_export_issues.call_count == 0
+
+        exported_csv = issue_btn["data"]()
+        assert mock_export_issues.call_count == 1
+        assert isinstance(exported_csv, bytes)
+        assert b"Bad Row" in exported_csv or b"Alt Bad" in exported_csv
+
+
+def test_sidebar_upload_cache_fallback_without_file_id() -> None:
+    csv_bytes = SAMPLE_CUSTOM_SITES_CSV.encode("utf-8")
+    upload = _StubUploadedFile(csv_bytes, name="no_id.csv", file_id=None)
+    session_state: dict[str, object] = {}
+
+    with (
+        patch.object(sb, "parse_uploaded_file", wraps=parse_uploaded_file) as mock_parse,
+        patch.object(sb, "validate_custom_sites", wraps=validate_custom_sites) as mock_validate,
+        patch.object(
+            sb, "serialize_custom_points_payload", wraps=serialize_custom_points_payload
+        ) as mock_serialize,
+    ):
+        st1 = _FakeSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state1 = sb.render_sidebar(st_mod=st1)
+
+        st2 = _FakeSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state2 = sb.render_sidebar(st_mod=st2)
+
+    assert mock_parse.call_count == 1
+    assert mock_validate.call_count == 1
+    assert mock_serialize.call_count == 1
+    assert state2.custom_points_json == state1.custom_points_json
+
+
+def test_sidebar_upload_caches_clear_on_removal_mode_switch_and_error() -> None:
+    valid_upload = _StubUploadedFile(
+        SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"), name="valid.csv", file_id="valid-1"
+    )
+    session_state: dict[str, object] = {}
+
+    # Populate both caches
+    sb.render_sidebar(
+        st_mod=_FakeSidebarStreamlit(uploaded_file=valid_upload, session_state=session_state)
+    )
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY in session_state
+
+    # 1. Clearing the upload releases both cache entries
+    sb.render_sidebar(st_mod=_FakeSidebarStreamlit(uploaded_file=None, session_state=session_state))
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY not in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY not in session_state
+
+    # 2. Switching away from Upload Custom Sites mode releases both cache entries
+    sb.render_sidebar(
+        st_mod=_FakeSidebarStreamlit(uploaded_file=valid_upload, session_state=session_state)
+    )
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY in session_state
+
+    sb.render_sidebar(
+        st_mod=_FakeSidebarStreamlit(
+            input_mode=CONTROL_SELECT_REGION, uploaded_file=None, session_state=session_state
+        )
+    )
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY not in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY not in session_state
+
+    # 3. Replacing a valid upload with an oversized or malformed upload clears stale caches
+    sb.render_sidebar(
+        st_mod=_FakeSidebarStreamlit(uploaded_file=valid_upload, session_state=session_state)
+    )
+    oversized = _StubUploadedFile(
+        b"", name="huge.csv", file_id="huge-1", size=MAX_CUSTOM_UPLOAD_BYTES + 1
+    )
+    st_err = _FakeSidebarStreamlit(uploaded_file=oversized, session_state=session_state)
+    err_state = sb.render_sidebar(st_mod=st_err)
+    assert oversized.getvalue_calls == 0
+    assert err_state.custom_points_json is None
+    assert err_state.custom_validation_result is None
+    assert st_err.errors
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY not in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY not in session_state
+
+    # Same check for malformed file content
+    sb.render_sidebar(
+        st_mod=_FakeSidebarStreamlit(uploaded_file=valid_upload, session_state=session_state)
+    )
+    malformed = _StubUploadedFile(b"{broken json", name="broken.geojson", file_id="bad-1")
+    st_bad = _FakeSidebarStreamlit(uploaded_file=malformed, session_state=session_state)
+    bad_state = sb.render_sidebar(st_mod=st_bad)
+    assert bad_state.custom_points_json is None
+    assert bad_state.custom_validation_result is None
+    assert st_bad.errors
+    assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY not in session_state
+    assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY not in session_state
