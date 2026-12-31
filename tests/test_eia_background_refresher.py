@@ -293,7 +293,7 @@ def test_eia_debug_expander_reads_stored_diagnostics_without_uncached_probe():
         fake_st.json.side_effect = lambda payload: json_payloads.append(payload)
 
         def _button(_label: str, *, key: str | None = None, **_kwargs) -> bool:
-            return click_diagnostic_btn and key == "run_eia_diagnostic_probe_btn"
+            return click_diagnostic_btn and key == "run_eia_probe_btn"
 
         fake_st.button.side_effect = _button
         return fake_st, json_payloads

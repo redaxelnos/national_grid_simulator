@@ -18,7 +18,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import national_grid_simulator as ngs
-from grid_domain import CONTROL_CUSTOM_BOUNDARY, ISO_FOOTPRINTS
+from grid_domain import CONTROL_CUSTOM_BOUNDARY, ISO_FOOTPRINTS, clear_last_good_iso_loads
 from scripts import refresh_data
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -31,10 +31,12 @@ SIMULATOR_DIR = REPO_ROOT / "simulator"
 def _clear_streamlit_caches():
     st.cache_resource.clear()
     st.cache_data.clear()
+    clear_last_good_iso_loads()
     yield
     ngs.get_eia_telemetry_manager().shutdown(wait=True, timeout=5.0)
     st.cache_resource.clear()
     st.cache_data.clear()
+    clear_last_good_iso_loads()
 
 
 def _sample_candidates_df() -> pd.DataFrame:
@@ -439,6 +441,95 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
     assert manifest_live["sources_healthy"] == 3
     assert "unit-test-eia-key" not in json.dumps(manifest_live)
     assert "unit-test-host" not in json.dumps(manifest_live)
+
+
+def test_eia_debug_gates_uncached_probe_and_does_not_block_postgis_loading() -> None:
+    """EIA_DEBUG must not invoke probe_eia_endpoint on normal reruns until clicked, and PostGIS starts first."""
+    import threading
+    import time
+
+    probe_calls: list[str] = []
+    postgis_started = threading.Event()
+    timeline: dict[str, float] = {}
+
+    def _mock_probe(respondent: str, **_kwargs):
+        probe_calls.append(respondent)
+        return {
+            "respondent": respondent,
+            "key_source": "st.secrets",
+            "key_present": True,
+            "key_len": 8,
+            "http_status": 200,
+            "attempts": 1,
+            "row_count": 2,
+            "paired_periods": 1,
+            "latest_period": "2026-12-30T12",
+            "computed_load_pct": 81.2,
+            "error": None,
+            "elapsed_seconds": 0.01,
+        }
+
+    def _slow_primary_load(respondent: str) -> tuple[float, bool, str]:
+        # Wait until PostGIS has already begun (proving PostGIS is not blocked on primary telemetry)
+        postgis_started.wait(timeout=2.0)
+        timeline["telemetry_done"] = time.monotonic()
+        return (81.2, True, f"EIA-930 {respondent} (2026-12-30T12)")
+
+    def _fast_postgis(*_args, **_kwargs):
+        timeline["postgis_start"] = time.monotonic()
+        postgis_started.set()
+        return (
+            _sample_candidates_df(),
+            _sample_chargers_df(),
+            False,
+            [],
+        )
+
+    def _fast_transmission(*_args, **_kwargs):
+        return (pd.DataFrame(), [])
+
+    def _run_app_entrypoint() -> None:
+        import national_grid_simulator as app_mod
+
+        app_mod.render_app()
+
+    with (
+        patch("simulator.data_access.probe_eia_endpoint", side_effect=_mock_probe),
+        patch.object(ngs, "probe_eia_endpoint", side_effect=_mock_probe),
+        patch.object(ngs, "fetch_real_time_grid_load", side_effect=_slow_primary_load),
+        patch.object(ngs, "fetch_iso_full_dataset", side_effect=_fast_postgis),
+        patch.object(ngs, "fetch_transmission_lines", side_effect=_fast_transmission),
+        patch("streamlit_folium.st_folium", return_value={}),
+        patch("streamlit.pydeck_chart", return_value=None),
+    ):
+        at = AppTest.from_function(_run_app_entrypoint, default_timeout=30)
+        at.secrets["DATABASE_URL"] = "postgresql://mock"
+        at.secrets["EIA_API_KEY"] = "mock-key"
+        at.secrets["EIA_DEBUG"] = "true"
+        at.run()
+
+        assert not at.exception, f"Unexpected exception: {at.exception}"
+        # PostGIS started before slow primary telemetry completed
+        assert "postgis_start" in timeline and "telemetry_done" in timeline
+        assert timeline["postgis_start"] <= timeline["telemetry_done"]
+        # Zero uncached debug probes ran on initial render
+        assert probe_calls == []
+
+        # Normal rerun still triggers zero uncached debug probes
+        at.run()
+        assert not at.exception
+        assert probe_calls == []
+
+        # Clicking the explicit probe button runs probe_eia_endpoint exactly once
+        probe_btn = next(b for b in at.button if b.key == "run_eia_probe_btn")
+        probe_btn.click().run()
+        assert not at.exception
+        assert probe_calls == ["PJM"]
+
+        # Subsequent normal rerun without clicking keeps probe_calls unchanged
+        at.run()
+        assert not at.exception
+        assert probe_calls == ["PJM"]
 
 
 def test_core_modules_pass_py_compile() -> None:

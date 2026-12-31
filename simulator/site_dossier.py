@@ -678,6 +678,19 @@ def render_dossier_section(
         selected_site, site_type = resolve_site_from_index(
             active_index, keyboard_selected_id, ranked_df, chargers_df
         )
+    elif pointer_selected_id and pointer_selected_id in site_positions:
+        hydrated_site, hydrated_type = resolve_site_from_index(
+            active_index, pointer_selected_id, ranked_df, chargers_df
+        )
+        if hydrated_site is not None:
+            if (
+                hydrated_type == "charger"
+                and selected_site is not None
+                and selected_site.get("ports") is not None
+                and not selected_site.get("ports_display")
+            ):
+                hydrated_site.pop("ports_display", None)
+            selected_site, site_type = hydrated_site, hydrated_type
 
     def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
         if callable(focus_map_fn):
@@ -737,6 +750,7 @@ def render_dossier_section(
         iso_loads=summary_iso_loads,
         load_fetcher=load_fetcher,
         ranked_df=ranked_df,
+        chargers_df=chargers_df,
         on_zoom_to_point=_on_dossier_zoom,
         on_reset_view=_on_dossier_reset,
     )

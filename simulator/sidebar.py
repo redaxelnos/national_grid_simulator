@@ -702,7 +702,7 @@ def render_sidebar_telemetry_status(
                 s.rerun()
             if s.button(
                 "🩺 Run On-Demand Diagnostic Probe",
-                key="run_eia_diagnostic_probe_btn",
+                key="run_eia_probe_btn",
                 width="stretch",
             ):
                 probe_res = run_eia_diagnostic_probe(primary_iso_code)
