@@ -280,35 +280,33 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
 
     class _FakeCursor:
         def __init__(self) -> None:
-            self._rows: list[tuple] = []
             self.description: list[tuple[str]] | None = None
+            self._rows: list[tuple] = []
 
         def __enter__(self) -> _FakeCursor:
             return self
 
-        def __exit__(self, *_args) -> bool:
+        def __exit__(self, *args: object) -> bool:
             return False
 
         def execute(self, query: str, params=None) -> None:
             if "information_schema.columns" in query:
-                self._rows = [("ev_network",), ("ev_dc_fast_num",)]
                 self.description = [("column_name",)]
-            elif "census_tracts_eligibility" in query:
-                raise RuntimeError('relation "census_tracts_eligibility" does not exist')
-            elif "FROM fuel_stations" in query:
-                self._rows = [
-                    tuple(r) for r in sample_candidates.itertuples(index=False, name=None)
-                ]
-                self.description = [(col,) for col in sample_candidates.columns]
-            elif "FROM ev_chargers" in query:
-                self._rows = [tuple(r) for r in sample_chargers.itertuples(index=False, name=None)]
-                self.description = [(col,) for col in sample_chargers.columns]
-            else:
+                self._rows = [("ev_network",), ("ev_dc_fast_num",)]
+                return
+            if "FROM fuel_stations" not in query and "transmission_lines" in query:
+                self.description = [("voltage",), ("geom_json",)]
                 self._rows = []
-                self.description = [("voltage",), ("geojson",)]
+                return
+            df_res = _fake_read_sql(query, None, params=params)
+            self.description = [(col,) for col in df_res.columns]
+            self._rows = [tuple(row) for row in df_res.itertuples(index=False, name=None)]
 
         def fetchall(self) -> list[tuple]:
             return list(self._rows)
+
+        def close(self) -> None:
+            return None
 
     fake_conn = MagicMock()
     fake_conn.closed = 0

@@ -120,8 +120,22 @@ class _StreamlitStub:
         yield self
 
     @contextlib.contextmanager
+    def expander(self, *args: Any, **kwargs: Any):
+        yield self
+
+    @contextlib.contextmanager
+    def popover(self, *args: Any, **kwargs: Any):
+        yield self
+
+    @contextlib.contextmanager
     def spinner(self, *args: Any, **kwargs: Any):
         yield self
+
+    def code(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def text_input(self, label: str, value: str = "", *args: Any, **kwargs: Any) -> str:
+        return value
 
     def button(self, label: str, *args: Any, **kwargs: Any) -> bool:
         key = kwargs.get("key")
@@ -281,10 +295,8 @@ def _run_render_app(
         regional_return = (
             _sample_candidates_df(),
             _sample_chargers_df(),
-            _sample_transmission_df() if sidebar_state.show_transmission else pd.DataFrame(),
             True,
             ["Candidate Sites"],
-            ["Transmission Lines"] if sidebar_state.show_transmission else [],
         )
     if custom_return is None:
         custom_return = (
@@ -335,7 +347,7 @@ def _run_render_app(
         patch.object(ngs, "fetch_real_time_grid_load", return_value=(64.0, True, "EIA-930")),
         patch.object(ngs, "render_sidebar_telemetry_status"),
         patch.object(ngs, "_get_secret", return_value="dummy-key"),
-        patch.object(ngs, "fetch_regional_dataset", mock_regional),
+        patch.object(ngs, "fetch_iso_full_dataset", mock_regional),
         patch.object(ngs, "fetch_custom_sites_dataset", mock_custom),
         patch.object(ngs, "fetch_transmission_lines", mock_trans),
         patch.object(ngs, "reset_db_connection", mock_reset_db),
@@ -344,7 +356,7 @@ def _run_render_app(
         patch.object(ngs, "render_heading"),
         patch.object(ngs, "render_accessible_candidates_table"),
         patch.object(ngs, "_render_comparison_panel"),
-        patch.object(ngs, "render_dossier_section"),
+        patch.object(ngs, "render_dossier_section", return_value=(None, None)),
         patch.object(ngs, "_safe_render_viz_summary"),
         patch.object(ngs, "_a11y_controls", MagicMock(render_map_navigation_controls=None)),
     ]
@@ -396,11 +408,10 @@ def test_render_app_workflows_load_without_name_error(
     if input_mode == CONTROL_UPLOAD_CUSTOM_SITES:
         result["mock_custom"].assert_called_once()
         result["mock_regional"].assert_not_called()
-        assert result["mock_trans"].call_count == (1 if show_transmission else 0)
     else:
         result["mock_regional"].assert_called_once()
         result["mock_custom"].assert_not_called()
-        assert result["mock_trans"].call_count == 0
+    assert result["mock_trans"].call_count == (1 if show_transmission else 0)
 
     trans_df = result["layers_kwargs"]["trans_df"]
     if show_transmission:
@@ -509,7 +520,7 @@ def test_render_app_handles_missing_database_url_as_degraded_mode() -> None:
         AttributeError("'SidebarState' object has no attribute 'missing_field'"),
         TypeError("unexpected keyword argument"),
         KeyError("missing_col"),
-        RuntimeError("unexpected runtime programming error"),
+        ValueError("unexpected value error"),
     ],
 )
 def test_render_app_propagates_programming_errors_instead_of_fake_db_outage(
