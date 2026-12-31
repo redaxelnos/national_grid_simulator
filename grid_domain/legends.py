@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ev_grid_shared import legends as _impl
+
 PILLAR_CRITICAL_RGBA = [255, 107, 158, 255]
 PILLAR_MODERATE_RGBA = [245, 166, 35, 245]
 PILLAR_PRIME_RGBA = [86, 180, 233, 235]
@@ -21,7 +23,6 @@ HUB_HALO_RGBA = [86, 227, 159, 180]
 VOLTAGE_HIGH_RGBA = [255, 107, 158, 195]
 VOLTAGE_MID_RGBA = [245, 166, 35, 185]
 VOLTAGE_LOW_RGBA = [86, 180, 233, 175]
-from ev_grid_shared import legends as _impl
 
 
 def get_voltage_color(voltage_kv: float, basemap_style: str = "Dark Matter") -> list[int]:
@@ -69,6 +70,13 @@ def build_map_legend_html(
     hex_moderate = str(palette["moderate_hex"])
     hex_prime = str(palette["prime_hex"])
     hex_active_hub = str(palette["hub_hex"])
+    hex_pinned_ring = str(palette["pinned_ring_hex"])
+    legend_bg = str(palette["legend_bg_hex"])
+    legend_border = str(palette["legend_border_hex"])
+    legend_text = str(palette["legend_text_hex"])
+    legend_heading = str(palette["legend_heading_hex"])
+    legend_muted = str(palette["legend_muted_hex"])
+    swatch_border = str(palette["legend_swatch_border_hex"])
 
     is_hex_mode = render_mode == "HexagonLayer (All Points)"
     is_heat_mode = render_mode == "HeatmapLayer (All Points)"
@@ -104,20 +112,20 @@ def build_map_legend_html(
             gradient_swatch = (
                 "<span style='display:inline-block;width:2rem;height:0.875rem;"
                 f"background:linear-gradient(90deg,{hex_prime},{hex_moderate},{hex_critical});"
-                "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
+                f"border:1px solid {swatch_border};border-radius:0.15rem;flex-shrink:0;'></span>"
             )
 
             if is_hex_mode:
                 title_parts.append("3D Hexagon Density")
                 sections.append(
                     "<div>"
-                    "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>"
+                    f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>"
                     f"Aggregated Hexagon Bins — {scope_label}</div>"
                     "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
                     f"{gradient_swatch}"
                     f"<span>Low to High bin density ({weight_label}; height = elevationValue, color = colorValue)</span>"
                     "</div>"
-                    "<div style='color:#9fb1c4;margin:0.25rem 0;'>"
+                    f"<div style='color:{legend_muted};margin:0.25rem 0;'>"
                     "Click a hexagon bin and use <b>Zoom to Bin</b> to inspect individual clickable stations."
                     "</div>"
                     f"{arc_row}"
@@ -127,7 +135,7 @@ def build_map_legend_html(
                 title_parts.append("Spatial Heatmap Density")
                 sections.append(
                     "<div>"
-                    "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>"
+                    f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>"
                     f"Continuous Spatial Heatmap — {scope_label}</div>"
                     "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
                     f"{gradient_swatch}"
@@ -160,14 +168,14 @@ def build_map_legend_html(
             pillar_html = "".join(
                 "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
                 f"<span style='display:inline-block;width:0.875rem;height:0.875rem;background:{hex_c};"
-                "border:1px solid #f0f6fc;border-radius:0.15rem;flex-shrink:0;'></span>"
+                f"border:1px solid {swatch_border};border-radius:0.15rem;flex-shrink:0;'></span>"
                 f"<span>{label}</span></div>"
                 for hex_c, label in pillar_items
             )
             candidate_arc_row = arc_row if not show_chargers else ""
             sections.append(
                 "<div>"
-                f"<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>{pillar_heading}</div>"
+                f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>{pillar_heading}</div>"
                 f"{pillar_html}"
                 f"{candidate_arc_row}"
                 "</div>"
@@ -177,7 +185,7 @@ def build_map_legend_html(
             title_parts.append("Active Fast-Charging Hubs")
             sections.append(
                 "<div>"
-                "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Active Fast-Charging Hubs</div>"
+                f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>Active Fast-Charging Hubs</div>"
                 "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
                 f"<span style='display:inline-block;width:1rem;height:1rem;border:2px solid {hex_active_hub};border-radius:50%;flex-shrink:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;'>"
                 f"<span style='display:block;width:0.375rem;height:0.375rem;background:{hex_active_hub};border-radius:50%;'></span>"
@@ -192,7 +200,7 @@ def build_map_legend_html(
         title_parts.append("Transmission Voltages")
         sections.append(
             "<div>"
-            "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Transmission Line Voltages (Line Width)</div>"
+            f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>Transmission Line Voltages (Line Width)</div>"
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.44rem;background:{hex_critical};border-radius:0.15rem;flex-shrink:0;'></span><span>&gt;= 500 kV (thick line)</span></div>"
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.28rem;background:{hex_moderate};border-radius:0.15rem;flex-shrink:0;'></span><span>230\u2013499 kV (medium line)</span></div>"
             f"<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'><span style='display:inline-block;width:1.75rem;height:0.16rem;background:{hex_prime};border-radius:0.15rem;flex-shrink:0;'></span><span>&lt; 230 kV (thin line)</span></div>"
@@ -203,9 +211,9 @@ def build_map_legend_html(
         title_parts.append("Pinned Finalists")
         sections.append(
             "<div>"
-            "<div style='font-weight:600;color:#c9d1d9;margin-bottom:0.25rem;'>Comparison Basket</div>"
+            f"<div style='font-weight:600;color:{legend_heading};margin-bottom:0.25rem;'>Comparison Basket</div>"
             "<div style='display:flex;align-items:center;gap:0.5rem;margin:0.25rem 0;'>"
-            "<span style='display:inline-block;width:1rem;height:1rem;border:2.5px solid #00ff88;"
+            f"<span style='display:inline-block;width:1rem;height:1rem;border:2.5px solid {hex_pinned_ring};"
             "border-radius:50%;flex-shrink:0;box-sizing:border-box;'></span>"
             f"<span>Pinned Comparison Finalists ({pinned_count} highlighted ring"
             f"{'s' if pinned_count != 1 else ''})</span>"
@@ -227,10 +235,10 @@ def build_map_legend_html(
             + "</div>"
         )
     else:
-        body_html = "<div style='color:#9fb1c4;'>No map layers are currently active.</div>"
+        body_html = f"<div style='color:{legend_muted};'>No map layers are currently active.</div>"
 
     return f"""
-<div role="region" aria-label="Map Legend" style="background:#161b22;border:1px solid #6e7681;border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:#f0f6fc;font-size:0.8125rem;line-height:1.4;">
+<div role="region" aria-label="Map Legend" style="background:{legend_bg};border:1px solid {legend_border};border-radius:0.5rem;padding:0.75rem 1rem;margin-bottom:0.65rem;color:{legend_text};font-size:0.8125rem;line-height:1.4;">
   <div style="font-weight:700;margin-bottom:0.5rem;letter-spacing:0.02em;">{legend_title}</div>
   {body_html}
 </div>
