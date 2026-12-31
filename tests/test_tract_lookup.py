@@ -134,6 +134,7 @@ def test_unverified_mode_when_disabled_makes_no_http_calls(monkeypatch):
     assert res_env.verified is False
 
 
+@pytest.mark.live
 def test_live_pittsburgh_tract_lookup_under_two_seconds():
     start = time.monotonic()
     try:
