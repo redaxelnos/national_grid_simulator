@@ -18,7 +18,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import national_grid_simulator as ngs
-from grid_domain import CONTROL_CUSTOM_BOUNDARY, ISO_FOOTPRINTS
+from grid_domain import CONTROL_CUSTOM_BOUNDARY, ISO_FOOTPRINTS, clear_last_good_iso_loads
 from scripts import refresh_data
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -31,9 +31,12 @@ SIMULATOR_DIR = REPO_ROOT / "simulator"
 def _clear_streamlit_caches():
     st.cache_resource.clear()
     st.cache_data.clear()
+    clear_last_good_iso_loads()
     yield
+    ngs.get_eia_telemetry_manager().shutdown(wait=True, timeout=5.0)
     st.cache_resource.clear()
     st.cache_data.clear()
+    clear_last_good_iso_loads()
 
 
 def _sample_candidates_df() -> pd.DataFrame:
@@ -168,6 +171,8 @@ def test_sidebar_controls_render_under_live_and_fallback_telemetry(
         at = AppTest.from_file(str(APP_PATH), default_timeout=30)
         at.secrets["DATABASE_URL"] = "postgresql://mock"
         at.secrets["EIA_API_KEY"] = "mock-key"
+        at.run()
+        assert ngs.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
         at.run()
 
     assert not at.exception, f"Unexpected exception: {at.exception}"
@@ -436,3 +441,270 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
     assert manifest_live["sources_healthy"] == 3
     assert "unit-test-eia-key" not in json.dumps(manifest_live)
     assert "unit-test-host" not in json.dumps(manifest_live)
+
+
+def test_eia_debug_gates_uncached_probe_and_does_not_block_postgis_loading() -> None:
+    """EIA_DEBUG must not invoke probe_eia_endpoint on normal reruns until clicked, and PostGIS starts first."""
+    import threading
+    import time
+
+    probe_calls: list[str] = []
+    postgis_started = threading.Event()
+    timeline: dict[str, float] = {}
+
+    def _mock_probe(respondent: str, **_kwargs):
+        probe_calls.append(respondent)
+        return {
+            "respondent": respondent,
+            "key_source": "st.secrets",
+            "key_present": True,
+            "key_len": 8,
+            "http_status": 200,
+            "attempts": 1,
+            "row_count": 2,
+            "paired_periods": 1,
+            "latest_period": "2026-12-30T12",
+            "computed_load_pct": 81.2,
+            "error": None,
+            "elapsed_seconds": 0.01,
+        }
+
+    def _slow_primary_load(respondent: str) -> tuple[float, bool, str]:
+        # Wait until PostGIS has already begun (proving PostGIS is not blocked on primary telemetry)
+        postgis_started.wait(timeout=2.0)
+        timeline["telemetry_done"] = time.monotonic()
+        return (81.2, True, f"EIA-930 {respondent} (2026-12-30T12)")
+
+    def _fast_postgis(*_args, **_kwargs):
+        timeline["postgis_start"] = time.monotonic()
+        postgis_started.set()
+        return (
+            _sample_candidates_df(),
+            _sample_chargers_df(),
+            False,
+            [],
+        )
+
+    def _fast_transmission(*_args, **_kwargs):
+        return (pd.DataFrame(), [])
+
+    def _run_app_entrypoint() -> None:
+        import national_grid_simulator as app_mod
+
+        app_mod.render_app()
+
+    with (
+        patch("simulator.data_access.probe_eia_endpoint", side_effect=_mock_probe),
+        patch.object(ngs, "probe_eia_endpoint", side_effect=_mock_probe),
+        patch.object(ngs, "fetch_real_time_grid_load", side_effect=_slow_primary_load),
+        patch.object(ngs, "fetch_iso_full_dataset", side_effect=_fast_postgis),
+        patch.object(ngs, "fetch_transmission_lines", side_effect=_fast_transmission),
+        patch("streamlit_folium.st_folium", return_value={}),
+        patch("streamlit.pydeck_chart", return_value=None),
+    ):
+        at = AppTest.from_function(_run_app_entrypoint, default_timeout=30)
+        at.secrets["DATABASE_URL"] = "postgresql://mock"
+        at.secrets["EIA_API_KEY"] = "mock-key"
+        at.secrets["EIA_DEBUG"] = "true"
+        at.run()
+
+        assert not at.exception, f"Unexpected exception: {at.exception}"
+        # PostGIS started before slow primary telemetry completed
+        assert "postgis_start" in timeline and "telemetry_done" in timeline
+        assert timeline["postgis_start"] <= timeline["telemetry_done"]
+        # Zero uncached debug probes ran on initial render
+        assert probe_calls == []
+
+        # Normal rerun still triggers zero uncached debug probes
+        at.run()
+        assert not at.exception
+        assert probe_calls == []
+
+        # Clicking the explicit probe button runs probe_eia_endpoint exactly once
+        probe_btn = next(b for b in at.button if b.key == "run_eia_probe_btn")
+        probe_btn.click().run()
+        assert not at.exception
+        assert probe_calls == ["PJM"]
+
+        # Subsequent normal rerun without clicking keeps probe_calls unchanged
+        at.run()
+        assert not at.exception
+        assert probe_calls == ["PJM"]
+
+
+def test_core_modules_pass_py_compile() -> None:
+    import py_compile
+
+    for rel_path in (
+        "db_pool.py",
+        "national_grid_simulator.py",
+        "simulator/map_rendering.py",
+        "grid_domain/legends.py",
+        "ui_theme.py",
+    ):
+        py_compile.compile(str(REPO_ROOT / rel_path), doraise=True)
+
+
+def test_render_app_has_no_bare_show_transmission_or_basemap_style_and_wires_basemap() -> None:
+    tree = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    render_app_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "render_app"
+    )
+
+    bare_loads = {
+        node.id
+        for node in ast.walk(render_app_node)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in {"show_transmission", "basemap_style"}
+    }
+    assert not bare_loads, f"render_app() has undefined bare references: {sorted(bare_loads)}"
+
+    wired_calls: dict[str, bool] = {
+        "_enrich_candidate_sites_cached": False,
+        "_enrich_active_chargers_cached": False,
+        "build_viewport_deck_layers": False,
+        "build_map_legend_html": False,
+    }
+    for node in ast.walk(render_app_node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in wired_calls
+        ):
+            kw_names = {kw.arg for kw in node.keywords}
+            if "basemap_style" in kw_names:
+                wired_calls[node.func.id] = True
+
+    assert all(wired_calls.values()), f"Missing basemap_style wiring in render_app(): {wired_calls}"
+
+
+@pytest.mark.parametrize("basemap_style", ["Dark Matter", "Voyager", "Positron"])
+@pytest.mark.parametrize("show_transmission", [True, False])
+def test_render_app_loads_without_name_error_across_basemaps_and_transmission_toggle(
+    basemap_style: str,
+    show_transmission: bool,
+) -> None:
+    from ui_theme import get_basemap_palette
+
+    class _Cursor:
+        def __init__(self):
+            self.description = None
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def execute(self, query, params=None):
+            if "information_schema.columns" in query:
+                self.description = [("column_name",)]
+                self._rows = [("ports",), ("ev_network",)]
+            elif "FROM fuel_stations" in query:
+                self.description = [
+                    ("site_name",),
+                    ("source_lon",),
+                    ("source_lat",),
+                    ("nearest_charger",),
+                    ("nearest_charger_ports",),
+                    ("nearest_charger_network",),
+                    ("target_lon",),
+                    ("target_lat",),
+                    ("dist_miles",),
+                    ("trans_dist_miles",),
+                ]
+                self._rows = [
+                    (
+                        "Liberty Ave Fuel Stop",
+                        -79.9959,
+                        40.4406,
+                        "Pittsburgh Supercharger",
+                        8,
+                        "Tesla",
+                        -79.9800,
+                        40.4450,
+                        2.4,
+                        1.2,
+                    )
+                ]
+            elif "FROM ev_chargers" in query:
+                self.description = [
+                    ("station_name",),
+                    ("ports",),
+                    ("ev_network",),
+                    ("lon",),
+                    ("lat",),
+                ]
+                self._rows = [("Pittsburgh Supercharger", 8, "Tesla", -79.9800, 40.4450)]
+            elif "FROM transmission_lines" in query:
+                self.description = [("voltage",), ("geojson",)]
+                self._rows = [
+                    (
+                        500,
+                        json.dumps(
+                            {
+                                "type": "LineString",
+                                "coordinates": [[-79.99, 40.44], [-79.95, 40.46]],
+                            }
+                        ),
+                    )
+                ]
+            else:
+                self.description = []
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _Conn:
+        def __init__(self, *args, **kwargs):
+            self.closed = 0
+            self.autocommit = True
+
+        def cursor(self):
+            return _Cursor()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = 1
+
+    captured_decks: list[pdk.Deck] = []
+
+    with (
+        patch("psycopg2.connect", side_effect=lambda *a, **kw: _Conn()),
+        patch("streamlit.pydeck_chart", side_effect=lambda d, *a, **kw: captured_decks.append(d)),
+        patch("streamlit_folium.st_folium", return_value={}),
+        patch("requests.Session.get", side_effect=requests.RequestException("offline")),
+    ):
+        at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+        at.secrets["DATABASE_URL"] = "postgresql://mock"
+        at.run()
+        assert not at.exception
+
+        if basemap_style != "Dark Matter":
+            at.sidebar.selectbox(key="basemap_style_selector").select(basemap_style).run()
+            assert not at.exception
+
+        if not show_transmission:
+            at.sidebar.checkbox(key="show_transmission").set_value(False).run()
+            assert not at.exception
+
+        assert captured_decks, "Expected PyDeck chart to render"
+        palette = get_basemap_palette(basemap_style)
+        all_markdown = "\n".join(m.value for m in at.markdown)
+        assert f"background:{palette['legend_bg_hex']}" in all_markdown
+        assert str(palette["critical_hex"]) in all_markdown
+
+        if show_transmission:
+            trans_layer = next(
+                layer
+                for layer in captured_decks[-1].layers
+                if layer.id == "transmission_lines_layer"
+            )
+            assert list(trans_layer.data[0]["color"]) == list(palette["voltage_high_rgba"])

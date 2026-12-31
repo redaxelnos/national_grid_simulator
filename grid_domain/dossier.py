@@ -23,6 +23,8 @@ from grid_domain.metrics import (
 from grid_domain.payback import (
     ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
     DEFAULT_MONTHLY_OM_PER_PORT,
+    MAX_PEAK_COINCIDENCE_PCT,
+    MIN_PEAK_COINCIDENCE_PCT,
     calculate_national_section_30c_credit,
     calculate_payback_metrics,
     estimate_national_site_defaults,
@@ -86,13 +88,25 @@ def _enrich_from_ranked_df(
     title = _clean_text(merged.get("site_title") or merged.get("site_name"), "")
 
     match_row: pd.Series | None = None
-    if title and "site_name" in ranked_df.columns:
-        by_name = ranked_df[ranked_df["site_name"] == title]
-        if len(by_name) == 1:
-            match_row = by_name.iloc[0]
-        elif len(by_name) > 1 and math.isfinite(s_lat) and math.isfinite(s_lon):
-            deltas = (by_name["source_lat"] - s_lat).abs() + (by_name["source_lon"] - s_lon).abs()
-            match_row = by_name.loc[deltas.idxmin()]
+    if title:
+        for name_col in ("site_name", "site_title"):
+            if name_col not in ranked_df.columns:
+                continue
+            by_name = ranked_df[ranked_df[name_col] == title]
+            if len(by_name) == 1:
+                match_row = by_name.iloc[0]
+                break
+            if (
+                len(by_name) > 1
+                and math.isfinite(s_lat)
+                and math.isfinite(s_lon)
+                and {"source_lat", "source_lon"}.issubset(by_name.columns)
+            ):
+                deltas = (by_name["source_lat"] - s_lat).abs() + (
+                    by_name["source_lon"] - s_lon
+                ).abs()
+                match_row = by_name.loc[deltas.idxmin()]
+                break
 
     if (
         match_row is None
@@ -110,6 +124,72 @@ def _enrich_from_ranked_df(
             if col not in merged or merged[col] is None:
                 merged[col] = val
             elif isinstance(merged[col], float) and math.isnan(merged[col]):
+                merged[col] = val
+    return merged
+
+
+def _enrich_from_chargers_df(
+    selected_site: dict[str, Any],
+    chargers_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """Merge active hub metadata from chargers_df without overwriting non-empty payload fields."""
+    merged = dict(selected_site)
+    if chargers_df is None or chargers_df.empty:
+        return merged
+
+    s_lat = _safe_float(merged.get("lat", merged.get("source_lat")), math.nan)
+    s_lon = _safe_float(merged.get("lon", merged.get("source_lon")), math.nan)
+    title = _clean_text(merged.get("site_title") or merged.get("station_name"), "")
+
+    match_row: pd.Series | None = None
+    if title:
+        for name_col in ("site_title", "station_name"):
+            if name_col not in chargers_df.columns:
+                continue
+            by_name = chargers_df[chargers_df[name_col] == title]
+            if len(by_name) == 1:
+                match_row = by_name.iloc[0]
+                break
+            if (
+                len(by_name) > 1
+                and math.isfinite(s_lat)
+                and math.isfinite(s_lon)
+                and {"lat", "lon"}.issubset(by_name.columns)
+            ):
+                deltas = (by_name["lat"] - s_lat).abs() + (by_name["lon"] - s_lon).abs()
+                match_row = by_name.loc[deltas.idxmin()]
+                break
+
+    if (
+        match_row is None
+        and math.isfinite(s_lat)
+        and math.isfinite(s_lon)
+        and {"lat", "lon"}.issubset(chargers_df.columns)
+    ):
+        deltas = (chargers_df["lat"] - s_lat).abs() + (chargers_df["lon"] - s_lon).abs()
+        best_idx = deltas.idxmin()
+        if float(deltas.loc[best_idx]) < 1e-3:
+            match_row = chargers_df.loc[best_idx]
+
+    if match_row is not None:
+        raw_ports = merged.get("ports")
+        has_explicit_ports = raw_ports is not None and not (
+            isinstance(raw_ports, float) and math.isnan(raw_ports)
+        )
+        for col, val in match_row.to_dict().items():
+            if (
+                col == "ports_display"
+                and has_explicit_ports
+                and not _clean_text(merged.get("ports_display"), "")
+            ):
+                continue
+            existing = merged.get(col)
+            if (
+                col not in merged
+                or existing is None
+                or (isinstance(existing, float) and math.isnan(existing))
+                or (isinstance(existing, str) and not existing.strip())
+            ):
                 merged[col] = val
     return merged
 
@@ -241,23 +321,26 @@ def _render_active_hub_dossier(
     focus_point: tuple[float, float] | None,
     iso_loads: dict[str, tuple[float, bool, str]] | None,
     load_fetcher: Callable[[str], tuple[float, bool, str]] | None,
+    chargers_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None,
     on_reset_view: Callable[[], None] | None,
 ) -> None:
-    s_lat = _safe_float(selected_site.get("lat", selected_site.get("source_lat")), 0.0)
-    s_lon = _safe_float(selected_site.get("lon", selected_site.get("source_lon")), 0.0)
+    site = _enrich_from_chargers_df(selected_site, chargers_df)
+    s_lat = _safe_float(site.get("lat", site.get("source_lat")), 0.0)
+    s_lon = _safe_float(site.get("lon", site.get("source_lon")), 0.0)
     hub_title = _clean_text(
-        selected_site.get("site_title") or selected_site.get("station_name"),
+        site.get("site_title") or site.get("station_name"),
         "Active DC Fast-Charging Hub",
     )
-    ev_network = _clean_text(selected_site.get("ev_network"), "Unspecified Network")
+    ev_network = _clean_text(site.get("ev_network"), "Unspecified Network")
     ports_display = _clean_text(
-        selected_site.get("ports_display"),
-        _format_ports_display(selected_site.get("ports")),
+        site.get("ports_display"),
+        _format_ports_display(site.get("ports")),
     )
     iso_code, iso_name, load_display = _resolve_site_telemetry(
-        selected_site, s_lat, s_lon, iso_loads, load_fetcher
+        site, s_lat, s_lon, iso_loads, load_fetcher
     )
+    hub_insight = _clean_text(site.get("insight"), "")
 
     _render_header_actions(
         site_type="charger",
@@ -285,8 +368,8 @@ def _render_active_hub_dossier(
         st.markdown(f"**Coordinates:** `{s_lat:.5f}, {s_lon:.5f}`")
         st.markdown(f"**Balancing Authority:** `{iso_name} ({iso_code})`")
         st.markdown(f"**Regional Grid Load ({iso_code}):** `{load_display}`")
-        if selected_site.get("insight"):
-            st.markdown(f"**Executive Insight:** {selected_site['insight']}")
+        if hub_insight:
+            st.markdown(f"**Executive Insight:** {hub_insight}")
 
     with right_col:
         render_heading("Operational Status", level=4)
@@ -389,13 +472,22 @@ def _render_candidate_dossier(
 
         header_badges: list[str] = []
         suitability_score = site.get("suitability_score")
-        shortlist_rank = site.get("shortlist_rank")
+        shortlist_rank: int | None = None
+        for rank_key in ("rank", "shortlist_rank"):
+            raw_rank = site.get(rank_key)
+            if raw_rank is None or isinstance(raw_rank, bool):
+                continue
+            try:
+                if pd.isna(raw_rank):
+                    continue
+                numeric_rank = float(raw_rank)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(numeric_rank):
+                shortlist_rank = int(numeric_rank)
+                break
         if suitability_score is not None and pd.notna(suitability_score):
-            rank_suffix = (
-                f" (#{int(shortlist_rank)})"
-                if shortlist_rank is not None and pd.notna(shortlist_rank)
-                else ""
-            )
+            rank_suffix = f" (#{shortlist_rank})" if shortlist_rank is not None else ""
             header_badges.append(
                 _badge_html(
                     f"Suitability Score: {float(suitability_score):.1f} / 100{rank_suffix}",
@@ -604,6 +696,37 @@ def _render_candidate_dossier(
                         f"(${site_defaults['utility_rate_kwh']:.2f}/kWh) for {iso_code}."
                     ),
                 )
+            dem_col1, dem_col2 = st.columns(2)
+            with dem_col1:
+                demand_charge = st.number_input(
+                    f"Demand Charge ($/kW-mo · {iso_code})",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(site_defaults["demand_charge_kw_mo"]),
+                    step=0.5,
+                    format="%.2f",
+                    key=f"nat_demand_charge_{site_widget_key}",
+                    help=(
+                        f"Pre-filled regional commercial demand-charge preset "
+                        f"(${site_defaults['demand_charge_kw_mo']:.2f}/kW-mo) for {iso_code}. "
+                        "Set to $0.00 to evaluate energy-only tariffs."
+                    ),
+                )
+            with dem_col2:
+                peak_coincidence = st.number_input(
+                    "Peak Coincidence Factor (%)",
+                    min_value=float(MIN_PEAK_COINCIDENCE_PCT),
+                    max_value=float(MAX_PEAK_COINCIDENCE_PCT),
+                    value=float(site_defaults["peak_coincidence_pct"]),
+                    step=1.0,
+                    format="%.1f",
+                    key=f"nat_peak_coincidence_{site_widget_key}",
+                    help=(
+                        f"Share of site nameplate capacity ({int(ports) * kw_val:,} kW) drawn "
+                        "simultaneously during the monthly utility billing peak. Lower to model "
+                        "load management or battery peak shaving."
+                    ),
+                )
             monthly_om = st.number_input(
                 "Monthly O&M per Port ($/mo)",
                 min_value=0.0,
@@ -621,6 +744,8 @@ def _render_candidate_dossier(
                 retail_price_kwh=float(retail_price),
                 utility_cost_kwh=float(utility_cost),
                 monthly_om_per_port=float(monthly_om),
+                demand_charge_kw_mo=float(demand_charge),
+                peak_coincidence_pct=float(peak_coincidence),
             )
 
             payback_str = (
@@ -633,16 +758,27 @@ def _render_candidate_dossier(
                 if payback["five_year_roi_pct"] is not None
                 else "N/A"
             )
+            effective_utility_str = (
+                f"${payback['effective_utility_cost_kwh']:.2f}/kWh"
+                if payback["effective_utility_cost_kwh"] is not None
+                else "N/A"
+            )
 
             st.markdown("---")
             st.markdown(f"**Annual Energy Dispensed:** `{round(payback['annual_kwh']):,} kWh/yr`")
+            st.markdown(
+                f"**Billed Monthly Peak Demand:** `{payback['billed_peak_kw']:.1f} kW` "
+                f"(Load Factor: `{payback['load_factor_pct']:.1f}%`)"
+            )
             st.markdown(f"**Gross Annual Revenue:** `${round(payback['annual_revenue']):,}/yr`")
             st.markdown(
                 f"**Annual Utility & O&M Costs:** "
                 f"`${round(payback['annual_operating_cost']):,}/yr` "
                 f"(`Energy ${round(payback['annual_energy_cost']):,}` + "
+                f"`Demand ${round(payback['annual_demand_cost']):,}` + "
                 f"`O&M ${round(payback['annual_om_cost']):,}`)"
             )
+            st.markdown(f"**Effective Blended Utility Cost:** `{effective_utility_str}`")
             st.markdown(
                 f"**Annual Net Operating Income (NOI):** **`${round(payback['annual_noi']):,}/yr`**"
             )
@@ -650,31 +786,44 @@ def _render_candidate_dossier(
             st.markdown(f"**5-Year Cumulative ROI:** **`{roi_5yr_str}`**")
 
             if not payback["is_viable"]:
+                eff_utility = payback["effective_utility_cost_kwh"]
                 if retail_price <= utility_cost:
                     st.warning(
                         f"⚠️ **Not viable:** Retail charging price (`${retail_price:.2f}/kWh`) is "
-                        f"at or below blended utility energy cost (`${utility_cost:.2f}/kWh`), "
+                        f"at or below volumetric utility energy cost (`${utility_cost:.2f}/kWh`), "
                         f"producing an annual NOI of `${round(payback['annual_noi']):,}/yr`."
+                    )
+                elif eff_utility is not None and retail_price <= eff_utility:
+                    st.warning(
+                        f"⚠️ **Not viable:** Demand charges (`${demand_charge:.2f}/kW-mo` on "
+                        f"`{payback['billed_peak_kw']:.1f} kW` billed peak) lift the effective "
+                        f"blended utility cost to `{effective_utility_str}`, at or above retail "
+                        f"price (`${retail_price:.2f}/kWh`), producing an annual NOI of "
+                        f"`${round(payback['annual_noi']):,}/yr`."
                     )
                 else:
                     st.warning(
                         f"⚠️ **Not viable:** Annual NOI is "
                         f"`${round(payback['annual_noi']):,}/yr` "
-                        "(gross charging margin does not cover annual O&M expenses)."
+                        "(gross charging margin after energy and demand charges does not cover "
+                        "annual O&M expenses)."
                     )
 
             st.caption(
                 f"Assumptions: {int(ports)} x {kw_val}kW ports ({arch}) at {util_pct:.1f}% "
-                f"utilization (heuristic baseline {site_defaults['utilization_pct']:.1f}% from "
-                f"charger gap={dist_miles:.1f} mi; {iso_code} commercial rate preset "
-                f"${site_defaults['utility_rate_kwh']:.2f}/kWh). Editable heuristic estimate "
-                "(not an empirically calibrated forecast); excludes DCF discounting and peak "
-                "demand charges."
+                f"utilization and {peak_coincidence:.1f}% peak coincidence (heuristic baseline "
+                f"{site_defaults['utilization_pct']:.1f}% from charger gap={dist_miles:.1f} mi; "
+                f"{iso_code} regional heuristic presets ${site_defaults['utility_rate_kwh']:.2f}/kWh "
+                f"volumetric and ${site_defaults['demand_charge_kw_mo']:.2f}/kW-mo demand). "
+                "Editable regional heuristic estimate (not a live utility tariff quote or "
+                "empirically calibrated forecast); excludes time-of-use schedules and DCF "
+                "discounting."
             )
 
         # Populate compact preview strip in Tab 1 with live payback metrics
         preview_placeholder.markdown(
-            f"**Simple Payback:** `{payback_str}` · **5-Year ROI:** `{roi_5yr_str}`"
+            f"**Simple Payback:** `{payback_str}` · **5-Year ROI:** `{roi_5yr_str}` "
+            f"· **Blended Utility:** `{effective_utility_str}`"
         )
 
         # Persist active dossier assumptions for shortlist/comparison exports
@@ -784,6 +933,7 @@ def render_site_dossier(
     iso_loads: dict[str, tuple[float, bool, str]] | None = None,
     load_fetcher: Callable[[str], tuple[float, bool, str]] | None = None,
     ranked_df: pd.DataFrame | None = None,
+    chargers_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None = None,
     on_reset_view: Callable[[], None] | None = None,
 ) -> None:
@@ -808,6 +958,7 @@ def render_site_dossier(
             focus_point=focus_point,
             iso_loads=iso_loads,
             load_fetcher=load_fetcher,
+            chargers_df=chargers_df,
             on_zoom_to_point=on_zoom_to_point,
             on_reset_view=on_reset_view,
         )

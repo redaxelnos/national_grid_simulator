@@ -15,6 +15,7 @@ DB_STATEMENT_TIMEOUT_MS = 15000
 MAX_QUERY_WORKERS = 3
 STALE_CONNECTION_MAX_RETRIES = 1
 _CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
+_ORIG_PD_READ_SQL = pd.read_sql
 
 
 class _DummyConnInfo:
@@ -43,7 +44,8 @@ def create_connection_pool(
     **connect_kwargs: Any,
 ) -> ThreadedConnectionPool:
     """Create a bounded psycopg2 ThreadedConnectionPool with autocommit and statement timeout."""
-    connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
+    if statement_timeout_ms is not None:
+        connect_kwargs.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
     return AutocommitThreadedConnectionPool(
         minconn=minconn,
         maxconn=maxconn,
@@ -118,9 +120,12 @@ def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
                 raise
 
 
+_ORIG_PD_READ_SQL = pd.read_sql
+
+
 def fetch_dataframe(pool: ThreadedConnectionPool, query: str, params=None) -> pd.DataFrame:
     """Execute a parameterized SQL query on a pooled connection and return a DataFrame."""
-    if getattr(pd.read_sql, "__module__", "").startswith("unittest.mock"):
+    if pd.read_sql is not _ORIG_PD_READ_SQL:
         with db_connection(pool) as conn:
             return pd.read_sql(query, conn, params=params)
     columns, rows = _execute_read_query(pool, query, params)

@@ -1025,3 +1025,242 @@ def test_float_coercion_helpers_preserve_1d_error_messages_and_none_handling():
 
     with pytest.raises(ValueError, match=r"^Input sequences must be one-dimensional\.$"):
         classify_distance_tiers([[1.0, 2.0]])
+
+
+def test_probe_eia_region_load_enforces_total_budget_on_timeouts_and_503():
+    """Timeout and HTTP 503 retries stay strictly within total_budget and redact API keys."""
+    from grid_domain.iso import (
+        DEFAULT_EIA_RETRIES,
+        DEFAULT_EIA_TIMEOUT,
+        DEFAULT_EIA_TOTAL_BUDGET_SECONDS,
+        EIA_CACHE_TTL_SECONDS,
+    )
+
+    # Canonical defaults guardrails
+    assert BASELINE_REGION_LOAD_PCT == 70.0
+    assert EIA_CACHE_TTL_SECONDS == 3600
+    assert DEFAULT_EIA_MAX_WORKERS == 8
+    assert DEFAULT_EIA_TOTAL_BUDGET_SECONDS == 8.0
+    assert DEFAULT_EIA_RETRIES == 1
+    assert isinstance(DEFAULT_EIA_TIMEOUT, tuple) and len(DEFAULT_EIA_TIMEOUT) == 2
+    assert sum(DEFAULT_EIA_TIMEOUT) <= DEFAULT_EIA_TOTAL_BUDGET_SECONDS
+
+    secret = "CANARY_SECRET_EIA_KEY_9911"
+
+    # 1. Simulated timeouts respect total_budget and clamp per-attempt timeout
+    timeout_calls: list[object] = []
+    timeout_session = MagicMock()
+
+    def _slow_timeout(url, *, params=None, headers=None, timeout=None):
+        timeout_calls.append(timeout)
+        time.sleep(0.18)
+        raise requests.Timeout(f"read timed out for {url}?api_key={secret}")
+
+    timeout_session.get.side_effect = _slow_timeout
+
+    start = time.monotonic()
+    probe = probe_eia_region_load(
+        "PJM",
+        api_key=secret,
+        session=timeout_session,
+        timeout=(0.2, 0.3),
+        retries=5,
+        backoffs=(0.15, 0.15, 0.15, 0.15, 0.15),
+        total_budget=0.30,
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 1.0
+    assert probe["attempts"] == 1, (
+        "Retry must be aborted when remaining budget (<=0.12s) cannot cover backoff (0.15s)"
+    )
+    assert probe["computed_load_pct"] is None
+    assert probe["error"] is not None
+    assert secret not in probe["error"]
+    assert "api_key=[REDACTED]" in probe["error"]
+
+    # 2. Simulated HTTP 503 retries at most once with default retries=1 and stops within budget
+    http_503_calls = 0
+    session_503 = MagicMock()
+
+    def _http_503(url, *, params=None, headers=None, timeout=None):
+        nonlocal http_503_calls
+        http_503_calls += 1
+        resp = MagicMock()
+        resp.status_code = 503
+        resp.text = f"Service Unavailable api_key={secret}"
+        return resp
+
+    session_503.get.side_effect = _http_503
+    start_503 = time.monotonic()
+    probe_503 = probe_eia_region_load(
+        "PJM",
+        api_key=secret,
+        session=session_503,
+        backoffs=(0.05,),
+        total_budget=2.0,
+    )
+    elapsed_503 = time.monotonic() - start_503
+
+    assert http_503_calls == 2
+    assert probe_503["attempts"] == 2
+    assert probe_503["http_status"] == 503
+    assert elapsed_503 < 1.0
+    assert secret not in str(probe_503["error"])
+    assert "api_key=[REDACTED]" in str(probe_503["error"])
+
+    # 3. Regression check: many configured retries cannot exceed total_budget
+    many_calls = 0
+    many_session = MagicMock()
+
+    def _slow_503(url, *, params=None, headers=None, timeout=None):
+        nonlocal many_calls
+        many_calls += 1
+        time.sleep(0.12)
+        resp = MagicMock()
+        resp.status_code = 503
+        resp.text = "503 Service Unavailable"
+        return resp
+
+    many_session.get.side_effect = _slow_503
+    reg_start = time.monotonic()
+    reg_probe = probe_eia_region_load(
+        "MISO",
+        api_key=secret,
+        session=many_session,
+        timeout=(0.2, 0.2),
+        retries=8,
+        backoffs=(0.02,) * 8,
+        total_budget=0.28,
+    )
+    reg_elapsed = time.monotonic() - reg_start
+    assert many_calls <= 3
+    assert reg_probe["attempts"] == many_calls
+    assert reg_elapsed < 0.6
+
+
+def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
+    """Multi-ISO worker threads without Streamlit ScriptRunContext preserve stale-cache fallback."""
+    import streamlit as st
+
+    import simulator.data_access as da
+    from grid_domain.iso import clear_last_good_iso_loads
+
+    clear_last_good_iso_loads()
+    da.get_eia_telemetry_manager().shutdown(wait=True, timeout=2.0)
+    st.cache_resource.clear()
+    st.cache_data.clear()
+
+    phase = {"fail_codes": set(), "loads": {"PJM": 84.2, "MISO": 76.5, "ERCO": 91.3}}
+
+    def _fake_probe(respondent: str, **_kwargs):
+        if respondent in phase["fail_codes"]:
+            return {
+                "respondent": respondent,
+                "http_status": 503,
+                "computed_load_pct": None,
+                "latest_period": None,
+                "error": "Service Unavailable",
+            }
+        return {
+            "respondent": respondent,
+            "http_status": 200,
+            "computed_load_pct": phase["loads"][respondent],
+            "latest_period": "2026-12-30T12",
+            "error": None,
+        }
+
+    try:
+        with patch.object(da, "probe_eia_endpoint", side_effect=_fake_probe):
+            # Phase 1: Live multi-ISO fetch populates background snapshots without ScriptRunContext
+            fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert da.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
+            live_loads = fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert live_loads["PJM"][0] == 84.2 and live_loads["PJM"][1] is True
+            assert live_loads["MISO"][0] == 76.5 and live_loads["MISO"][1] is True
+            assert live_loads["ERCO"][0] == 91.3 and live_loads["ERCO"][1] is True
+
+            # Phase 2: Cache expires; MISO & ERCO fail while PJM updates live
+            da._fetch_eia_cached.clear()
+            phase["fail_codes"] = {"MISO", "ERCO"}
+            phase["loads"]["PJM"] = 85.0
+
+            fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert da.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
+            fallback_loads = fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert fallback_loads["PJM"][0] == 85.0 and fallback_loads["PJM"][1] is True
+            assert fallback_loads["MISO"][0] == 76.5
+            assert fallback_loads["MISO"][1] is True
+            assert "Stale cache" in fallback_loads["MISO"][2]
+            assert fallback_loads["ERCO"][0] == 91.3
+            assert fallback_loads["ERCO"][1] is True
+            assert "Stale cache" in fallback_loads["ERCO"][2]
+    finally:
+        da.get_eia_telemetry_manager().shutdown(wait=True, timeout=2.0)
+        clear_last_good_iso_loads()
+        st.cache_resource.clear()
+        st.cache_data.clear()
+
+
+def test_fetch_loads_for_iso_codes_enforces_batch_deadline_when_worker_hangs():
+    """Hung ISO worker returns stale/baseline fallback at batch deadline without stalling caller."""
+    from grid_domain.iso import clear_last_good_iso_loads, record_last_good_iso_load
+
+    clear_last_good_iso_loads()
+    release_hung = threading.Event()
+
+    def _fetch_with_hang(code: str) -> tuple[float, bool, str]:
+        if code == "ERCO":
+            release_hung.wait(timeout=5.0)
+            return (99.9, True, "Late ERCO")
+        return (83.0 if code == "PJM" else 75.5, True, f"Live EIA-930 ({code})")
+
+    try:
+        # 1. Without prior last-good reading -> hung ISO returns baseline fallback
+        start = time.monotonic()
+        loads = fetch_loads_for_iso_codes(
+            ["PJM", "ERCO", "MISO"],
+            _fetch_with_hang,
+            timeout=0.25,
+        )
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 1.0, f"Batch fetch waited on hung worker: {elapsed:.3f}s"
+        assert list(loads.keys()) == ["PJM", "ERCO", "MISO"]
+        assert loads["PJM"] == (83.0, True, "Live EIA-930 (PJM)")
+        assert loads["MISO"] == (75.5, True, "Live EIA-930 (MISO)")
+        assert loads["ERCO"][0] == BASELINE_REGION_LOAD_PCT
+        assert loads["ERCO"][1] is False
+        assert "timeout" in loads["ERCO"][2].lower()
+
+        # 2. With prior last-good reading -> hung ISO returns stale-cache fallback
+        record_last_good_iso_load("ERCO", 89.4, "EIA-930 ERCO (2026-12-30T11)")
+        start_stale = time.monotonic()
+        loads_stale = fetch_loads_for_iso_codes(
+            ["PJM", "ERCO", "MISO"],
+            _fetch_with_hang,
+            timeout=0.25,
+        )
+        elapsed_stale = time.monotonic() - start_stale
+
+        assert elapsed_stale < 1.0
+        assert loads_stale["PJM"] == (83.0, True, "Live EIA-930 (PJM)")
+        assert loads_stale["MISO"] == (75.5, True, "Live EIA-930 (MISO)")
+        assert loads_stale["ERCO"][0] == 89.4
+        assert loads_stale["ERCO"][1] is True
+        assert "Stale cache" in loads_stale["ERCO"][2]
+    finally:
+        release_hung.set()
+        clear_last_good_iso_loads()

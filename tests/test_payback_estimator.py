@@ -13,11 +13,19 @@ def test_all_iso_footprints_have_commercial_rate_presets():
     for key, data in ngs.ISO_FOOTPRINTS.items():
         code = data["code"]
         assert code in ngs.ISO_COMMERCIAL_RATE_PRESETS, f"Missing rate preset for {key} ({code})"
+        assert code in ngs.ISO_DEMAND_CHARGE_PRESETS, f"Missing demand preset for {key} ({code})"
         defaults = ngs.estimate_national_site_defaults(dist_miles=2.0, iso_code=code)
         assert defaults["utility_rate_kwh"] == ngs.ISO_COMMERCIAL_RATE_PRESETS[code]
         assert defaults["utility_rate_kwh"] > 0.0
+        assert defaults["demand_charge_kw_mo"] == ngs.ISO_DEMAND_CHARGE_PRESETS[code]
+        assert defaults["demand_charge_kw_mo"] > 0.0
         assert defaults["retail_price_kwh"] > defaults["utility_rate_kwh"]
         assert 5.0 <= defaults["utilization_pct"] <= 35.0
+        assert (
+            ngs.MIN_PEAK_COINCIDENCE_PCT
+            <= defaults["peak_coincidence_pct"]
+            <= ngs.MAX_PEAK_COINCIDENCE_PCT
+        )
 
 
 def test_estimate_national_site_defaults_iso_rates_and_gap_sensitivity():
@@ -29,17 +37,25 @@ def test_estimate_national_site_defaults_iso_rates_and_gap_sensitivity():
     caiso_defaults = ngs.estimate_national_site_defaults(dist_miles=2.5, iso_code=caiso_code)
     bpa_defaults = ngs.estimate_national_site_defaults(dist_miles=2.5, iso_code=bpa_code)
     assert caiso_defaults["utility_rate_kwh"] > bpa_defaults["utility_rate_kwh"]
+    assert caiso_defaults["demand_charge_kw_mo"] > bpa_defaults["demand_charge_kw_mo"]
 
     near = ngs.estimate_national_site_defaults(dist_miles=0.2, iso_code="PJM")
     far = ngs.estimate_national_site_defaults(dist_miles=4.5, iso_code="PJM")
     assert far["utilization_pct"] > near["utilization_pct"]
     assert 5.0 <= near["utilization_pct"] <= 35.0
     assert 5.0 <= far["utilization_pct"] <= 35.0
+    assert far["peak_coincidence_pct"] >= near["peak_coincidence_pct"]
 
     # Unknown ISO and NaN/None distance fall back cleanly
     fallback = ngs.estimate_national_site_defaults(dist_miles=None, iso_code="UNKNOWN_ISO")
     assert fallback["utility_rate_kwh"] == ngs.DEFAULT_NATIONAL_UTILITY_RATE_KWH
+    assert fallback["demand_charge_kw_mo"] == ngs.DEFAULT_NATIONAL_DEMAND_CHARGE_KW
     assert 5.0 <= fallback["utilization_pct"] <= 35.0
+    assert (
+        ngs.MIN_PEAK_COINCIDENCE_PCT
+        <= fallback["peak_coincidence_pct"]
+        <= ngs.MAX_PEAK_COINCIDENCE_PCT
+    )
 
 
 def test_calculate_national_section_30c_credit_rules():
@@ -119,6 +135,165 @@ def test_calculate_payback_metrics_viable_and_non_viable():
     assert zero_noi["annual_noi"] == 0.0
     assert zero_noi["is_viable"] is False
     assert zero_noi["simple_payback_years"] is None
+
+
+def test_calculate_payback_metrics_demand_charges_and_peak_coincidence():
+    baseline = ngs.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=400000.0,
+        utilization_pct=16.0,
+        retail_price_kwh=0.50,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+    )
+    assert baseline["annual_demand_cost"] == 0.0
+    assert baseline["annual_fixed_utility_cost"] == 0.0
+    assert math.isclose(baseline["effective_utility_cost_kwh"], 0.15)
+
+    with_demand = ngs.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=400000.0,
+        utilization_pct=16.0,
+        retail_price_kwh=0.50,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+        demand_charge_kw_mo=22.0,
+        peak_coincidence_pct=70.0,
+        monthly_fixed_utility_charge=500.0,
+    )
+    assert math.isclose(with_demand["billed_peak_kw"], 420.0)
+    assert math.isclose(with_demand["annual_demand_cost"], 420.0 * 22.0 * 12.0)
+    assert math.isclose(with_demand["annual_fixed_utility_cost"], 6000.0)
+    assert with_demand["annual_operating_cost"] > baseline["annual_operating_cost"]
+    assert with_demand["annual_noi"] < baseline["annual_noi"]
+    assert with_demand["is_viable"] is True
+    assert with_demand["simple_payback_years"] > baseline["simple_payback_years"]
+    assert with_demand["effective_utility_cost_kwh"] > 0.15
+    assert math.isclose(with_demand["load_factor_pct"], (16.0 / 70.0) * 100.0)
+
+    # Lowering peak coincidence factor (peak shaving) improves NOI and blended utility cost
+    shaved = ngs.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=400000.0,
+        utilization_pct=16.0,
+        retail_price_kwh=0.50,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+        demand_charge_kw_mo=22.0,
+        peak_coincidence_pct=45.0,
+        monthly_fixed_utility_charge=500.0,
+    )
+    assert shaved["billed_peak_kw"] < with_demand["billed_peak_kw"]
+    assert shaved["annual_demand_cost"] < with_demand["annual_demand_cost"]
+    assert shaved["effective_utility_cost_kwh"] < with_demand["effective_utility_cost_kwh"]
+    assert shaved["annual_noi"] > with_demand["annual_noi"]
+    assert shaved["load_factor_pct"] > with_demand["load_factor_pct"]
+
+    # High demand charge drives NOI <= 0 -> non-viable, simple_payback_years is None
+    demand_crushed = ngs.calculate_payback_metrics(
+        ports=4,
+        power_kw=150.0,
+        net_capex=400000.0,
+        utilization_pct=16.0,
+        retail_price_kwh=0.50,
+        utility_cost_kwh=0.15,
+        monthly_om_per_port=250.0,
+        demand_charge_kw_mo=75.0,
+        peak_coincidence_pct=80.0,
+    )
+    assert demand_crushed["annual_noi"] <= 0.0
+    assert demand_crushed["is_viable"] is False
+    assert demand_crushed["simple_payback_years"] is None
+
+
+def test_dossier_payback_demand_charge_controls_and_active_hub_apptest():
+    from streamlit.testing.v1 import AppTest
+
+    candidate_script = """
+from grid_domain.dossier import render_site_dossier
+
+site = {
+    "site_title": "CAISO Test Fuel Station",
+    "source_lon": -119.5,
+    "source_lat": 37.2,
+    "nearest_charger": "Fresno DCFC",
+    "target_lon": -119.6,
+    "target_lat": 37.25,
+    "status": "EV Desert (>2.0 mi)",
+    "dist_miles": 2.8,
+    "trans_dist_miles": 1.1,
+    "real_grid_stress": 94.3,
+    "is_j40_dac": True,
+    "is_30c_eligible": True,
+    "j40_status": "Yes (CEJST v1.0 DAC)",
+    "section_30c_status": "Yes (Eligible 30C Tract)",
+}
+render_site_dossier(
+    selected_site=site,
+    site_type="candidate",
+    iso_loads={"CISO": (78.4, True, "EIA-930")},
+)
+"""
+    at = AppTest.from_string(candidate_script, default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    all_md = "\n".join(m.value for m in at.markdown)
+    assert "Billed Monthly Peak Demand:" in all_md
+    assert "Demand $" in all_md
+    assert "Effective Blended Utility Cost:" in all_md
+    assert "Blended Utility:" in all_md
+
+    util_input = next(n for n in at.number_input if "Utility Cost" in n.label)
+    assert "CISO" in util_input.label
+    assert math.isclose(util_input.value, 0.26, abs_tol=1e-6)
+
+    demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+    assert "CISO" in demand_input.label
+    assert math.isclose(demand_input.value, ngs.ISO_DEMAND_CHARGE_PRESETS["CISO"], abs_tol=1e-6)
+
+    coincidence_input = next(n for n in at.number_input if "Peak Coincidence" in n.label)
+    assert ngs.MIN_PEAK_COINCIDENCE_PCT <= coincidence_input.value <= ngs.MAX_PEAK_COINCIDENCE_PCT
+
+    # Lower peak coincidence to simulate peak shaving
+    coincidence_input.set_value(35.0).run()
+    assert not at.exception
+    assert "210.0 kW" in "\n".join(m.value for m in at.markdown)
+
+    # Raise demand charge until annual NOI is negative -> non-viable warning
+    demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+    demand_input.set_value(95.0).run()
+    assert not at.exception
+    assert "Not viable" in "\n".join(m.value for m in at.markdown)
+    assert "Demand charges" in "\n".join(w.value for w in at.warning)
+
+    # Active charger hub dossier remains unchanged
+    hub_script = """
+from grid_domain.dossier import render_site_dossier
+
+hub = {
+    "site_title": "Fresno DCFC",
+    "lat": 37.25,
+    "lon": -119.6,
+    "ev_network": "Electrify America",
+    "ports": 6,
+    "ports_display": "6 DCFC ports",
+    "site_iso_code": "CISO",
+    "site_iso_name": "CAISO (California ISO)",
+    "site_load_display": "78.4% (Live EIA)",
+}
+render_site_dossier(selected_site=hub, site_type="charger")
+"""
+    at_hub = AppTest.from_string(hub_script, default_timeout=20)
+    at_hub.run()
+    assert not at_hub.exception
+    hub_md = "\n".join(m.value for m in at_hub.markdown)
+    assert "Verified active load profile" in hub_md
+    assert "Billed Monthly Peak Demand:" not in hub_md
+    assert not any("Demand Charge" in n.label for n in at_hub.number_input)
 
 
 def test_streamlit_national_drawer_candidate_and_charger():
@@ -204,22 +379,43 @@ def test_streamlit_national_drawer_candidate_and_charger():
         assert "Section 30C Credit (Planning Estimate):" in all_markdown
         assert "Net Project CAPEX (Est.):" in all_markdown
         assert "Annual Energy Dispensed:" in all_markdown
+        assert "Billed Monthly Peak Demand:" in all_markdown
         assert "Gross Annual Revenue:" in all_markdown
         assert "Annual Utility & O&M Costs:" in all_markdown
+        assert "Demand $" in all_markdown
+        assert "Effective Blended Utility Cost:" in all_markdown
         assert "Annual Net Operating Income (NOI):" in all_markdown
         assert "Simple Payback Period:" in all_markdown
         assert "5-Year Cumulative ROI:" in all_markdown
 
-        # Verify CAISO utility rate preset ($0.26/kWh) pre-filled
+        # Verify CAISO utility rate ($0.26/kWh) and demand charge ($22.00/kW-mo) presets pre-filled
         util_cost_input = next(n for n in at.number_input if "Utility Cost" in n.label)
         assert "CISO" in util_cost_input.label
         assert math.isclose(util_cost_input.value, 0.26, abs_tol=1e-6)
 
-        # Toggle architecture, Section 30C, and set retail price below utility cost
+        demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+        assert "CISO" in demand_input.label
+        assert math.isclose(demand_input.value, ngs.ISO_DEMAND_CHARGE_PRESETS["CISO"], abs_tol=1e-6)
+
+        coincidence_input = next(n for n in at.number_input if "Peak Coincidence" in n.label)
+        assert (
+            ngs.MIN_PEAK_COINCIDENCE_PCT <= coincidence_input.value <= ngs.MAX_PEAK_COINCIDENCE_PCT
+        )
+
+        # Toggle architecture, stress-test high demand charge -> non-viable warning
         arch_select = next(s for s in at.selectbox if s.label == "Infrastructure Architecture")
         arch_select.select("Prefabricated Skid (Tesla PSU / NEVI)").run()
         assert not at.exception
 
+        demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+        demand_input.set_value(85.0).run()
+        assert not at.exception
+        assert "Not viable" in "\n".join(m.value for m in at.markdown)
+        assert "Demand charges" in "\n".join(w.value for w in at.warning)
+
+        # Reset demand charge and set retail price below volumetric utility cost
+        demand_input = next(n for n in at.number_input if "Demand Charge" in n.label)
+        demand_input.set_value(22.0).run()
         retail_input = next(n for n in at.number_input if "Retail Price" in n.label)
         retail_input.set_value(0.10).run()
         assert not at.exception
@@ -261,3 +457,4 @@ def test_streamlit_national_drawer_candidate_and_charger():
         charger_md = "\n".join(m.value for m in at_charger.markdown)
         assert "Verified active load profile" in charger_md
         assert "Annual Energy Dispensed:" not in charger_md
+        assert "Billed Monthly Peak Demand:" not in charger_md
