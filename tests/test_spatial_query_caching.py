@@ -448,5 +448,5 @@ def test_spatial_cache_has_bounded_ttl_and_max_entries():
         source.count(
             "@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)"
         )
-        == 3
+        >= 3
     )

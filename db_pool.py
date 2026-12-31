@@ -193,12 +193,16 @@ def merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Dat
     target_cols = ["nearest_charger", "target_lon", "target_lat"]
     if "nearest_charger_ports" in df.columns:
         target_cols.append("nearest_charger_ports")
+    if "nearest_charger_network" in df.columns:
+        target_cols.append("nearest_charger_network")
     target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
     target_chargers["station_name"] = target_chargers["nearest_charger"]
     if "nearest_charger_ports" in target_chargers.columns:
         target_chargers["ports"] = target_chargers["nearest_charger_ports"]
     else:
-        target_chargers["ports"] = 4
+        target_chargers["ports"] = None
+    if "nearest_charger_network" in target_chargers.columns:
+        target_chargers["ev_network"] = target_chargers["nearest_charger_network"]
     target_chargers["lon"] = target_chargers["target_lon"]
     target_chargers["lat"] = target_chargers["target_lat"]
     return pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
