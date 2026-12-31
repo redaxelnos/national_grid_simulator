@@ -172,6 +172,7 @@ from simulator import (
     MAX_TRANSMISSION_ROWS,
     PDK_STYLE_MAP,
     URL_WARNINGS_STATE_KEY,
+    _build_site_index_cached,
     _compute_suitability_scores_cached,
     _dataset_frame_signature,
     _enrich_active_chargers_cached,
@@ -310,12 +311,6 @@ from simulator import (
 )
 from simulator import (
     _get_secret_with_source as _get_secret_with_source,
-)
-from simulator import (
-    _is_conn_closed as _is_conn_closed,
-)
-from simulator import (
-    _is_connection_error as _is_connection_error,
 )
 from simulator import (
     _iso_loads_from_key as _iso_loads_from_key,
@@ -1050,6 +1045,14 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
     # ---------------------------------------------------------
+    site_index = _build_site_index_cached(
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        iso_loads_key,
+        ranked_df,
+        chargers_df,
+    )
     selected_site, site_type = parse_map_selection(map_selection)
     resolved_site, resolved_site_type = render_dossier_section(
         selected_site=selected_site,
@@ -1065,6 +1068,7 @@ def render_app() -> None:
         summary_iso_loads=summary_iso_loads,
         load_fetcher=fetch_real_time_grid_load,
         comparison_basket=comparison_basket,
+        site_index=site_index,
         st_mod=st,
     )
 
