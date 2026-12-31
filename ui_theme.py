@@ -47,9 +47,9 @@ THEME_TOKENS: dict[str, str] = {
 
 DEFAULT_BASEMAP_STYLE = "Dark Matter"
 
-# Basemap-aware non-text layer palettes (WCAG 2.2 SC 1.4.11, G207, G209).
-# - Dark Matter (#1c1f26): neon overlays (6.16:1 to 10.72:1 contrast)
-# - Voyager (#f5f3ef) / Positron (#f2f2f2): deep tones (4.85:1 to 6.66:1 contrast)
+# Basemap-aware non-text layer palettes (WCAG 2.2 SC 1.4.11, G207, G209; SC 1.4.3).
+# - Dark Matter (#1c1f26): neon overlays (6.16:1 to 12.14:1 contrast) + dark legend (#161b22)
+# - Voyager (#f5f3ef) / Positron (#f2f2f2): deep tones (4.64:1 to 7.01:1 contrast) + light legend (#f8f9fa)
 BASEMAP_PALETTES: dict[str, dict[str, object]] = {
     "Dark Matter": {
         "surface_hex": "#1c1f26",
@@ -59,6 +59,17 @@ BASEMAP_PALETTES: dict[str, dict[str, object]] = {
         "hub_hex": "#56E39F",
         "warn_hex": "#FFB300",
         "cyan_hex": "#00E5FF",
+        "pinned_ring_hex": "#00ff88",
+        "pinned_ring_rgba": [0, 255, 136, 255],
+        "boundary_stroke_hex": "#58a6ff",
+        "boundary_fill_hex": "#58a6ff",
+        "arc_min_alpha": 165,
+        "legend_bg_hex": "#161b22",
+        "legend_border_hex": "#6e7681",
+        "legend_text_hex": "#f0f6fc",
+        "legend_heading_hex": "#c9d1d9",
+        "legend_muted_hex": "#9fb1c4",
+        "legend_swatch_border_hex": "#f0f6fc",
         "critical_rgba": [255, 107, 158, 255],
         "moderate_rgba": [245, 166, 35, 245],
         "prime_rgba": [86, 180, 233, 235],
@@ -80,6 +91,17 @@ BASEMAP_PALETTES: dict[str, dict[str, object]] = {
         "hub_hex": "#006B44",
         "warn_hex": "#8A5300",
         "cyan_hex": "#006478",
+        "pinned_ring_hex": "#005F3C",
+        "pinned_ring_rgba": [0, 95, 60, 255],
+        "boundary_stroke_hex": "#0969da",
+        "boundary_fill_hex": "#0969da",
+        "arc_min_alpha": 195,
+        "legend_bg_hex": "#f8f9fa",
+        "legend_border_hex": "#6e7681",
+        "legend_text_hex": "#1f2328",
+        "legend_heading_hex": "#24292f",
+        "legend_muted_hex": "#4b5563",
+        "legend_swatch_border_hex": "#1f2328",
         "critical_rgba": [176, 0, 58, 255],
         "moderate_rgba": [154, 91, 0, 245],
         "prime_rgba": [0, 90, 141, 240],
@@ -101,6 +123,17 @@ BASEMAP_PALETTES: dict[str, dict[str, object]] = {
         "hub_hex": "#006B44",
         "warn_hex": "#8A5300",
         "cyan_hex": "#006478",
+        "pinned_ring_hex": "#005F3C",
+        "pinned_ring_rgba": [0, 95, 60, 255],
+        "boundary_stroke_hex": "#0969da",
+        "boundary_fill_hex": "#0969da",
+        "arc_min_alpha": 195,
+        "legend_bg_hex": "#f8f9fa",
+        "legend_border_hex": "#6e7681",
+        "legend_text_hex": "#1f2328",
+        "legend_heading_hex": "#24292f",
+        "legend_muted_hex": "#4b5563",
+        "legend_swatch_border_hex": "#1f2328",
         "critical_rgba": [176, 0, 58, 255],
         "moderate_rgba": [154, 91, 0, 245],
         "prime_rgba": [0, 90, 141, 240],

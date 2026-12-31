@@ -25,6 +25,7 @@ from simulator.data_access import (
     _get_secret,
     validate_custom_polygon,
 )
+from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 try:
     import a11y_controls as _a11y_controls
@@ -277,13 +278,16 @@ def create_folium_map(
     ).add_to(m)
     active_geojson = saved_geojson if saved_geojson is not None else boundary_geojson
     if active_geojson:
+        palette = get_basemap_palette(style_key)
+        boundary_stroke = str(palette["boundary_stroke_hex"])
+        boundary_fill = str(palette["boundary_fill_hex"])
         folium.GeoJson(
             active_geojson,
             name="Active Custom Boundary",
-            style_function=lambda _: {
-                "color": "#58a6ff",
+            style_function=lambda _, stroke=boundary_stroke, fill=boundary_fill: {
+                "color": stroke,
                 "weight": 2,
-                "fillColor": "#58a6ff",
+                "fillColor": fill,
                 "fillOpacity": 0.15,
             },
         ).add_to(m)
@@ -416,6 +420,7 @@ def _append_guarded_arc_layer(
     lod_notes: dict[str, Any],
     top_n_arcs: int = DEFAULT_TOP_N_ARCS,
     is_stress_mode: bool = True,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> None:
     if not (
         show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty
@@ -458,12 +463,17 @@ def _append_guarded_arc_layer(
         (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
     )
 
+    palette = get_basemap_palette(basemap_style)
+    arc_min_alpha = int(palette["arc_min_alpha"])
+    arc_max_alpha = max(arc_min_alpha, 240)
+    fallback_arc = list(palette["arc_critical_rgba"])
+
     arc_df["arc_width"] = (1.1 + norm * 3.9).round(2)
     arc_df["arc_height"] = (0.35 + norm * 0.90).round(2)
     arc_df["arc_color"] = [
-        [c[0], c[1], c[2], int(70 + n * 145)]
+        [c[0], c[1], c[2], int(arc_min_alpha + n * (arc_max_alpha - arc_min_alpha))]
         if isinstance(c, (list, tuple)) and len(c) >= 3
-        else [255, 107, 158, 180]
+        else list(fallback_arc)
         for c, n in zip(arc_df["arc_color"], norm, strict=True)
     ]
 
@@ -499,6 +509,7 @@ def _append_pinned_sites_highlight_layer(
     layers: list[pdk.Layer],
     pinned_sites: Sequence[Mapping[str, Any]] | None,
     lod_notes: dict[str, Any],
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> None:
     """Append a distinct high-contrast ring overlay for all pinned comparison finalists."""
     if not pinned_sites:
@@ -528,6 +539,7 @@ def _append_pinned_sites_highlight_layer(
         return
 
     pinned_df = pd.DataFrame(rows)
+    pinned_ring_rgba = list(get_basemap_palette(basemap_style)["pinned_ring_rgba"])
     layers.append(
         pdk.Layer(
             "ScatterplotLayer",
@@ -536,7 +548,7 @@ def _append_pinned_sites_highlight_layer(
             get_position=["source_lon", "source_lat"],
             filled=False,
             stroked=True,
-            get_line_color=[0, 255, 136, 255],
+            get_line_color=pinned_ring_rgba,
             get_line_width=3.5,
             line_width_units="pixels",
             radius_units="meters",
@@ -568,6 +580,7 @@ def build_viewport_deck_layers(
     force_arcs: bool = False,
     focus_point: tuple[float, float] | None = None,
     pinned_sites: Sequence[Mapping[str, Any]] | None = None,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
     lod_notes: dict[str, Any] = {
@@ -670,8 +683,11 @@ def build_viewport_deck_layers(
             lod_notes=lod_notes,
             top_n_arcs=top_n_arcs,
             is_stress_mode=is_stress_mode,
+            basemap_style=basemap_style,
         )
-        _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
+        _append_pinned_sites_highlight_layer(
+            layers, pinned_sites, lod_notes, basemap_style=basemap_style
+        )
         return layers, lod_notes
 
     # Point/Column views (bucketed LOD default or uncapped all points)
@@ -710,6 +726,7 @@ def build_viewport_deck_layers(
         lod_notes=lod_notes,
         top_n_arcs=top_n_arcs,
         is_stress_mode=is_stress_mode,
+        basemap_style=basemap_style,
     )
 
     if show_candidates and cand_render is not None and not cand_render.empty:
@@ -832,7 +849,9 @@ def build_viewport_deck_layers(
             )
         )
 
-    _append_pinned_sites_highlight_layer(layers, pinned_sites, lod_notes)
+    _append_pinned_sites_highlight_layer(
+        layers, pinned_sites, lod_notes, basemap_style=basemap_style
+    )
     return layers, lod_notes
 
 

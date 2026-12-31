@@ -161,3 +161,157 @@ def test_accessible_css_preserves_folium_light_mode_selectors_after_iframe_retit
     assert 'iframe[data-a11y-folium-map="true"]' in css
     assert 'iframe[title*="Custom Boundary Drawing Map"]' in css
     assert "color-scheme: light;" in css
+
+
+def _composite_rgba_over_hex(rgba: list[int], bg_hex: str) -> str:
+    h = bg_hex.lstrip("#")
+    br, bg, bb = (int(h[i : i + 2], 16) for i in (0, 2, 4))
+    alpha = rgba[3] / 255.0
+    r = round(rgba[0] * alpha + br * (1.0 - alpha))
+    g = round(rgba[1] * alpha + bg * (1.0 - alpha))
+    b = round(rgba[2] * alpha + bb * (1.0 - alpha))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def test_basemap_overlays_arcs_boundaries_and_legends_meet_wcag_contrast() -> None:
+    import pandas as pd
+
+    from simulator.map_rendering import build_viewport_deck_layers, create_folium_map
+
+    sample_geojson = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-80.1, 40.3], [-79.8, 40.3], [-79.8, 40.6], [-80.1, 40.6], [-80.1, 40.3]]
+        ],
+    }
+
+    for style_name, palette in BASEMAP_PALETTES.items():
+        map_surface = str(palette["surface_hex"])
+        legend_bg = str(palette["legend_bg_hex"])
+        legend_border = str(palette["legend_border_hex"])
+        arc_min_alpha = int(palette["arc_min_alpha"])
+
+        # 1. Pinned ring & Folium boundary stroke >= 3:1 on map surface
+        assert _contrast_ratio(str(palette["pinned_ring_hex"]), map_surface) >= 3.0, style_name
+        assert _contrast_ratio(str(palette["boundary_stroke_hex"]), map_surface) >= 3.0, style_name
+
+        # 2. Lowest-alpha arcs composite to >= 3:1 against the basemap surface
+        for arc_key in (
+            "arc_critical_rgba",
+            "arc_moderate_rgba",
+            "arc_prime_rgba",
+            "arc_target_rgba",
+        ):
+            rgb = list(palette[arc_key])[:3]
+            composited = _composite_rgba_over_hex([*rgb, arc_min_alpha], map_surface)
+            ratio = _contrast_ratio(composited, map_surface)
+            assert ratio >= 3.0, (
+                f"{style_name} {arc_key} at min alpha {arc_min_alpha} composites to "
+                f"{composited} ({ratio:.2f}:1 < 3.0:1 on {map_surface})"
+            )
+
+        # 3. Legend swatches >= 3:1 on legend surface, text >= 4.5:1, border >= 3:1 on chrome & card
+        for swatch_key in (
+            "critical_hex",
+            "moderate_hex",
+            "prime_hex",
+            "hub_hex",
+            "pinned_ring_hex",
+        ):
+            ratio = _contrast_ratio(str(palette[swatch_key]), legend_bg)
+            assert ratio >= 3.0, (
+                f"{style_name} legend swatch {swatch_key}={palette[swatch_key]} "
+                f"on {legend_bg} is {ratio:.2f}:1 (< 3.0:1)"
+            )
+
+        for text_key in ("legend_text_hex", "legend_heading_hex", "legend_muted_hex"):
+            ratio = _contrast_ratio(str(palette[text_key]), legend_bg)
+            assert ratio >= 4.5, (
+                f"{style_name} legend text {text_key}={palette[text_key]} "
+                f"on {legend_bg} is {ratio:.2f}:1 (< 4.5:1)"
+            )
+
+        assert _contrast_ratio(legend_border, legend_bg) >= 3.0, style_name
+        assert _contrast_ratio(legend_border, THEME_TOKENS["bg_primary"]) >= 3.0, style_name
+
+        # 4. Folium boundary renders the basemap-matched stroke
+        folium_map = create_folium_map(
+            style_name,
+            [40.44, -79.99],
+            10,
+            boundary_geojson=sample_geojson,
+        )
+        folium_html = folium_map.get_root().render()
+        assert str(palette["boundary_stroke_hex"]).lower() in folium_html.lower()
+
+        # 5. PyDeck layers apply basemap-aware pinned ring color and arc_min_alpha
+        cand_df = pd.DataFrame(
+            [
+                {
+                    "source_lon": -79.99,
+                    "source_lat": 40.44,
+                    "target_lon": -79.95,
+                    "target_lat": 40.45,
+                    "dist_miles": 2.5,
+                    "real_grid_stress": 85.0,
+                    "suitability_score": 90.0,
+                    "elevation": 900.0,
+                    "pillar_color": list(palette["critical_rgba"]),
+                    "arc_color": list(palette["arc_critical_rgba"]),
+                    "arc_target_color": list(palette["arc_target_rgba"]),
+                },
+                {
+                    "source_lon": -79.98,
+                    "source_lat": 40.43,
+                    "target_lon": -79.95,
+                    "target_lat": 40.45,
+                    "dist_miles": 1.2,
+                    "real_grid_stress": 70.0,
+                    "suitability_score": 40.0,
+                    "elevation": 600.0,
+                    "pillar_color": list(palette["moderate_rgba"]),
+                    "arc_color": list(palette["arc_moderate_rgba"]),
+                    "arc_target_color": list(palette["arc_target_rgba"]),
+                },
+            ]
+        )
+        layers, _ = build_viewport_deck_layers(
+            trans_df=pd.DataFrame(),
+            candidates_df=cand_df,
+            chargers_df=pd.DataFrame(),
+            show_transmission=False,
+            show_arcs=True,
+            show_candidates=True,
+            show_chargers=False,
+            zoom=10.0,
+            render_mode="Bucketed LOD Columns (Fastest)",
+            is_stress_mode=True,
+            pinned_sites=[{"source_lon": -79.99, "source_lat": 40.44, "site_title": "Pinned A"}],
+            basemap_style=style_name,
+        )
+        arc_layer = next(layer for layer in layers if layer.id == "charger_distance_arcs")
+        min_rendered_alpha = min(row["arc_color"][3] for row in arc_layer.data)
+        assert min_rendered_alpha >= arc_min_alpha
+
+        pinned_layer = next(layer for layer in layers if layer.id == "pinned_comparison_sites")
+        assert list(pinned_layer.get_line_color) == list(palette["pinned_ring_rgba"])
+
+        # 6. Legend HTML renders basemap-aware background, text, border, and pinned ring swatch
+        legend_html = build_map_legend_html(
+            is_stress_mode=True,
+            basemap_style=style_name,
+            pinned_count=2,
+        )
+        assert 'role="region"' in legend_html
+        assert 'aria-label="Map Legend"' in legend_html
+        assert f"background:{legend_bg}" in legend_html
+        assert f"border:1px solid {legend_border}" in legend_html
+        assert f"color:{palette['legend_text_hex']}" in legend_html
+        assert str(palette["pinned_ring_hex"]) in legend_html
+
+    # 7. Omitting basemap_style defaults safely to Dark Matter
+    default_legend = build_map_legend_html(is_stress_mode=True, pinned_count=1)
+    assert (
+        f"background:{BASEMAP_PALETTES[DEFAULT_BASEMAP_STYLE]['legend_bg_hex']}" in default_legend
+    )
+    assert str(BASEMAP_PALETTES[DEFAULT_BASEMAP_STYLE]["pinned_ring_hex"]) in default_legend
