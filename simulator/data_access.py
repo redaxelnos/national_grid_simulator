@@ -25,13 +25,10 @@ from sqlalchemy.pool import NullPool
 
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
-    ARC_TARGET_RGBA,
     BASELINE_REGION_LOAD_PCT,
     DEFAULT_EIA_MAX_WORKERS,
     DISTANCE_DESERT_THRESHOLD,
     EIA_CACHE_TTL_SECONDS,
-    HUB_CORE_RGBA,
-    HUB_HALO_RGBA,
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     STRESS_CRITICAL_THRESHOLD,
@@ -106,6 +103,7 @@ from spatial_validation import (
 from spatial_validation import (
     validate_custom_polygon as validate_custom_polygon,
 )
+from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 # Optional / sibling modules loaded defensively across PR revisions
 try:
@@ -1254,6 +1252,7 @@ def enrich_candidate_sites(
     j40_filter: bool = False,
     tract_table_available: bool = False,
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
     metric_label = KPI_CRITICAL_STRESS_SITES if is_stress_mode else KPI_EV_DESERT_SITES
     tract_warnings: list[str] = []
@@ -1318,6 +1317,7 @@ def enrich_candidate_sites(
     if enriched.empty:
         return enriched, iso_loads, metric_label, 0, tract_warnings
 
+    palette = get_basemap_palette(basemap_style)
     if is_stress_mode:
         enriched["elevation"] = (enriched["real_grid_stress"] * 12.0).clip(50.0, 1800.0)
         stress_tiers = classify_stress_tiers(
@@ -1326,19 +1326,53 @@ def enrich_candidate_sites(
         )
         enriched["status"] = stress_tiers["status"].to_numpy()
         enriched["insight"] = stress_tiers["insight"].to_numpy()
-        enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
-        enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
+        if basemap_style == DEFAULT_BASEMAP_STYLE:
+            enriched["pillar_color"] = stress_tiers["pillar_color"].to_numpy()
+            enriched["arc_color"] = stress_tiers["arc_color"].to_numpy()
+        else:
+            stress_vals = enriched["real_grid_stress"].to_numpy()
+            crit_mask = stress_vals >= STRESS_CRITICAL_THRESHOLD
+            mod_mask = (stress_vals >= STRESS_MODERATE_THRESHOLD) & ~crit_mask
+            enriched["pillar_color"] = [
+                list(palette["critical_rgba"])
+                if c
+                else (list(palette["moderate_rgba"]) if m else list(palette["prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
+            enriched["arc_color"] = [
+                list(palette["arc_critical_rgba"])
+                if c
+                else (list(palette["arc_moderate_rgba"]) if m else list(palette["arc_prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
         metric_val = int((enriched["real_grid_stress"] >= STRESS_CRITICAL_THRESHOLD).sum())
     else:
         enriched["elevation"] = (enriched["dist_miles"] * 180.0).clip(50.0, 1800.0)
         distance_tiers = classify_distance_tiers(enriched["dist_miles"])
         enriched["status"] = distance_tiers["status"].to_numpy()
         enriched["insight"] = distance_tiers["insight"].to_numpy()
-        enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
-        enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        if basemap_style == DEFAULT_BASEMAP_STYLE:
+            enriched["pillar_color"] = distance_tiers["pillar_color"].to_numpy()
+            enriched["arc_color"] = distance_tiers["arc_color"].to_numpy()
+        else:
+            dist_vals = enriched["dist_miles"].to_numpy()
+            crit_mask = dist_vals >= DISTANCE_DESERT_THRESHOLD
+            mod_mask = (dist_vals >= 1.0) & ~crit_mask
+            enriched["pillar_color"] = [
+                list(palette["critical_rgba"])
+                if c
+                else (list(palette["moderate_rgba"]) if m else list(palette["prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
+            enriched["arc_color"] = [
+                list(palette["arc_critical_rgba"])
+                if c
+                else (list(palette["arc_moderate_rgba"]) if m else list(palette["arc_prime_rgba"]))
+                for c, m in zip(crit_mask, mod_mask, strict=True)
+            ]
         metric_val = int((enriched["dist_miles"] >= DISTANCE_DESERT_THRESHOLD).sum())
 
-    enriched["arc_target_color"] = [list(ARC_TARGET_RGBA)] * len(enriched)
+    enriched["arc_target_color"] = [list(palette["arc_target_rgba"])] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
     return enriched, iso_loads, metric_label, metric_val, tract_warnings
 
@@ -1347,6 +1381,7 @@ def enrich_active_chargers(
     chargers_df: pd.DataFrame,
     iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]] = fetch_real_time_grid_load,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> pd.DataFrame:
     if chargers_df is None or chargers_df.empty:
         return pd.DataFrame()
@@ -1400,8 +1435,9 @@ def enrich_active_chargers(
     out["trans_dist_miles_str"] = format_distance(0.0)
     out["stress_display"] = "Active Hub"
     out["insight"] = "Active fast-charging hub serving as a regional anchor station."
-    out["color_core"] = [list(HUB_CORE_RGBA)] * len(out)
-    out["color_halo"] = [list(HUB_HALO_RGBA)] * len(out)
+    palette = get_basemap_palette(basemap_style)
+    out["color_core"] = [list(palette["hub_rgba"])] * len(out)
+    out["color_halo"] = [list(palette["hub_halo_rgba"])] * len(out)
     return out
 
 
@@ -1507,6 +1543,7 @@ def _enrich_candidate_sites_cached(
     tract_table_available: bool,
     iso_loads_key: tuple[tuple[str, float, bool, str], ...],
     _df: pd.DataFrame,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> tuple[pd.DataFrame, dict[str, tuple[float, bool, str]], str, int, list[str]]:
     preloaded = _iso_loads_from_key(iso_loads_key)
 
@@ -1523,6 +1560,7 @@ def _enrich_candidate_sites_cached(
         j40_filter=j40_filter,
         tract_table_available=tract_table_available,
         load_fetcher=_snapshot_fetcher,
+        basemap_style=basemap_style,
     )
 
 
@@ -1537,6 +1575,7 @@ def _enrich_active_chargers_cached(
     chg_cap: int,
     iso_loads_key: tuple[tuple[str, float, bool, str], ...],
     _chargers_df: pd.DataFrame,
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> pd.DataFrame:
     preloaded = _iso_loads_from_key(iso_loads_key)
 
@@ -1551,6 +1590,7 @@ def _enrich_active_chargers_cached(
         chargers_df=_chargers_df,
         iso_loads=preloaded,
         load_fetcher=_snapshot_fetcher,
+        basemap_style=basemap_style,
     )
 
 

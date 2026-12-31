@@ -11,6 +11,21 @@ import psycopg2
 import pydeck as pdk
 import streamlit as st
 
+from a11y_controls import (
+    focus_map_on as focus_map_on,
+)
+from a11y_controls import (
+    render_coordinate_boundary_form as render_coordinate_boundary_form,
+)
+from a11y_controls import (
+    render_map_navigation_controls as render_map_navigation_controls,
+)
+from a11y_controls import (
+    render_synced_selectbox as render_synced_selectbox,
+)
+from a11y_controls import (
+    sync_selection_from_map as sync_selection_from_map,
+)
 from a11y_helpers import (
     flush_live_announcement,
     inject_a11y_styles,
@@ -445,6 +460,10 @@ try:
 except ImportError:
     create_connection_pool = None
     execute_regional_queries = None
+    from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
+except ImportError:
+    DEFAULT_BASEMAP_STYLE = "Dark Matter"
+    inject_accessible_theme = None
 
 try:
     import a11y_controls as _a11y_controls
@@ -732,6 +751,7 @@ def render_app() -> None:
         sidebar_state.j40_filter,
         tract_table_available,
         iso_loads_key,
+        sidebar_state.basemap_style,
     )
 
     df, _iso_loads, metric_label, metric_val, tract_warnings = _enrich_candidate_sites_cached(
@@ -743,6 +763,7 @@ def render_app() -> None:
         tract_table_available,
         iso_loads_key,
         df,
+        basemap_style=sidebar_state.basemap_style,
     )
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
@@ -769,6 +790,7 @@ def render_app() -> None:
         chg_cap,
         iso_loads_key,
         chargers_df,
+        basemap_style=sidebar_state.basemap_style,
     )
 
     resolve_pending_url_selections(st.session_state, ranked_df, chargers_df)
@@ -899,6 +921,7 @@ def render_app() -> None:
         force_arcs=sidebar_state.force_arcs,
         focus_point=focus_point,
         pinned_sites=comparison_basket,
+        basemap_style=sidebar_state.basemap_style,
     )
 
     guard_bits: list[str] = []
@@ -963,6 +986,7 @@ def render_app() -> None:
             show_chargers=show_chargers,
             show_transmission=sidebar_state.show_transmission,
             render_mode=effective_render_mode,
+            basemap_style=sidebar_state.basemap_style,
             pinned_count=len(comparison_basket),
         ),
         unsafe_allow_html=True,
