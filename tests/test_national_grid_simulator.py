@@ -32,6 +32,7 @@ def _clear_streamlit_caches():
     st.cache_resource.clear()
     st.cache_data.clear()
     yield
+    ngs.get_eia_telemetry_manager().shutdown(wait=True, timeout=5.0)
     st.cache_resource.clear()
     st.cache_data.clear()
 
@@ -168,6 +169,8 @@ def test_sidebar_controls_render_under_live_and_fallback_telemetry(
         at = AppTest.from_file(str(APP_PATH), default_timeout=30)
         at.secrets["DATABASE_URL"] = "postgresql://mock"
         at.secrets["EIA_API_KEY"] = "mock-key"
+        at.run()
+        assert ngs.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
         at.run()
 
     assert not at.exception, f"Unexpected exception: {at.exception}"
