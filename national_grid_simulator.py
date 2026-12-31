@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -10,9 +13,12 @@ from contextlib import contextmanager
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
+import folium
+import numpy as np
 import pandas as pd
 import psycopg2
 import pydeck as pdk
+import requests
 import streamlit as st
 from folium.plugins import Draw
 from psycopg2.pool import ThreadedConnectionPool
@@ -40,18 +46,35 @@ from grid_domain import (
     BASELINE_REGION_LOAD_PCT as BASELINE_REGION_LOAD_PCT,
 )
 from grid_domain import (
+    ARC_TARGET_RGBA,
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    DEFAULT_EIA_MAX_WORKERS,
+    DISTANCE_DESERT_THRESHOLD,
+    EIA_CACHE_TTL_SECONDS,
+    HUB_CORE_RGBA,
+    HUB_HALO_RGBA,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
+    KPI_CRITICAL_STRESS_SITES,
+    KPI_EV_DESERT_SITES,
     MODE_STRESS_INDEX,
+    STRESS_CRITICAL_THRESHOLD,
     build_map_legend_html,
+    build_tooltip_html,
+    classify_distance_tiers,
+    classify_stress_tiers,
+    compute_grid_stresses,
+    create_eia_http_session,
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
     get_iso_for_point,
     get_or_fetch_iso_load,
+    is_unmapped_iso,
+    probe_eia_region_load,
     resolve_site_iso,
+    round_distance_columns,
 )
 from grid_domain import (
     DEFAULT_MONTHLY_OM_PER_PORT as DEFAULT_MONTHLY_OM_PER_PORT,
@@ -1186,6 +1209,25 @@ def extract_transmission_paths(
 
 def merge_simulator_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.DataFrame:
     """Merge nearest target chargers from candidate sites into the active chargers DataFrame."""
+    if callable(_merge_target_chargers):
+        return _merge_target_chargers(df, chargers_df)
+    if df.empty:
+        return chargers_df
+    target_cols = ["nearest_charger", "target_lon", "target_lat"]
+    if "nearest_charger_ports" in df.columns:
+        target_cols.append("nearest_charger_ports")
+    target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
+    target_chargers["station_name"] = target_chargers["nearest_charger"]
+    target_chargers["ports"] = (
+        target_chargers["nearest_charger_ports"]
+        if "nearest_charger_ports" in target_chargers.columns
+        else 4
+    )
+    target_chargers["lon"] = target_chargers["target_lon"]
+    target_chargers["lat"] = target_chargers["target_lat"]
+    return pd.concat([chargers_df, target_chargers]).drop_duplicates(subset=["lon", "lat"])
+
+
 @contextmanager
 def _get_read_sql_connectable(fallback_conn: Any):
     try:
@@ -2572,6 +2614,9 @@ def build_viewport_deck_layers(
             )
         )
 
+    return layers, lod_notes
+
+
 try:
     from ui_theme import inject_accessible_theme
 except ImportError:
@@ -2731,18 +2776,18 @@ def render_app() -> None:
                 df = cached_df
                 chargers_df = cached_chargers_df
                 truncated_layers.extend(site_trunc)
-                if show_transmission:
+                if sidebar_state.show_transmission:
                     cached_trans_df, trans_trunc = fetch_transmission_lines(
                         polygon_str, transmission_cap=trans_cap
                     )
                     if (
                         not cached_trans_df.empty
                         and "voltage" in cached_trans_df.columns
-                        and basemap_style != DEFAULT_BASEMAP_STYLE
+                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
                     ):
                         trans_df = cached_trans_df.assign(
                             color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, basemap_style)
+                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
                             )
                         )
                     else:
@@ -2760,7 +2805,7 @@ def render_app() -> None:
                 trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
                 site_cache_key = (polygon_str, cand_cap, chg_cap)
 
-                if show_transmission:
+                if sidebar_state.show_transmission:
                     if (
                         site_cache_key in loaded_no_trans
                         and trans_cache_key not in loaded_with_trans
@@ -2803,11 +2848,11 @@ def render_app() -> None:
                     if (
                         not cached_trans_df.empty
                         and "voltage" in cached_trans_df.columns
-                        and basemap_style != DEFAULT_BASEMAP_STYLE
+                        and sidebar_state.basemap_style != DEFAULT_BASEMAP_STYLE
                     ):
                         trans_df = cached_trans_df.assign(
                             color=cached_trans_df["voltage"].apply(
-                                lambda v: get_voltage_color(v, basemap_style)
+                                lambda v: get_voltage_color(v, sidebar_state.basemap_style)
                             )
                         )
                     else:

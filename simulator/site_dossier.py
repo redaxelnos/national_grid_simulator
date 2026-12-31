@@ -433,14 +433,19 @@ def render_dossier_section(
             )
 
     if selected_site is None and keyboard_selected_id and keyboard_selected_id in site_catalog:
-        selected_site, site_type = site_catalog[keyboard_selected_id]
+        catalog_site, site_type = site_catalog[keyboard_selected_id]
+        selected_site = dict(catalog_site)
     elif (
         s.session_state.get("national_site_source") == "selector"
         and keyboard_selected_id
         and keyboard_selected_id in site_catalog
         and pointer_selected_id != keyboard_selected_id
     ):
-        selected_site, site_type = site_catalog[keyboard_selected_id]
+        catalog_site, site_type = site_catalog[keyboard_selected_id]
+        selected_site = dict(catalog_site)
+    elif pointer_selected_id and pointer_selected_id in site_catalog:
+        catalog_site, site_type = site_catalog[pointer_selected_id]
+        selected_site = dict(catalog_site)
 
     def _on_dossier_zoom(target_lat: float, target_lon: float) -> None:
         if callable(focus_map_fn):
@@ -500,6 +505,7 @@ def render_dossier_section(
         iso_loads=summary_iso_loads,
         load_fetcher=load_fetcher,
         ranked_df=ranked_df,
+        chargers_df=chargers_df,
         on_zoom_to_point=_on_dossier_zoom,
         on_reset_view=_on_dossier_reset,
     )
