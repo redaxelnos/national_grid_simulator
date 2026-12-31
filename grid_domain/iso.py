@@ -7,8 +7,12 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 import time
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -17,7 +21,10 @@ import requests
 from ev_grid_shared import iso as _impl
 from ev_grid_shared.iso import (
     BASELINE_REGION_LOAD_PCT,
+    DEFAULT_EIA_MAX_WORKERS,
+    EIA_CACHE_TTL_SECONDS,
     ISO_FOOTPRINTS,
+    UNMAPPED_ISO_CODE,
     UNMAPPED_ISO_NAME,
     is_unmapped_iso,
 )
@@ -25,6 +32,15 @@ from ev_grid_shared.iso import (
 logger = logging.getLogger(__name__)
 
 EIA_REGION_DATA_URL = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
+EIA_BACKGROUND_CONNECT_TIMEOUT_SECONDS = 3.0
+EIA_BACKGROUND_READ_TIMEOUT_SECONDS = 8.0
+EIA_BACKGROUND_TIMEOUT: tuple[float, float] = (
+    EIA_BACKGROUND_CONNECT_TIMEOUT_SECONDS,
+    EIA_BACKGROUND_READ_TIMEOUT_SECONDS,
+)
+EIA_BACKGROUND_MAX_RETRIES = 1
+EIA_BACKGROUND_BACKOFFS: tuple[float, ...] = (0.25,)
+EIA_FAILURE_RETRY_COOLDOWN_SECONDS = 60.0
 _EIA_PLACEHOLDER_KEY = "YOUR_EIA_API_KEY_HERE"
 _API_KEY_QUERY_RE = re.compile(r"(api_key=)[^&\s'\"]+", re.IGNORECASE)
 _KNOWN_ISO_CODES: frozenset[str] = frozenset(data["code"] for data in ISO_FOOTPRINTS.values())
@@ -311,6 +327,391 @@ def fetch_eia_region_load(
         False,
         f"Baseline Fallback ({clean_respondent}, EIA-930 offline)",
     )
+
+
+@dataclass(frozen=True)
+class EIATelemetrySnapshot:
+    """Immutable in-memory EIA-930 telemetry reading for a balancing authority."""
+
+    respondent: str
+    load_pct: float
+    is_live: bool
+    source: str
+    fetched_at: float
+    fetched_wall_time: float
+
+
+def _format_utc_timestamp(wall_time: float | None) -> str | None:
+    if wall_time is None:
+        return None
+    return datetime.fromtimestamp(wall_time, tz=UTC).isoformat()
+
+
+class EIATelemetryManager:
+    """Process-scoped, thread-safe background EIA-930 telemetry manager.
+
+    Reads return immediately from in-memory snapshots protected by a short-held
+    ``threading.Lock`` and never block on network I/O. Missing or expired
+    respondents trigger single-flight background refreshes on a bounded pool of
+    daemon threads (capped at ``DEFAULT_EIA_MAX_WORKERS``).
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = float(EIA_CACHE_TTL_SECONDS),
+        failure_ttl_seconds: float = EIA_FAILURE_RETRY_COOLDOWN_SECONDS,
+        max_workers: int = DEFAULT_EIA_MAX_WORKERS,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._failure_ttl_seconds = max(0.0, float(failure_ttl_seconds))
+        self._max_workers = max(1, int(max_workers))
+        self._clock = clock
+        self._wall_clock = wall_clock
+
+        self._lock = threading.Lock()
+        self._idle_cond = threading.Condition(self._lock)
+        self._snapshots: dict[str, EIATelemetrySnapshot] = {}
+        self._last_good: dict[str, EIATelemetrySnapshot] = {}
+        self._diagnostics: dict[str, dict[str, Any]] = {}
+        self._in_flight: dict[str, threading.Event] = {}
+        self._pending_queue: deque[tuple[str, Callable[[str], dict[str, Any]]]] = deque()
+        self._active_workers = 0
+        self._worker_seq = 0
+        self._threads: set[threading.Thread] = set()
+        self._shutdown = False
+
+    def _normalize_respondent(self, respondent: str) -> str:
+        return str(respondent).strip().upper() if respondent else ""
+
+    def _is_valid_respondent(self, clean_respondent: str) -> bool:
+        return bool(
+            clean_respondent
+            and not is_unmapped_iso(clean_respondent)
+            and clean_respondent in _KNOWN_ISO_CODES
+        )
+
+    def _record_probe_result(
+        self,
+        clean_respondent: str,
+        probe: dict[str, Any],
+    ) -> EIATelemetrySnapshot:
+        now = self._clock()
+        wall_now = self._wall_clock()
+        computed = probe.get("computed_load_pct")
+        error = probe.get("error")
+
+        if computed is not None and not error:
+            latest_period = probe.get("latest_period")
+            source = f"EIA-930 {clean_respondent} ({latest_period})"
+            snap = EIATelemetrySnapshot(
+                respondent=clean_respondent,
+                load_pct=float(computed),
+                is_live=True,
+                source=source,
+                fetched_at=now,
+                fetched_wall_time=wall_now,
+            )
+        else:
+            status = probe.get("http_status")
+            err_text = error or "EIA-930 response unavailable"
+            source = (
+                f"{clean_respondent}: EIA HTTP {status} — {err_text}"
+                if status
+                else f"{clean_respondent}: {err_text}"
+            )
+            logger.warning("EIA-930 fetch failed for %s: %s", clean_respondent, source)
+            snap = EIATelemetrySnapshot(
+                respondent=clean_respondent,
+                load_pct=BASELINE_REGION_LOAD_PCT,
+                is_live=False,
+                source=source,
+                fetched_at=now,
+                fetched_wall_time=wall_now,
+            )
+
+        diag_copy = dict(probe)
+        diag_copy["last_probe_utc"] = _format_utc_timestamp(wall_now)
+        diag_copy["snapshot_source"] = snap.source
+        diag_copy["snapshot_is_live"] = snap.is_live
+
+        with self._lock:
+            self._snapshots[clean_respondent] = snap
+            if snap.is_live:
+                self._last_good[clean_respondent] = snap
+            self._diagnostics[clean_respondent] = diag_copy
+
+        return snap
+
+    def _execute_probe(
+        self,
+        clean_respondent: str,
+        probe_fn: Callable[[str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        try:
+            probe = probe_fn(clean_respondent)
+            if not isinstance(probe, dict):
+                probe = {
+                    "respondent": clean_respondent,
+                    "http_status": None,
+                    "computed_load_pct": None,
+                    "error": "Invalid EIA-930 probe payload",
+                }
+        except (
+            requests.RequestException,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            OSError,
+        ) as exc:
+            logger.warning(
+                "EIA-930 background probe raised %s for %s",
+                type(exc).__name__,
+                clean_respondent,
+            )
+            probe = {
+                "respondent": clean_respondent,
+                "http_status": None,
+                "computed_load_pct": None,
+                "error": redact_eia_secret(str(exc))[:240] or type(exc).__name__,
+            }
+        self._record_probe_result(clean_respondent, probe)
+        return probe
+
+    def _worker_loop(self) -> None:
+        current = threading.current_thread()
+        while True:
+            with self._lock:
+                if self._shutdown or not self._pending_queue:
+                    self._active_workers -= 1
+                    self._threads.discard(current)
+                    self._idle_cond.notify_all()
+                    return
+                code, probe_fn = self._pending_queue.popleft()
+
+            try:
+                self._execute_probe(code, probe_fn)
+            finally:
+                with self._lock:
+                    event = self._in_flight.pop(code, None)
+                    if event is not None:
+                        event.set()
+                    self._idle_cond.notify_all()
+
+    def schedule_refresh(
+        self,
+        respondent: str,
+        probe_fn: Callable[[str], dict[str, Any]],
+    ) -> bool:
+        """Schedule a single-flight background refresh for ``respondent`` if not already active."""
+        clean_respondent = self._normalize_respondent(respondent)
+        if not self._is_valid_respondent(clean_respondent):
+            return False
+
+        thread_to_start: threading.Thread | None = None
+        with self._lock:
+            if self._shutdown:
+                return False
+            if clean_respondent in self._in_flight:
+                return False
+            self._in_flight[clean_respondent] = threading.Event()
+            self._pending_queue.append((clean_respondent, probe_fn))
+            if self._active_workers < self._max_workers:
+                self._active_workers += 1
+                self._worker_seq += 1
+                thread_to_start = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"eia-telemetry-worker-{self._worker_seq}",
+                    daemon=True,
+                )
+                self._threads.add(thread_to_start)
+
+        if thread_to_start is not None:
+            thread_to_start.start()
+        return True
+
+    def get_load(
+        self,
+        respondent: str,
+        probe_fn: Callable[[str], dict[str, Any]],
+    ) -> tuple[float, bool, str]:
+        """Return the latest in-memory load snapshot immediately and refresh in background if needed."""
+        clean_respondent = self._normalize_respondent(respondent)
+        if not self._is_valid_respondent(clean_respondent):
+            return (
+                BASELINE_REGION_LOAD_PCT,
+                False,
+                f"Baseline Load ({UNMAPPED_ISO_NAME})",
+            )
+
+        now = self._clock()
+        needs_refresh = False
+        result: tuple[float, bool, str]
+
+        with self._lock:
+            snap = self._snapshots.get(clean_respondent)
+            last_good = self._last_good.get(clean_respondent)
+
+            if snap is not None:
+                effective_ttl = self._ttl_seconds if snap.is_live else self._failure_ttl_seconds
+                is_fresh = (now - snap.fetched_at) < effective_ttl
+                if is_fresh:
+                    if snap.is_live:
+                        return snap.load_pct, True, snap.source
+                    if last_good is not None:
+                        return (
+                            float(last_good.load_pct),
+                            True,
+                            f"Stale cache · {last_good.source} (retry failed: {snap.source})",
+                        )
+                    return BASELINE_REGION_LOAD_PCT, False, snap.source
+
+            needs_refresh = True
+            if last_good is not None:
+                result = (
+                    float(last_good.load_pct),
+                    True,
+                    f"Stale cache · {last_good.source} (refreshing in background)",
+                )
+            else:
+                result = (
+                    BASELINE_REGION_LOAD_PCT,
+                    False,
+                    f"Baseline Fallback ({clean_respondent} — refreshing live EIA-930 in background)",
+                )
+
+        if needs_refresh:
+            self.schedule_refresh(clean_respondent, probe_fn)
+        return result
+
+    def get_diagnostics(self, respondent: str) -> dict[str, Any]:
+        """Return stored diagnostic metadata for ``respondent`` without issuing network requests."""
+        clean_respondent = self._normalize_respondent(respondent)
+        with self._lock:
+            stored = self._diagnostics.get(clean_respondent)
+            snap = self._snapshots.get(clean_respondent)
+            last_good = self._last_good.get(clean_respondent)
+            in_flight = clean_respondent in self._in_flight
+
+        if stored is not None:
+            info = dict(stored)
+            info["in_flight"] = in_flight
+            info["has_last_good"] = last_good is not None
+            info["status"] = (
+                "refreshing" if in_flight else ("live" if snap and snap.is_live else "fallback")
+            )
+            return info
+
+        return {
+            "respondent": clean_respondent or str(respondent or ""),
+            "status": "refreshing" if in_flight else "not_probed",
+            "in_flight": in_flight,
+            "has_last_good": last_good is not None,
+            "last_probe_utc": None,
+            "http_status": None,
+            "computed_load_pct": last_good.load_pct if last_good is not None else None,
+            "error": None,
+        }
+
+    def run_diagnostic_probe(
+        self,
+        respondent: str,
+        probe_fn: Callable[[str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Execute an explicit on-demand diagnostic probe and persist its metadata."""
+        clean_respondent = self._normalize_respondent(respondent)
+        if not self._is_valid_respondent(clean_respondent):
+            return {
+                "respondent": clean_respondent or str(respondent or ""),
+                "status": "unmapped",
+                "in_flight": False,
+                "has_last_good": False,
+                "http_status": None,
+                "computed_load_pct": None,
+                "error": "Unmapped or unknown balancing authority",
+            }
+        self._execute_probe(clean_respondent, probe_fn)
+        return self.get_diagnostics(clean_respondent)
+
+    def invalidate(self, respondent: str | None = None) -> None:
+        """Expire cached snapshots while preserving last-good entries for stale fallback."""
+        with self._lock:
+            if respondent is None:
+                self._snapshots.clear()
+            else:
+                self._snapshots.pop(self._normalize_respondent(respondent), None)
+
+    def invalidate_all(self) -> None:
+        """Expire all cached snapshots while preserving last-good entries for stale fallback."""
+        self.invalidate(None)
+
+    def is_in_flight(self, respondent: str) -> bool:
+        clean_respondent = self._normalize_respondent(respondent)
+        with self._lock:
+            return clean_respondent in self._in_flight
+
+    def wait_for_idle(self, timeout: float | None = 5.0) -> bool:
+        """Block until all queued/in-flight background refreshes complete and workers exit."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        with self._idle_cond:
+            while self._in_flight or self._pending_queue or self._active_workers > 0:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._idle_cond.wait(timeout=remaining)
+                else:
+                    self._idle_cond.wait()
+            return True
+
+    def shutdown(self, wait: bool = False, timeout: float | None = 2.0) -> None:
+        """Stop scheduling new background work and optionally wait for active workers to exit."""
+        with self._lock:
+            self._shutdown = True
+            self._pending_queue.clear()
+            for event in self._in_flight.values():
+                event.set()
+            threads = list(self._threads)
+            self._idle_cond.notify_all()
+
+        if wait:
+            deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+            for thread in threads:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+
+
+def fetch_loads_for_iso_codes(
+    iso_codes: Iterable[str],
+    fetch_fn: Callable[[str], tuple[float, bool, str]],
+    max_workers: int = DEFAULT_EIA_MAX_WORKERS,
+) -> dict[str, tuple[float, bool, str]]:
+    """Deduplicate unique ISO codes and resolve telemetry.
+
+    When ``fetch_fn`` is marked as a non-blocking snapshot reader (such as
+    ``fetch_real_time_grid_load``), reads execute directly in-memory without
+    allocating a ``ThreadPoolExecutor`` or blocking on ``future.result()``.
+    Otherwise delegates to ``ev_grid_shared.iso.fetch_loads_for_iso_codes``.
+    """
+    if not getattr(fetch_fn, "_is_nonblocking_snapshot_reader", False):
+        return _impl.fetch_loads_for_iso_codes(iso_codes, fetch_fn, max_workers=max_workers)
+
+    unmapped_result = (
+        BASELINE_REGION_LOAD_PCT,
+        False,
+        f"Baseline Load ({UNMAPPED_ISO_NAME})",
+    )
+    results: dict[str, tuple[float, bool, str]] = {}
+    for code in dict.fromkeys(iso_codes):
+        key = UNMAPPED_ISO_CODE if is_unmapped_iso(code) else code
+        if key in results:
+            continue
+        results[key] = unmapped_result if key == UNMAPPED_ISO_CODE else fetch_fn(key)
+    return results
 
 
 def __getattr__(name: str) -> Any:

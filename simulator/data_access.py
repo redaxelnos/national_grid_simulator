@@ -26,15 +26,18 @@ from sqlalchemy.pool import NullPool
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
     ARC_TARGET_RGBA,
-    BASELINE_REGION_LOAD_PCT,
     DEFAULT_EIA_MAX_WORKERS,
     DISTANCE_DESERT_THRESHOLD,
+    EIA_BACKGROUND_BACKOFFS,
+    EIA_BACKGROUND_MAX_RETRIES,
+    EIA_BACKGROUND_TIMEOUT,
     EIA_CACHE_TTL_SECONDS,
     HUB_CORE_RGBA,
     HUB_HALO_RGBA,
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     STRESS_CRITICAL_THRESHOLD,
+    EIATelemetryManager,
     classify_distance_tiers,
     classify_stress_tiers,
     compute_grid_stresses,
@@ -990,8 +993,18 @@ def _get_eia_http_session() -> requests.Session:
     return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
 
 
+@st.cache_resource(show_spinner=False)
+def get_eia_telemetry_manager() -> EIATelemetryManager:
+    """Return the process-scoped background EIA-930 telemetry manager."""
+    return EIATelemetryManager(
+        ttl_seconds=float(EIA_CACHE_TTL_SECONDS),
+        max_workers=DEFAULT_EIA_MAX_WORKERS,
+    )
+
+
 def probe_eia_endpoint(
-    respondent: str, timeout: tuple[float, float] = (5.0, 25.0)
+    respondent: str,
+    timeout: tuple[float, float] = EIA_BACKGROUND_TIMEOUT,
 ) -> dict[str, Any]:
     eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
     return probe_eia_region_load(
@@ -1000,44 +1013,41 @@ def probe_eia_endpoint(
         key_source=key_source,
         session=_get_eia_http_session(),
         timeout=timeout,
+        retries=EIA_BACKGROUND_MAX_RETRIES,
+        backoffs=EIA_BACKGROUND_BACKOFFS,
     )
 
 
-@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
+def _clear_eia_cache() -> None:
+    get_eia_telemetry_manager().invalidate_all()
+
+
 def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
-    probe = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)(
-        respondent
-    )
-    if probe["computed_load_pct"] is not None and not probe["error"]:
-        return (
-            float(probe["computed_load_pct"]),
-            True,
-            f"EIA-930 {respondent} ({probe['latest_period']})",
-        )
-    status = probe["http_status"]
-    err = probe["error"] or "EIA-930 response unavailable"
-    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
-    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
-    return BASELINE_REGION_LOAD_PCT, False, source
+    """Compatibility wrapper reading non-blocking EIA-930 snapshots."""
+    return fetch_real_time_grid_load(respondent)
+
+
+_fetch_eia_cached.clear = _clear_eia_cache  # type: ignore[attr-defined]
 
 
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    load_pct, is_live, source = _fetch_eia_cached(respondent)
-    try:
-        last_good = st.session_state.setdefault("eia_last_good", {})
-    except (AttributeError, RuntimeError, KeyError):
-        return load_pct, is_live, source
+    """Return the latest in-memory EIA-930 snapshot immediately and refresh in background."""
+    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
+    return get_eia_telemetry_manager().get_load(respondent, probe_fn=probe_fn)
 
-    if is_live:
-        last_good[respondent] = (load_pct, source)
-        return load_pct, True, source
 
-    cached_good = last_good.get(respondent)
-    if cached_good:
-        stale_pct, stale_source = cached_good
-        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
+fetch_real_time_grid_load._is_nonblocking_snapshot_reader = True  # type: ignore[attr-defined]
 
-    return load_pct, False, source
+
+def get_eia_diagnostics(respondent: str) -> dict[str, Any]:
+    """Return stored EIA-930 diagnostic metadata without triggering network I/O."""
+    return get_eia_telemetry_manager().get_diagnostics(respondent)
+
+
+def run_eia_diagnostic_probe(respondent: str) -> dict[str, Any]:
+    """Execute an explicit on-demand EIA-930 diagnostic probe and persist its metadata."""
+    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
+    return get_eia_telemetry_manager().run_diagnostic_probe(respondent, probe_fn=probe_fn)
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:

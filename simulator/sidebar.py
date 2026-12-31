@@ -43,8 +43,9 @@ from simulator.data_access import (
     _fetch_eia_cached,
     _get_secret,
     geocode_location,
+    get_eia_diagnostics,
     is_lookup_disabled_by_env,
-    probe_eia_endpoint,
+    run_eia_diagnostic_probe,
 )
 from simulator.map_rendering import (
     DEFAULT_MAP_CENTER,
@@ -535,7 +536,14 @@ def render_sidebar_telemetry_status(
             if s.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 s.rerun()
-            probe_res = probe_eia_endpoint(primary_iso_code)
+            if s.button(
+                "🩺 Run On-Demand Diagnostic Probe",
+                key="run_eia_diagnostic_probe_btn",
+                width="stretch",
+            ):
+                probe_res = run_eia_diagnostic_probe(primary_iso_code)
+            else:
+                probe_res = get_eia_diagnostics(primary_iso_code)
             s.json(probe_res)
 
     if not primary_is_live:

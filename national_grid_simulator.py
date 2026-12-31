@@ -379,6 +379,12 @@ from simulator import (
     get_db_pool as get_db_pool,
 )
 from simulator import (
+    get_eia_diagnostics as get_eia_diagnostics,
+)
+from simulator import (
+    get_eia_telemetry_manager as get_eia_telemetry_manager,
+)
+from simulator import (
     get_ev_chargers_columns as get_ev_chargers_columns,
 )
 from simulator import (
@@ -404,6 +410,9 @@ from simulator import (
 )
 from simulator import (
     reset_drawn_boundary_state as reset_drawn_boundary_state,
+)
+from simulator import (
+    run_eia_diagnostic_probe as run_eia_diagnostic_probe,
 )
 from simulator import (
     verify_site_tract as verify_site_tract,
@@ -1519,62 +1528,6 @@ def fetch_transmission_lines(
         return extract_transmission_paths(rows), truncated
 
     return _run_with_db_reconnect("transmission", _execute)
-
-
-# ---------------------------------------------------------
-# Live EIA-930 Telemetry & Domain Enrichment
-# ---------------------------------------------------------
-@st.cache_resource(show_spinner=False)
-def _get_eia_http_session() -> requests.Session:
-    return create_eia_http_session(pool_size=DEFAULT_EIA_MAX_WORKERS)
-
-
-def probe_eia_endpoint(
-    respondent: str, timeout: tuple[float, float] = (5.0, 25.0)
-) -> dict[str, Any]:
-    eia_key, key_source = _get_secret_with_source("EIA_API_KEY")
-    return probe_eia_region_load(
-        respondent,
-        eia_key,
-        key_source=key_source,
-        session=_get_eia_http_session(),
-        timeout=timeout,
-    )
-
-
-@st.cache_data(ttl=EIA_CACHE_TTL_SECONDS, show_spinner=False)
-def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
-    probe = probe_eia_endpoint(respondent)
-    if probe["computed_load_pct"] is not None and not probe["error"]:
-        return (
-            float(probe["computed_load_pct"]),
-            True,
-            f"EIA-930 {respondent} ({probe['latest_period']})",
-        )
-    status = probe["http_status"]
-    err = probe["error"] or "EIA-930 response unavailable"
-    source = f"{respondent}: EIA HTTP {status} — {err}" if status else f"{respondent}: {err}"
-    logger.warning("EIA-930 fetch failed for %s: %s", respondent, source)
-    return BASELINE_REGION_LOAD_PCT, False, source
-
-
-def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
-    load_pct, is_live, source = _fetch_eia_cached(respondent)
-    try:
-        last_good = st.session_state.setdefault("eia_last_good", {})
-    except (AttributeError, RuntimeError, KeyError):
-        return load_pct, is_live, source
-
-    if is_live:
-        last_good[respondent] = (load_pct, source)
-        return load_pct, True, source
-
-    cached_good = last_good.get(respondent)
-    if cached_good:
-        stale_pct, stale_source = cached_good
-        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {source})"
-
-    return load_pct, False, source
 
 
 def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
