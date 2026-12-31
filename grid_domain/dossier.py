@@ -88,13 +88,25 @@ def _enrich_from_ranked_df(
     title = _clean_text(merged.get("site_title") or merged.get("site_name"), "")
 
     match_row: pd.Series | None = None
-    if title and "site_name" in ranked_df.columns:
-        by_name = ranked_df[ranked_df["site_name"] == title]
-        if len(by_name) == 1:
-            match_row = by_name.iloc[0]
-        elif len(by_name) > 1 and math.isfinite(s_lat) and math.isfinite(s_lon):
-            deltas = (by_name["source_lat"] - s_lat).abs() + (by_name["source_lon"] - s_lon).abs()
-            match_row = by_name.loc[deltas.idxmin()]
+    if title:
+        for name_col in ("site_name", "site_title"):
+            if name_col not in ranked_df.columns:
+                continue
+            by_name = ranked_df[ranked_df[name_col] == title]
+            if len(by_name) == 1:
+                match_row = by_name.iloc[0]
+                break
+            if (
+                len(by_name) > 1
+                and math.isfinite(s_lat)
+                and math.isfinite(s_lon)
+                and {"source_lat", "source_lon"}.issubset(by_name.columns)
+            ):
+                deltas = (by_name["source_lat"] - s_lat).abs() + (
+                    by_name["source_lon"] - s_lon
+                ).abs()
+                match_row = by_name.loc[deltas.idxmin()]
+                break
 
     if (
         match_row is None
@@ -112,6 +124,72 @@ def _enrich_from_ranked_df(
             if col not in merged or merged[col] is None:
                 merged[col] = val
             elif isinstance(merged[col], float) and math.isnan(merged[col]):
+                merged[col] = val
+    return merged
+
+
+def _enrich_from_chargers_df(
+    selected_site: dict[str, Any],
+    chargers_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """Merge active hub metadata from chargers_df without overwriting non-empty payload fields."""
+    merged = dict(selected_site)
+    if chargers_df is None or chargers_df.empty:
+        return merged
+
+    s_lat = _safe_float(merged.get("lat", merged.get("source_lat")), math.nan)
+    s_lon = _safe_float(merged.get("lon", merged.get("source_lon")), math.nan)
+    title = _clean_text(merged.get("site_title") or merged.get("station_name"), "")
+
+    match_row: pd.Series | None = None
+    if title:
+        for name_col in ("site_title", "station_name"):
+            if name_col not in chargers_df.columns:
+                continue
+            by_name = chargers_df[chargers_df[name_col] == title]
+            if len(by_name) == 1:
+                match_row = by_name.iloc[0]
+                break
+            if (
+                len(by_name) > 1
+                and math.isfinite(s_lat)
+                and math.isfinite(s_lon)
+                and {"lat", "lon"}.issubset(by_name.columns)
+            ):
+                deltas = (by_name["lat"] - s_lat).abs() + (by_name["lon"] - s_lon).abs()
+                match_row = by_name.loc[deltas.idxmin()]
+                break
+
+    if (
+        match_row is None
+        and math.isfinite(s_lat)
+        and math.isfinite(s_lon)
+        and {"lat", "lon"}.issubset(chargers_df.columns)
+    ):
+        deltas = (chargers_df["lat"] - s_lat).abs() + (chargers_df["lon"] - s_lon).abs()
+        best_idx = deltas.idxmin()
+        if float(deltas.loc[best_idx]) < 1e-3:
+            match_row = chargers_df.loc[best_idx]
+
+    if match_row is not None:
+        raw_ports = merged.get("ports")
+        has_explicit_ports = raw_ports is not None and not (
+            isinstance(raw_ports, float) and math.isnan(raw_ports)
+        )
+        for col, val in match_row.to_dict().items():
+            if (
+                col == "ports_display"
+                and has_explicit_ports
+                and not _clean_text(merged.get("ports_display"), "")
+            ):
+                continue
+            existing = merged.get(col)
+            if (
+                col not in merged
+                or existing is None
+                or (isinstance(existing, float) and math.isnan(existing))
+                or (isinstance(existing, str) and not existing.strip())
+            ):
                 merged[col] = val
     return merged
 
@@ -243,23 +321,26 @@ def _render_active_hub_dossier(
     focus_point: tuple[float, float] | None,
     iso_loads: dict[str, tuple[float, bool, str]] | None,
     load_fetcher: Callable[[str], tuple[float, bool, str]] | None,
+    chargers_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None,
     on_reset_view: Callable[[], None] | None,
 ) -> None:
-    s_lat = _safe_float(selected_site.get("lat", selected_site.get("source_lat")), 0.0)
-    s_lon = _safe_float(selected_site.get("lon", selected_site.get("source_lon")), 0.0)
+    site = _enrich_from_chargers_df(selected_site, chargers_df)
+    s_lat = _safe_float(site.get("lat", site.get("source_lat")), 0.0)
+    s_lon = _safe_float(site.get("lon", site.get("source_lon")), 0.0)
     hub_title = _clean_text(
-        selected_site.get("site_title") or selected_site.get("station_name"),
+        site.get("site_title") or site.get("station_name"),
         "Active DC Fast-Charging Hub",
     )
-    ev_network = _clean_text(selected_site.get("ev_network"), "Unspecified Network")
+    ev_network = _clean_text(site.get("ev_network"), "Unspecified Network")
     ports_display = _clean_text(
-        selected_site.get("ports_display"),
-        _format_ports_display(selected_site.get("ports")),
+        site.get("ports_display"),
+        _format_ports_display(site.get("ports")),
     )
     iso_code, iso_name, load_display = _resolve_site_telemetry(
-        selected_site, s_lat, s_lon, iso_loads, load_fetcher
+        site, s_lat, s_lon, iso_loads, load_fetcher
     )
+    hub_insight = _clean_text(site.get("insight"), "")
 
     _render_header_actions(
         site_type="charger",
@@ -287,8 +368,8 @@ def _render_active_hub_dossier(
         st.markdown(f"**Coordinates:** `{s_lat:.5f}, {s_lon:.5f}`")
         st.markdown(f"**Balancing Authority:** `{iso_name} ({iso_code})`")
         st.markdown(f"**Regional Grid Load ({iso_code}):** `{load_display}`")
-        if selected_site.get("insight"):
-            st.markdown(f"**Executive Insight:** {selected_site['insight']}")
+        if hub_insight:
+            st.markdown(f"**Executive Insight:** {hub_insight}")
 
     with right_col:
         render_heading("Operational Status", level=4)
@@ -391,13 +472,22 @@ def _render_candidate_dossier(
 
         header_badges: list[str] = []
         suitability_score = site.get("suitability_score")
-        shortlist_rank = site.get("shortlist_rank")
+        shortlist_rank: int | None = None
+        for rank_key in ("rank", "shortlist_rank"):
+            raw_rank = site.get(rank_key)
+            if raw_rank is None or isinstance(raw_rank, bool):
+                continue
+            try:
+                if pd.isna(raw_rank):
+                    continue
+                numeric_rank = float(raw_rank)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(numeric_rank):
+                shortlist_rank = int(numeric_rank)
+                break
         if suitability_score is not None and pd.notna(suitability_score):
-            rank_suffix = (
-                f" (#{int(shortlist_rank)})"
-                if shortlist_rank is not None and pd.notna(shortlist_rank)
-                else ""
-            )
+            rank_suffix = f" (#{shortlist_rank})" if shortlist_rank is not None else ""
             header_badges.append(
                 _badge_html(
                     f"Suitability Score: {float(suitability_score):.1f} / 100{rank_suffix}",
@@ -843,6 +933,7 @@ def render_site_dossier(
     iso_loads: dict[str, tuple[float, bool, str]] | None = None,
     load_fetcher: Callable[[str], tuple[float, bool, str]] | None = None,
     ranked_df: pd.DataFrame | None = None,
+    chargers_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None = None,
     on_reset_view: Callable[[], None] | None = None,
 ) -> None:
@@ -867,6 +958,7 @@ def render_site_dossier(
             focus_point=focus_point,
             iso_loads=iso_loads,
             load_fetcher=load_fetcher,
+            chargers_df=chargers_df,
             on_zoom_to_point=on_zoom_to_point,
             on_reset_view=on_reset_view,
         )
