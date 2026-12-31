@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable, Iterable, KeysView, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from ev_grid_shared import a11y_controls as _impl
@@ -319,6 +321,118 @@ def render_accessible_folium_map(
         region_label=region_label or accessible_name,
     )
     return draw_output
+
+
+def _as_o1_membership(valid_ids: Iterable[Any]) -> AbstractSet[Any] | Mapping[Any, Any]:
+    """Return an O(1) membership container without copying existing sets, mappings, or dict_keys."""
+    if isinstance(valid_ids, (AbstractSet, Mapping, KeysView)):
+        return valid_ids
+    return set(valid_ids)
+
+
+def sync_selection_from_map(
+    state_prefix: str,
+    selector_key: str,
+    map_selected_id: str | None,
+    valid_ids: Iterable[str],
+    allow_none: bool = True,
+) -> str | None:
+    """Synchronize a map selection event into session state without rerun loops.
+
+    Reuses ``valid_ids`` directly when it is already an O(1) container
+    (``AbstractSet``, ``Mapping``, or ``dict_keys``) instead of copying into a new ``set``.
+    """
+    selected_key = f"{state_prefix}_selected_id"
+    last_map_key = f"{state_prefix}_last_map_id"
+    source_key = f"{state_prefix}_source"
+
+    valid_lookup = _as_o1_membership(valid_ids)
+    if selected_key not in st.session_state:
+        st.session_state[selected_key] = None
+    if last_map_key not in st.session_state:
+        st.session_state[last_map_key] = None
+
+    # Only react when the map emits a genuinely new selection event.
+    if map_selected_id is not None and map_selected_id != st.session_state[last_map_key]:
+        st.session_state[last_map_key] = map_selected_id
+        if map_selected_id in valid_lookup:
+            st.session_state[selected_key] = map_selected_id
+            st.session_state[source_key] = "map"
+            st.session_state[selector_key] = map_selected_id
+
+    # If filters removed the currently selected item, clear or preserve safely.
+    current_id = st.session_state.get(selected_key)
+    if current_id is not None and current_id not in valid_lookup and allow_none:
+        st.session_state[selected_key] = None
+        st.session_state[selector_key] = None
+
+    return st.session_state.get(selected_key)
+
+
+def render_synced_selectbox(
+    label: str,
+    options: Sequence[Any],
+    format_func: Callable[[Any], str],
+    state_prefix: str,
+    selector_key: str,
+    placeholder: str = "Choose an option...",
+    help_text: str | None = None,
+    center_lookup: Mapping[Any, tuple[float, float]] | None = None,
+    map_key_prefix: str | None = None,
+    focus_min_zoom: float | None = None,
+    external_state_key: str | None = None,
+    valid_ids: Iterable[Any] | None = None,
+) -> Any:
+    """Render a searchable st.selectbox synced with map state and optional auto-center.
+
+    Accepts an optional O(1) ``valid_ids`` membership container (set, mapping, or ``dict_keys``)
+    for validating ``current_val`` and avoids copying ``list(options)`` when ``options`` is
+    already a ``list`` or ``tuple``.
+    """
+    selected_key = f"{state_prefix}_selected_id"
+    source_key = f"{state_prefix}_source"
+
+    membership_lookup: Any = _as_o1_membership(valid_ids) if valid_ids is not None else options
+    current_val = (
+        st.session_state.get(external_state_key)
+        if external_state_key
+        else st.session_state.get(selected_key)
+    )
+    if current_val in membership_lookup:
+        st.session_state[selector_key] = current_val
+    elif (
+        selector_key not in st.session_state
+        or st.session_state.get(selector_key) not in membership_lookup
+    ):
+        st.session_state[selector_key] = None
+
+    def _on_selector_change() -> None:
+        new_val = st.session_state.get(selector_key)
+        st.session_state[selected_key] = new_val
+        st.session_state[source_key] = "selector"
+        if external_state_key and new_val is not None:
+            st.session_state[external_state_key] = new_val
+        if new_val is not None and center_lookup and map_key_prefix and new_val in center_lookup:
+            target_lat, target_lon = center_lookup[new_val]
+            _impl.focus_map_on(
+                key_prefix=map_key_prefix,
+                lat=target_lat,
+                lon=target_lon,
+                min_zoom=focus_min_zoom,
+            )
+
+    selectbox_options = options if isinstance(options, (list, tuple)) else list(options)
+    selected = st.selectbox(
+        label,
+        options=selectbox_options,
+        index=None,
+        format_func=format_func,
+        placeholder=placeholder,
+        help=help_text,
+        key=selector_key,
+        on_change=_on_selector_change,
+    )
+    return selected
 
 
 def __getattr__(name: str) -> Any:

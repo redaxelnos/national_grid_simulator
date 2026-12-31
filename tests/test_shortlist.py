@@ -29,12 +29,14 @@ from shortlist_utils import (  # noqa: E402
     export_shortlist_geojson,
     format_coordinates,
     is_site_pinned,
+    lookup_ranked_rows_by_keys,
     make_site_key,
     min_max_normalize,
     pin_site_to_basket,
     pin_sites_to_basket,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
+    sanitize_pinned_site,
     sync_basket_with_ranked_df,
     unpin_site_from_basket,
 )
@@ -666,7 +668,7 @@ def _run_render_app_with_mocks(
     monkeypatch.setattr(
         ngs,
         "fetch_regional_dataset",
-        lambda polygon_str, candidate_cap=ngs.MAX_CANDIDATE_ROWS, charger_cap=ngs.MAX_CHARGER_ROWS, transmission_cap=ngs.MAX_TRANSMISSION_ROWS, show_transmission=True, simplify_tolerance=ngs.DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE: (
+        lambda polygon_str, **kwargs: (
             enriched_candidates,
             chargers_df,
             pd.DataFrame(),
@@ -934,3 +936,246 @@ def test_export_shortlist_csv_neutralizes_formula_injection_and_preserves_geojso
     assert props1["nearest_charger"] == "Safe Hub\n=SUM(3,4)"
     assert props1["insight"] == "+1+1"
     assert props1["notes"] is None
+
+
+def test_vectorized_lookup_handles_missing_titles_and_coord_fallbacks():
+    from simulator.site_dossier import _lookup_ranked_site
+
+    ranked_df = pd.DataFrame(
+        [
+            {
+                # Blank site_title falls back to site_name; NaN source_lat/lon fall back to lat/lon
+                "site_title": "   ",
+                "site_name": "Fallback Name Hub",
+                "source_lat": np.nan,
+                "source_lon": float("inf"),
+                "lat": 40.123456,
+                "lon": -79.654321,
+                "suitability_score": 88.5,
+                "rank": 1,
+            },
+            {
+                # Missing both title and name -> "Unknown Site"; missing/NaN coords -> 0.00000
+                "site_title": None,
+                "site_name": np.nan,
+                "source_lat": np.nan,
+                "source_lon": None,
+                "lat": np.nan,
+                "lon": float("-inf"),
+                "suitability_score": 61.2,
+                "rank": 2,
+            },
+            {
+                # Title with pipe character
+                "site_title": "Corridor | North Hub",
+                "site_name": "Ignored",
+                "source_lat": 39.5,
+                "source_lon": -80.25,
+                "lat": np.nan,
+                "lon": np.nan,
+                "suitability_score": 91.0,
+                "rank": 3,
+            },
+        ],
+        index=[10, 25, 42],  # Non-default index to verify positional indexing safety
+    )
+
+    # Basket items using fallback aliases & stale scores
+    basket = [
+        {
+            "site_name": "Fallback Name Hub",
+            "lat": 40.123456,
+            "lon": -79.654321,
+            "suitability_score": 10.0,
+        },
+        {"suitability_score": 5.0},  # Unknown Site | 0.00000 | 0.00000
+        {
+            "site_title": "Corridor | North Hub",
+            "source_lat": 39.5,
+            "source_lon": -80.25,
+            "suitability_score": 12.0,
+        },
+    ]
+
+    synced = sync_basket_with_ranked_df(basket, ranked_df)
+    assert [s["suitability_score"] for s in synced] == [88.5, 61.2, 91.0]
+    assert synced[0]["site_title"] == "Fallback Name Hub"
+    assert synced[1]["site_title"] == "Unknown Site"
+    assert synced[2]["site_title"] == "Corridor | North Hub"
+
+    # _lookup_ranked_site matches all three and merges raw ranked_df fields
+    for idx, expected_score in enumerate((88.5, 61.2, 91.0)):
+        enriched = _lookup_ranked_site(basket[idx], ranked_df)
+        assert enriched["suitability_score"] == expected_score
+        assert enriched["rank"] == idx + 1
+
+
+def test_vectorized_lookup_handles_prepopulated_and_mixed_site_key_column():
+    from simulator.site_dossier import _lookup_ranked_site
+
+    ranked_df = pd.DataFrame(
+        [
+            {
+                "site_key": "  custom-site-alpha  ",
+                "site_title": "Alpha",
+                "source_lat": 40.0,
+                "source_lon": -79.0,
+                "suitability_score": 94.0,
+            },
+            {
+                # Blank site_key falls back to composite title|lat|lon key
+                "site_key": "   ",
+                "site_title": "Beta",
+                "source_lat": 41.0,
+                "source_lon": -80.0,
+                "suitability_score": 77.5,
+            },
+            {
+                # NaN site_key falls back to composite title|lat|lon key
+                "site_key": np.nan,
+                "site_title": "Gamma",
+                "source_lat": 42.0,
+                "source_lon": -81.0,
+                "suitability_score": 66.0,
+            },
+        ]
+    )
+
+    basket = [
+        {"site_key": "custom-site-alpha", "site_title": "Alpha", "suitability_score": 1.0},
+        {"site_title": "Beta", "source_lat": 41.0, "source_lon": -80.0, "suitability_score": 2.0},
+        {"site_title": "Gamma", "source_lat": 42.0, "source_lon": -81.0, "suitability_score": 3.0},
+    ]
+
+    synced = sync_basket_with_ranked_df(basket, ranked_df)
+    assert [s["suitability_score"] for s in synced] == [94.0, 77.5, 66.0]
+
+    assert (
+        _lookup_ranked_site({"site_key": "custom-site-alpha"}, ranked_df)["suitability_score"]
+        == 94.0
+    )
+    assert (
+        _lookup_ranked_site(
+            {"site_title": "Beta", "source_lat": 41.0, "source_lon": -80.0}, ranked_df
+        )["suitability_score"]
+        == 77.5
+    )
+
+
+def test_vectorized_lookup_duplicate_key_semantics_and_missing_columns():
+    from simulator.site_dossier import _lookup_ranked_site
+
+    dup_df = pd.DataFrame(
+        [
+            {
+                "site_title": "Duplicate Hub",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "suitability_score": 70.0,
+                "rank": 1,
+                "pillar_color": [255, 0, 0, 200],
+            },
+            {
+                "site_title": "Duplicate Hub",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "suitability_score": 95.0,
+                "rank": 2,
+                "pillar_color": [0, 255, 0, 200],
+            },
+        ]
+    )
+
+    pin = {
+        "site_title": "Duplicate Hub",
+        "source_lat": 40.4406,
+        "source_lon": -79.9959,
+        "suitability_score": 10.0,
+    }
+
+    # sync_basket_with_ranked_df keeps LAST match semantics and strips INTERNAL_RENDER_COLUMNS
+    synced = sync_basket_with_ranked_df([pin], dup_df)
+    assert len(synced) == 1
+    assert synced[0]["suitability_score"] == 95.0
+    assert synced[0]["rank"] == 2
+    assert "pillar_color" not in synced[0]
+
+    # _lookup_ranked_site keeps FIRST match semantics and merges raw record fields
+    looked_up = _lookup_ranked_site(pin, dup_df)
+    assert looked_up["suitability_score"] == 70.0
+    assert looked_up["rank"] == 1
+    assert looked_up["pillar_color"] == [255, 0, 0, 200]
+
+    # Missing all key columns matches Unknown Site|0.00000|0.00000 without error
+    no_key_cols_df = pd.DataFrame([{"suitability_score": 55.0}, {"suitability_score": 65.0}])
+    assert (
+        sync_basket_with_ranked_df([{"suitability_score": 1.0}], no_key_cols_df)[0][
+            "suitability_score"
+        ]
+        == 65.0
+    )
+    assert (
+        _lookup_ranked_site({"suitability_score": 1.0}, no_key_cols_df)["suitability_score"] == 55.0
+    )
+
+    # Empty DataFrame and None safety
+    assert lookup_ranked_rows_by_keys(None, ["unknown site|0.00000|0.00000"]) == {}
+    assert lookup_ranked_rows_by_keys(pd.DataFrame(), ["unknown site|0.00000|0.00000"]) == {}
+    assert sync_basket_with_ranked_df([pin], pd.DataFrame())[0] == sanitize_pinned_site(pin)
+    assert _lookup_ranked_site(pin, pd.DataFrame()) == pin
+
+
+def test_basket_sync_and_site_lookup_never_call_full_dataframe_to_dict(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from simulator.site_dossier import _lookup_ranked_site
+
+    rng = np.random.default_rng(7)
+    n = 2000
+    ranked_df = pd.DataFrame(
+        {
+            "rank": np.arange(1, n + 1),
+            "site_name": [f"Station {i:04d}" for i in range(n)],
+            "site_title": [f"Station {i:04d}" for i in range(n)],
+            "suitability_score": rng.uniform(0.0, 100.0, n),
+            "source_lat": rng.uniform(30.0, 45.0, n),
+            "source_lon": rng.uniform(-115.0, -75.0, n),
+            "pillar_color": [[255, 45, 85, 230]] * n,
+        }
+    )
+
+    basket = [
+        {
+            "site_title": ranked_df["site_title"].iat[i],
+            "source_lat": float(ranked_df["source_lat"].iat[i]),
+            "source_lon": float(ranked_df["source_lon"].iat[i]),
+            "suitability_score": -1.0,
+        }
+        for i in (0, 500, 1000, 1500, 1999)
+    ]
+    selected = dict(basket[2])
+
+    original_columns = list(ranked_df.columns)
+
+    def _forbid_to_dict(self, *args, **kwargs):
+        raise AssertionError(
+            f"DataFrame.to_dict() must not be called during targeted lookup (rows={len(self)})"
+        )
+
+    monkeypatch.setattr(pd.DataFrame, "to_dict", _forbid_to_dict)
+
+    synced = sync_basket_with_ranked_df(basket, ranked_df)
+    looked_up = _lookup_ranked_site(selected, ranked_df)
+
+    assert len(synced) == 5
+    for idx, pos in enumerate((0, 500, 1000, 1500, 1999)):
+        assert synced[idx]["suitability_score"] == pytest.approx(
+            float(ranked_df["suitability_score"].iat[pos])
+        )
+        assert "pillar_color" not in synced[idx]
+    assert looked_up["suitability_score"] == pytest.approx(
+        float(ranked_df["suitability_score"].iat[1000])
+    )
+    # Verify ranked_df columns are not mutated (no site_key column added)
+    assert list(ranked_df.columns) == original_columns
+    assert "site_key" not in ranked_df.columns

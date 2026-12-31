@@ -324,7 +324,7 @@ LIVE_CHANNELS: dict[str, LiveChannel] = {
     for ch in (CAPEX_STATUS_CHANNEL, SHORTLIST_STATUS_CHANNEL, RENDER_ALERT_CHANNEL)
 }
 
-_ACTIVE_LIVE_REGISTRY: LiveChannelRegistry | None = None
+_ACTIVE_LIVE_REGISTRY_STATE_KEY = "_a11y_active_live_registry"
 
 
 def resolve_live_channel(channel: LiveChannel | str) -> LiveChannel:
@@ -431,10 +431,9 @@ def mount_and_flush_live_channels(
     container: Any = None,
 ) -> LiveChannelRegistry:
     """Mount (or wrap pre-mounted) live-region channels, flush queued messages, and register as active."""
-    global _ACTIVE_LIVE_REGISTRY
     registry = LiveChannelRegistry(channels=channels, regions=regions, container=container)
     registry.flush_all()
-    _ACTIVE_LIVE_REGISTRY = registry
+    st.session_state[_ACTIVE_LIVE_REGISTRY_STATE_KEY] = registry
     return registry
 
 
@@ -452,7 +451,13 @@ def announce_live_channel(
     if not normalized:
         return False
 
-    target_registry = registry if registry is not None else _ACTIVE_LIVE_REGISTRY
+    if registry is not None:
+        target_registry: LiveChannelRegistry | None = registry
+    else:
+        candidate_registry = st.session_state.get(_ACTIVE_LIVE_REGISTRY_STATE_KEY)
+        target_registry = (
+            candidate_registry if isinstance(candidate_registry, LiveChannelRegistry) else None
+        )
     if region is not None:
         if deduplicate and descriptor.last_announced_key:
             if st.session_state.get(descriptor.last_announced_key) == normalized:

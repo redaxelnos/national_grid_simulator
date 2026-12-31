@@ -67,6 +67,15 @@ from simulator.map_rendering import (
     compute_zoom_for_bounds,
 )
 
+CUSTOM_UPLOAD_PARSE_CACHE_KEY = "_custom_upload_parse_cache"
+CUSTOM_UPLOAD_VALIDATION_CACHE_KEY = "_custom_upload_validation_cache"
+
+
+def _clear_custom_upload_caches(session_state: MutableMapping[str, Any]) -> None:
+    """Clear session-scoped custom upload parse and validation caches."""
+    session_state.pop(CUSTOM_UPLOAD_PARSE_CACHE_KEY, None)
+    session_state.pop(CUSTOM_UPLOAD_VALIDATION_CACHE_KEY, None)
+
 
 def _read_and_parse_uploaded_file(
     uploaded_file: Any,
@@ -88,6 +97,143 @@ def _read_and_parse_uploaded_file(
 
     file_bytes = uploaded_file.getvalue()
     return file_bytes, parse_uploaded_file(file_bytes, uploaded_file.name, max_bytes=max_bytes)
+
+
+def _get_or_parse_uploaded_file(
+    uploaded_file: Any,
+    session_state: MutableMapping[str, Any],
+    max_bytes: int = MAX_CUSTOM_UPLOAD_BYTES,
+) -> tuple[str | None, ParsedUpload, dict[str, str] | None]:
+    """Parse an uploaded file once per session upload identity and cache in session_state."""
+    reported_size = getattr(uploaded_file, "size", None)
+    normalized_size = (
+        reported_size
+        if isinstance(reported_size, (int, float)) and not isinstance(reported_size, bool)
+        else None
+    )
+    file_id = getattr(uploaded_file, "file_id", None)
+    cached = session_state.get(CUSTOM_UPLOAD_PARSE_CACHE_KEY)
+
+    if isinstance(file_id, str) and file_id:
+        parse_cache_key: tuple[Any, ...] = (
+            "file_id",
+            file_id,
+            getattr(uploaded_file, "name", ""),
+            normalized_size,
+            max_bytes,
+        )
+        if isinstance(cached, dict) and cached.get("key") == parse_cache_key:
+            return (
+                cached["upload_fp"],
+                cached["parsed_upload"],
+                cached["detected_mapping"],
+            )
+
+        file_bytes, parsed_upload = _read_and_parse_uploaded_file(
+            uploaded_file, max_bytes=max_bytes
+        )
+        if parsed_upload.error or file_bytes is None:
+            _clear_custom_upload_caches(session_state)
+            return None, parsed_upload, None
+
+        upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
+    else:
+        if normalized_size is not None and normalized_size > max_bytes:
+            _clear_custom_upload_caches(session_state)
+            return (
+                None,
+                ParsedUpload(
+                    df=pd.DataFrame(),
+                    file_format="unknown",
+                    total_rows=0,
+                    error=format_upload_size_limit_error(normalized_size, max_bytes),
+                ),
+                None,
+            )
+
+        file_bytes = uploaded_file.getvalue()
+        upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
+        parse_cache_key = ("fingerprint", upload_fp, max_bytes)
+        if isinstance(cached, dict) and cached.get("key") == parse_cache_key:
+            return (
+                cached["upload_fp"],
+                cached["parsed_upload"],
+                cached["detected_mapping"],
+            )
+
+        parsed_upload = parse_uploaded_file(file_bytes, uploaded_file.name, max_bytes=max_bytes)
+        if parsed_upload.error:
+            _clear_custom_upload_caches(session_state)
+            return None, parsed_upload, None
+
+    available_cols = list(parsed_upload.df.columns)
+    detected_mapping = detect_column_mapping(
+        available_cols,
+        preferred_lat=parsed_upload.preferred_lat_col,
+        preferred_lon=parsed_upload.preferred_lon_col,
+    )
+    session_state[CUSTOM_UPLOAD_PARSE_CACHE_KEY] = {
+        "key": parse_cache_key,
+        "upload_fp": upload_fp,
+        "parsed_upload": parsed_upload,
+        "detected_mapping": detected_mapping,
+    }
+    return upload_fp, parsed_upload, detected_mapping
+
+
+def _get_or_validate_custom_upload(
+    upload_fp: str,
+    parsed_upload: ParsedUpload,
+    *,
+    name_col: str,
+    lat_col: str,
+    lon_col: str,
+    session_state: MutableMapping[str, Any],
+    max_sites: int = MAX_CUSTOM_UPLOAD_SITES,
+    conus_bounds: tuple[float, float, float, float] = CONUS_BOUNDS,
+) -> tuple[ValidationResult, Any, str | None]:
+    """Validate parsed custom sites and build spatial/JSON payloads once per active mapping."""
+    validation_cache_key = (
+        upload_fp,
+        name_col,
+        lat_col,
+        lon_col,
+        max_sites,
+        conus_bounds,
+    )
+    cached = session_state.get(CUSTOM_UPLOAD_VALIDATION_CACHE_KEY)
+    if isinstance(cached, dict) and cached.get("key") == validation_cache_key:
+        return (
+            cached["validation_result"],
+            cached["active_polygon"],
+            cached["custom_points_json"],
+        )
+
+    validation_result = validate_custom_sites(
+        parsed_upload,
+        name_col=name_col,
+        lat_col=lat_col,
+        lon_col=lon_col,
+        max_sites=max_sites,
+        conus_bounds=conus_bounds,
+    )
+    if validation_result.valid_count > 0:
+        active_polygon = build_buffered_bounding_polygon(
+            validation_result.valid_df,
+            conus_bounds=conus_bounds,
+        )
+        custom_points_json = serialize_custom_points_payload(validation_result.valid_df)
+    else:
+        active_polygon = None
+        custom_points_json = None
+
+    session_state[CUSTOM_UPLOAD_VALIDATION_CACHE_KEY] = {
+        "key": validation_cache_key,
+        "validation_result": validation_result,
+        "active_polygon": active_polygon,
+        "custom_points_json": custom_points_json,
+    }
+    return validation_result, active_polygon, custom_points_json
 
 
 @dataclass
@@ -174,6 +320,9 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
     custom_upload_filename: str | None = None
     map_center = list(DEFAULT_MAP_CENTER)
     map_zoom: float = DEFAULT_MAP_ZOOM
+
+    if input_mode != CONTROL_UPLOAD_CUSTOM_SITES:
+        _clear_custom_upload_caches(s.session_state)
 
     if input_mode == CONTROL_SELECT_REGION:
         selected_iso_key = s.sidebar.selectbox(
@@ -270,11 +419,15 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
             width="stretch",
         )
 
-        if uploaded_file is not None:
+        if uploaded_file is None:
+            _clear_custom_upload_caches(s.session_state)
+        else:
             custom_upload_filename = uploaded_file.name
-            file_bytes, parsed_upload = _read_and_parse_uploaded_file(uploaded_file)
+            upload_fp, parsed_upload, detected = _get_or_parse_uploaded_file(
+                uploaded_file, s.session_state
+            )
 
-            if parsed_upload.error or file_bytes is None:
+            if parsed_upload.error or upload_fp is None or detected is None:
                 err_msg = parsed_upload.error or format_upload_size_limit_error(
                     MAX_CUSTOM_UPLOAD_BYTES + 1
                 )
@@ -285,17 +438,11 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                     registry=live_channels,
                 )
             else:
-                upload_fp = compute_upload_fingerprint(file_bytes, uploaded_file.name)
                 s.sidebar.caption(
                     f"📄 **{uploaded_file.name}** ({parsed_upload.total_rows:,} rows)"
                 )
 
                 available_cols = list(parsed_upload.df.columns)
-                detected = detect_column_mapping(
-                    available_cols,
-                    preferred_lat=parsed_upload.preferred_lat_col,
-                    preferred_lon=parsed_upload.preferred_lon_col,
-                )
 
                 name_options = [AUTO_GENERATE_SITE_NAME, *available_cols]
                 default_name_idx = (
@@ -336,11 +483,17 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                         key=f"custom_lon_col_{upload_fp}",
                     )
 
-                custom_validation_result = validate_custom_sites(
+                (
+                    custom_validation_result,
+                    active_polygon,
+                    custom_points_json,
+                ) = _get_or_validate_custom_upload(
+                    upload_fp,
                     parsed_upload,
                     name_col=selected_name_col,
                     lat_col=selected_lat_col,
                     lon_col=selected_lon_col,
+                    session_state=s.session_state,
                     max_sites=MAX_CUSTOM_UPLOAD_SITES,
                     conus_bounds=CONUS_BOUNDS,
                 )
@@ -370,13 +523,6 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                         f"Custom upload {uploaded_file.name}: {status_summary}",
                         registry=live_channels,
                     )
-                    active_polygon = build_buffered_bounding_polygon(
-                        custom_validation_result.valid_df,
-                        conus_bounds=CONUS_BOUNDS,
-                    )
-                    custom_points_json = serialize_custom_points_payload(
-                        custom_validation_result.valid_df
-                    )
                     if active_polygon is not None:
                         map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
                         map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
@@ -394,12 +540,17 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                     )
 
                 if custom_validation_result.skipped_count > 0:
+                    issues_df = custom_validation_result.issues_df
+
+                    def _build_validation_issues_csv() -> bytes:
+                        return export_validation_issues_csv(issues_df)
+
                     with s.sidebar.expander(
                         f"View issues ({custom_validation_result.skipped_count:,} skipped)",
                         expanded=False,
                     ):
                         s.dataframe(
-                            custom_validation_result.issues_df,
+                            issues_df,
                             hide_index=True,
                             width="stretch",
                         )
@@ -412,9 +563,10 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                         )
                         s.download_button(
                             "Download Validation Report (CSV)",
-                            data=export_validation_issues_csv(custom_validation_result.issues_df),
+                            data=_build_validation_issues_csv,
                             file_name="custom_sites_validation_issues.csv",
                             mime="text/csv",
+                            on_click="ignore",
                             key=f"download_custom_issues_{upload_fp}",
                             width="stretch",
                         )
