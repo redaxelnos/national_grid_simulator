@@ -42,6 +42,7 @@ from grid_domain import (
 from grid_domain import (
     CONTROL_CUSTOM_BOUNDARY,
     CONTROL_UPLOAD_CUSTOM_SITES,
+    EIA_CACHE_TTL_SECONDS,
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
     MODE_STRESS_INDEX,
@@ -3274,7 +3275,11 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Side-by-Side Site Comparison Basket & Curated Exports
     # ---------------------------------------------------------
-    _render_comparison_panel(comparison_basket, primary_iso_code)
+    _render_comparison_panel(
+        comparison_basket,
+        primary_iso_code,
+        render_mode=sidebar_state.render_mode,
+    )
 
     # ---------------------------------------------------------
     # Site Due Diligence Dossier & Synced Keyboard Selector
