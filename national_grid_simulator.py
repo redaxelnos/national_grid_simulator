@@ -6,8 +6,8 @@ import concurrent.futures
 import logging
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import psycopg2
@@ -407,6 +407,12 @@ from simulator import (
     get_db_pool as get_db_pool,
 )
 from simulator import (
+    get_eia_diagnostics as get_eia_diagnostics,
+)
+from simulator import (
+    get_eia_telemetry_manager as get_eia_telemetry_manager,
+)
+from simulator import (
     get_ev_chargers_columns as get_ev_chargers_columns,
 )
 from simulator import (
@@ -429,6 +435,9 @@ from simulator import (
 )
 from simulator import (
     reset_drawn_boundary_state as reset_drawn_boundary_state,
+)
+from simulator import (
+    run_eia_diagnostic_probe as run_eia_diagnostic_probe,
 )
 from simulator import (
     verify_site_tract as verify_site_tract,
@@ -465,10 +474,6 @@ try:
 except ImportError:
     create_connection_pool = None
     execute_regional_queries = None
-    from ui_theme import DEFAULT_BASEMAP_STYLE, inject_accessible_theme
-except ImportError:
-    DEFAULT_BASEMAP_STYLE = "Dark Matter"
-    inject_accessible_theme = None
 
 try:
     import a11y_controls as _a11y_controls

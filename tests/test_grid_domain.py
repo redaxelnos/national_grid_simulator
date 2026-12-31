@@ -1147,6 +1147,8 @@ def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
     from grid_domain.iso import clear_last_good_iso_loads
 
     clear_last_good_iso_loads()
+    da.get_eia_telemetry_manager().shutdown(wait=True, timeout=2.0)
+    st.cache_resource.clear()
     st.cache_data.clear()
 
     phase = {"fail_codes": set(), "loads": {"PJM": 84.2, "MISO": 76.5, "ERCO": 91.3}}
@@ -1170,7 +1172,12 @@ def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
 
     try:
         with patch.object(da, "probe_eia_endpoint", side_effect=_fake_probe):
-            # Phase 1: Live multi-ISO fetch on worker threads (no ScriptRunContext)
+            # Phase 1: Live multi-ISO fetch populates background snapshots without ScriptRunContext
+            fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert da.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
             live_loads = fetch_loads_for_iso_codes(
                 ["PJM", "MISO", "ERCO"],
                 da.fetch_real_time_grid_load,
@@ -1184,6 +1191,11 @@ def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
             phase["fail_codes"] = {"MISO", "ERCO"}
             phase["loads"]["PJM"] = 85.0
 
+            fetch_loads_for_iso_codes(
+                ["PJM", "MISO", "ERCO"],
+                da.fetch_real_time_grid_load,
+            )
+            assert da.get_eia_telemetry_manager().wait_for_idle(timeout=5.0)
             fallback_loads = fetch_loads_for_iso_codes(
                 ["PJM", "MISO", "ERCO"],
                 da.fetch_real_time_grid_load,
@@ -1196,7 +1208,9 @@ def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
             assert fallback_loads["ERCO"][1] is True
             assert "Stale cache" in fallback_loads["ERCO"][2]
     finally:
+        da.get_eia_telemetry_manager().shutdown(wait=True, timeout=2.0)
         clear_last_good_iso_loads()
+        st.cache_resource.clear()
         st.cache_data.clear()
 
 

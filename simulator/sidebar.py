@@ -38,15 +38,14 @@ from grid_domain import (
 )
 from shortlist_utils import DEFAULT_WEIGHTS
 from simulator.data_access import (
-    _ORIG_PROBE_EIA_ENDPOINT,
     CONUS_BOUNDS,
     HAS_TRACT_LOOKUP,
     _fetch_eia_cached,
     _get_secret,
-    _resolve_hook,
     geocode_location,
+    get_eia_diagnostics,
     is_lookup_disabled_by_env,
-    probe_eia_endpoint,
+    run_eia_diagnostic_probe,
 )
 from simulator.map_rendering import (
     DEFAULT_MAP_CENTER,
@@ -701,41 +700,15 @@ def render_sidebar_telemetry_status(
             if s.button("🔄 Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
                 _fetch_eia_cached.clear()
                 s.rerun()
-            if s.button("🔍 Run Live EIA-930 Probe", key="run_eia_probe_btn", width="stretch"):
-                probe_fn = (
-                    probe_eia_endpoint
-                    if probe_eia_endpoint is not _ORIG_PROBE_EIA_ENDPOINT
-                    else _resolve_hook(
-                        "probe_eia_endpoint",
-                        probe_eia_endpoint,
-                        _ORIG_PROBE_EIA_ENDPOINT,
-                    )
-                )
-                probe_res = probe_fn(primary_iso_code)
-                try:
-                    probe_store = s.session_state.setdefault("eia_debug_last_probe", {})
-                    probe_store[primary_iso_code] = probe_res
-                except (AttributeError, RuntimeError, KeyError):
-                    pass
-
-            last_probe = None
-            try:
-                last_probe = s.session_state.get("eia_debug_last_probe", {}).get(primary_iso_code)
-            except (AttributeError, RuntimeError, KeyError):
-                last_probe = None
-
-            if last_probe is not None:
-                s.json(last_probe)
+            if s.button(
+                "🩺 Run On-Demand Diagnostic Probe",
+                key="run_eia_probe_btn",
+                width="stretch",
+            ):
+                probe_res = run_eia_diagnostic_probe(primary_iso_code)
             else:
-                s.json(
-                    {
-                        "respondent": primary_iso_code,
-                        "cached_load_pct": primary_load,
-                        "is_live": primary_is_live,
-                        "source": primary_load_source,
-                        "live_probe_ran": False,
-                    }
-                )
+                probe_res = get_eia_diagnostics(primary_iso_code)
+            s.json(probe_res)
 
     if not primary_is_live:
         s.sidebar.markdown(
