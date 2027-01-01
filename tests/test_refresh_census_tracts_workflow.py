@@ -353,3 +353,29 @@ def test_refresh_workflows_mint_github_app_token_and_keep_github_token_read_only
     assert "peter-evans/create-pull-request@" not in etl_section
     assert "actions/create-github-app-token@" in commit_section
     assert pr_pin in commit_section
+
+
+def test_refresh_workflows_have_pr_failure_annotation_and_artifact_fallback() -> None:
+    pr_pin = "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
+    upload_pin = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+
+    expected_paths = {
+        "data-refresh.yml": "data_manifest.json",
+        "refresh-census-tracts.yml": "data/census_tracts_metadata.json",
+    }
+
+    for wf_name, expected_path in expected_paths.items():
+        wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        section = (
+            wf_text.split("  commit-vintage-metadata:", maxsplit=1)[1]
+            if wf_name == "refresh-census-tracts.yml"
+            else wf_text
+        )
+        assert "id: create-pr" in section
+        assert "::error" in section
+        assert "Allow GitHub Actions to create and approve pull requests" in section
+        assert "steps.create-pr.outcome == 'failure'" in section
+        assert upload_pin in section
+        assert "retention-days: 7" in section
+        assert expected_path in section
+        assert section.index(pr_pin) < section.index(upload_pin)

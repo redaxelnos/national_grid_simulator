@@ -126,6 +126,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Open Pull Request for updated vintage metadata
+        id: create-pr
         uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -137,3 +138,17 @@ jobs:
             Review `data/census_tracts_metadata.json` before merging.
           add-paths: data/census_tracts_metadata.json
           delete-branch: true
+
+      - name: Emit actionable error annotation on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        run: |
+          echo "::error title=Pull request creation blocked::Automated pull request creation failed. Verify that GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY) are configured with contents:write and pull-requests:write, or if using GITHUB_TOKEN, enable 'Allow GitHub Actions to create and approve pull requests' under Settings -> Actions -> General -> Workflow permissions. Updated vintage metadata is uploaded as a fallback artifact on this workflow run."
+
+      - name: Upload updated metadata artifact on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: census-tracts-metadata-pr-fallback
+          path: data/census_tracts_metadata.json
+          retention-days: 7
+          if-no-files-found: warn
