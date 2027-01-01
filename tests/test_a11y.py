@@ -1,4 +1,5 @@
 import ast
+import hashlib
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -636,3 +637,35 @@ def test_sidebar_upload_validation_announces_and_renders_issues_companion_table(
         assert '<th scope="col">' in combined_html
     finally:
         a11y_helpers.st = orig_helper_st
+
+
+def test_render_heading_clamps_out_of_range_levels():
+    cases = [
+        (0, "h1"),
+        (-2, "h1"),
+        (2, "h2"),
+        (7, "h6"),
+        (99, "h6"),
+    ]
+    for raw_level, expected_tag in cases:
+        fake_container = MagicMock()
+        a11y_helpers.render_heading("Section Title", level=raw_level, container=fake_container)
+        fake_container.markdown.assert_called_once()
+        rendered, kwargs = (
+            fake_container.markdown.call_args.args[0],
+            fake_container.markdown.call_args.kwargs,
+        )
+        assert rendered.startswith(f"<{expected_tag} ")
+        assert rendered.endswith(f"</{expected_tag}>")
+        assert kwargs.get("unsafe_allow_html") is True
+
+
+def test_a11y_helpers_matches_synced_checksum():
+    checksum_path = REPO_ROOT / "a11y_helpers.sha256"
+    expected = checksum_path.read_text(encoding="utf-8").strip().split()[0]
+    actual = hashlib.sha256((REPO_ROOT / "a11y_helpers.py").read_bytes()).hexdigest()
+    assert actual == expected, (
+        f"a11y_helpers.py checksum mismatch: expected {expected}, got {actual}. "
+        "Synchronize a11y_helpers.py and a11y_helpers.sha256 across both "
+        "national_grid_simulator and econ_dev."
+    )
