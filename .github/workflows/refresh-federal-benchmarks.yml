@@ -18,12 +18,18 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: refresh-federal-benchmarks
+  cancel-in-progress: false
+
 jobs:
   refresh-benchmarks:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -62,10 +68,37 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/county_cost_indices.csv.gz data/state_commercial_rates.json data/federal_cost_metadata.json
+
+          TARGETS=(
+            data/county_cost_indices.csv.gz
+            data/state_commercial_rates.json
+            data/federal_cost_metadata.json
+          )
+
+          # Sync to latest origin/main so re-runs or concurrent pushes never fail with non-fast-forward
+          git fetch origin main
+          if ! git merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
+            TMP_DIR="$(mktemp -d)"
+            CHANGED_FILES=()
+            for f in "${TARGETS[@]}"; do
+              if [ -f "$f" ] && [ -n "$(git status --porcelain -- "$f")" ]; then
+                mkdir -p "$TMP_DIR/$(dirname "$f")"
+                cp "$f" "$TMP_DIR/$f"
+                CHANGED_FILES+=("$f")
+              fi
+            done
+            git reset --hard origin/main
+            for f in "${CHANGED_FILES[@]}"; do
+              mkdir -p "$(dirname "$f")"
+              cp "$TMP_DIR/$f" "$f"
+            done
+            rm -rf "$TMP_DIR"
+          fi
+
+          git add -- "${TARGETS[@]}"
           if git diff --cached --quiet; then
             echo "No benchmark artifact changes to commit."
           else
             git commit -m "chore(data): refresh federal BLS QCEW/PPI and EIA commercial rate benchmarks"
-            git push
+            git push origin HEAD:main
           fi
