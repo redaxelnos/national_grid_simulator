@@ -13,6 +13,7 @@ import pandas as pd
 import psycopg2
 import pydeck as pdk
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from a11y_controls import (
     focus_map_on as focus_map_on,
@@ -233,7 +234,6 @@ from simulator import (
     clear_focus_state,
     compute_zoom_for_bounds,
     fetch_custom_sites_dataset,
-    fetch_iso_full_dataset,
     fetch_real_time_grid_load,
     fetch_transmission_lines,
     format_load_display,
@@ -327,9 +327,6 @@ from simulator import (
     _build_all_points_density_df as _build_all_points_density_df,
 )
 from simulator import (
-    _build_chargers_query as _build_chargers_query,
-)
-from simulator import (
     _build_comparison_card_html as _build_comparison_card_html,
 )
 from simulator import (
@@ -415,6 +412,9 @@ from simulator import (
 )
 from simulator import (
     extract_transmission_paths as extract_transmission_paths,
+)
+from simulator import (
+    fetch_iso_full_dataset as fetch_iso_full_dataset,
 )
 from simulator import (
     fetch_regional_dataset as fetch_regional_dataset,
@@ -779,11 +779,13 @@ def render_app() -> None:
             st.error("Database connection pool is currently exhausted. Please retry in a moment.")
             if st.button("Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
+                st.session_state.pop("_loaded_regional_with_trans", None)
+                st.session_state.pop("_loaded_regional_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
             st.stop()
-        except Exception as exc:
+        except (psycopg2.Error, SQLAlchemyError, OSError, RuntimeError) as exc:
             _finalize_primary_telemetry()
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 alert_live.announce("DATABASE_URL secret is not configured.")
@@ -796,6 +798,8 @@ def render_app() -> None:
                 st.error("Unable to load spatial grid data right now. Please try again later.")
             if st.button("Retry Connection", key="retry_db_connection"):
                 reset_db_connection()
+                st.session_state.pop("_loaded_regional_with_trans", None)
+                st.session_state.pop("_loaded_regional_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()

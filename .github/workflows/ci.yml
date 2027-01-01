@@ -69,6 +69,9 @@ jobs:
           ruff check .
           ruff format --check .
 
+      - name: Check for undefined names in simulator entrypoint
+        run: ruff check --select F821 national_grid_simulator.py
+
       - name: Compile application entrypoint
         run: python -m py_compile national_grid_simulator.py
 

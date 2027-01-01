@@ -148,6 +148,27 @@ _ORIG_DB_POOL_FETCH_DATAFRAME = (
     getattr(_db_pool_mod, "fetch_dataframe", None) if _db_pool_mod is not None else None
 )
 
+try:
+    from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
+except ImportError:
+    DEFAULT_BASEMAP_STYLE = "Dark Matter"
+
+    def get_basemap_palette(_basemap_style: str = DEFAULT_BASEMAP_STYLE) -> dict[str, Any]:
+        return {
+            "critical_rgba": [255, 107, 158, 255],
+            "moderate_rgba": [245, 166, 35, 245],
+            "prime_rgba": [86, 180, 233, 235],
+            "hub_rgba": list(HUB_CORE_RGBA),
+            "hub_halo_rgba": list(HUB_HALO_RGBA),
+            "arc_critical_rgba": [255, 107, 158, 210],
+            "arc_moderate_rgba": [245, 166, 35, 205],
+            "arc_prime_rgba": [86, 180, 233, 200],
+            "arc_target_rgba": list(ARC_TARGET_RGBA),
+            "voltage_high_rgba": [255, 107, 158, 240],
+            "voltage_mid_rgba": [245, 166, 35, 235],
+            "voltage_low_rgba": [86, 180, 233, 230],
+        }
+
 
 try:
     from tract_eligibility import (
@@ -738,9 +759,10 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
 
 def get_voltage_color(v: float, basemap_style: str = DEFAULT_BASEMAP_STYLE) -> list[int]:
     palette = get_basemap_palette(basemap_style)
-    if v >= 500:
+    val = float(v or 0)
+    if val >= 500:
         return list(palette["voltage_high_rgba"])
-    if v >= 230:
+    if val >= 230:
         return list(palette["voltage_mid_rgba"])
     return list(palette["voltage_low_rgba"])
 
