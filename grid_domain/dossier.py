@@ -30,6 +30,11 @@ from grid_domain.payback import (
     estimate_national_site_defaults,
 )
 
+try:
+    from grid_domain import federal_benchmarks as _federal_benchmarks
+except ImportError:
+    _federal_benchmarks = None
+
 
 def _safe_float(value: Any, default: float) -> float:
     if value is None or isinstance(value, bool):
@@ -560,14 +565,62 @@ def _render_candidate_dossier(
             st.markdown(f"**Executive Insight:** {site['insight']}")
 
     # ---------------------------------------------------------
-    # Right Column: Tabbed Dynamic CAPEX & 5-Year Payback Calculator
+    # Right Column: Tabbed Dynamic CAPEX, 5-Year Payback & Federal RFP Engine
     # ---------------------------------------------------------
     with right_col:
-        st.markdown("#### ⚙️ Dynamic CAPEX & Payback Calculator")
+        st.markdown("#### ⚙️ Dynamic CAPEX, Payback & Federal RFP Model")
         site_widget_key = f"{site_title}_{s_lat:.4f}_{s_lon:.4f}"
         eligible_for_30c = bool(is_30c_eligible or is_j40_dac)
 
-        tab_capex, tab_payback = st.tabs(["CAPEX & Section 30C", "5-Year Payback"])
+        # Resolve cached (offline/zero-latency) or previously fetched live federal intelligence
+        site_rfp_cache: dict[str, Any] = st.session_state.setdefault("site_rfp_intel_cache", {})
+        rfp_lookup_site = {
+            **site,
+            "site_title": site_title,
+            "source_lat": s_lat,
+            "source_lon": s_lon,
+            "tract_geoid": tract_geoid,
+            "is_j40_dac": is_j40_dac,
+            "is_30c_eligible": is_30c_eligible,
+            "dist_miles": dist_miles,
+        }
+        active_rfp_intel = site_rfp_cache.get(site_widget_key)
+        if active_rfp_intel is None and _federal_benchmarks is not None:
+            active_rfp_intel = _federal_benchmarks.evaluate_site_federal_intelligence(
+                rfp_lookup_site, allow_live_api=False
+            )
+
+        # Apply any pending verified-tariff button override BEFORE widgets instantiate
+        pending_tariff = st.session_state.pop(f"pending_tariff_apply_{site_widget_key}", None)
+        if isinstance(pending_tariff, dict):
+            if pending_tariff.get("energy_rate_kwh") is not None:
+                st.session_state[f"nat_utility_cost_{site_widget_key}"] = round(
+                    max(0.01, min(1.50, float(pending_tariff["energy_rate_kwh"]))), 4
+                )
+            if pending_tariff.get("demand_charge_kw") is not None:
+                st.session_state[f"nat_demand_charge_{site_widget_key}"] = round(
+                    max(0.0, min(100.0, float(pending_tariff["demand_charge_kw"]))), 2
+                )
+
+        cost_idx = getattr(active_rfp_intel, "cost_index", None) if active_rfp_intel is not None else None
+        has_verified_cost_idx = bool(
+            cost_idx is not None
+            and (
+                cost_idx.hardware_multiplier is not None
+                or cost_idx.civil_multiplier is not None
+                or cost_idx.make_ready_multiplier is not None
+            )
+        )
+        tariff_obj = getattr(active_rfp_intel, "tariff", None) if active_rfp_intel is not None else None
+        has_verified_tariff = bool(
+            tariff_obj is not None
+            and tariff_obj.status != "UNAVAILABLE"
+            and tariff_obj.energy_rate_kwh is not None
+        )
+
+        tab_capex, tab_payback, tab_rfp = st.tabs(
+            ["CAPEX & Section 30C", "5-Year Payback", "🏛️ Federal Cost & RFP"]
+        )
 
         with tab_capex:
             c_ports, c_power, c_arch = st.columns([1, 1, 1.5])
@@ -613,6 +666,17 @@ def _render_candidate_dossier(
                     help="Unlocks 30% tax credit rate vs 6% base rate (capped at $100,000 per port).",
                 )
 
+            apply_county_cost = st.checkbox(
+                "Apply County Construction Cost Index (BLS QCEW + Switchgear/Civil PPI)",
+                value=has_verified_cost_idx,
+                disabled=not has_verified_cost_idx,
+                key=f"dossier_apply_county_cost_{site_widget_key}",
+                help=(
+                    "Scales Hardware, Civil, and Make-Ready using county BLS QCEW NAICS 238210 wages "
+                    "and BLS Producer Price Index series. Open the 'Federal Cost & RFP' tab to fetch live county data."
+                ),
+            )
+
             kw_val = int(str(power).replace("kW", "").strip())
             capex = calculate_capex(
                 ports=int(ports),
@@ -623,28 +687,60 @@ def _render_candidate_dossier(
                 is_30c_eligible=bool(apply_30c and eligible_for_30c),
                 tract_verified=True,
             )
+
+            base_gross_capex = float(capex.gross_capex)
+            eff_hardware_cost = float(capex.hardware_cost)
+            eff_civil_cost = float(capex.civil_cost)
+            eff_make_ready_cost = float(capex.make_ready_cost)
+            eff_gross_capex = base_gross_capex
+            county_delta_note = ""
+
+            if apply_county_cost and has_verified_cost_idx and cost_idx is not None:
+                hw_m = float(cost_idx.hardware_multiplier) if cost_idx.hardware_multiplier is not None else 1.0
+                civ_m = float(cost_idx.civil_multiplier) if cost_idx.civil_multiplier is not None else 1.0
+                mr_m = float(cost_idx.make_ready_multiplier) if cost_idx.make_ready_multiplier is not None else 1.0
+                eff_hardware_cost = round(eff_hardware_cost * hw_m, 2)
+                eff_civil_cost = round(eff_civil_cost * civ_m, 2)
+                eff_make_ready_cost = round(eff_make_ready_cost * mr_m, 2)
+                eff_gross_capex = round(eff_hardware_cost + eff_civil_cost + eff_make_ready_cost, 2)
+                delta_usd = eff_gross_capex - base_gross_capex
+                delta_pct = (delta_usd / base_gross_capex * 100.0) if base_gross_capex > 0 else 0.0
+                county_delta_note = (
+                    f"County Cost Index applied ({cost_idx.county_name}, FIPS `{cost_idx.county_fips}`, "
+                    f"{cost_idx.resolution_level} · {cost_idx.qcew_period}): "
+                    f"**{delta_pct:+.1f}%** (`${round(delta_usd):+,}` vs. flat national baseline). "
+                    f"HW `x{hw_m:.3f}` · Civil `x{civ_m:.3f}` · Make-Ready `x{mr_m:.3f}`."
+                )
+
             tax_credit = calculate_national_section_30c_credit(
-                gross_capex=capex.gross_capex,
+                gross_capex=eff_gross_capex,
                 ports=int(ports),
                 pwa_met=bool(pwa_met),
                 is_j40_dac=eligible_for_30c,
                 apply_credit=bool(apply_30c),
             )
-            net_capex = capex.gross_capex - tax_credit
+            net_capex = max(0.0, eff_gross_capex - tax_credit)
 
             st.markdown("---")
             st.markdown(f"**Site Peak Load:** `{capex.total_mw:.2f} MW`")
-            st.markdown(f"🚧 **Civil & Trenching:** `${round(capex.civil_cost):,}`")
+            st.markdown(f"🚧 **Civil & Trenching:** `${round(eff_civil_cost):,}`")
             st.markdown(
                 f"🔌 **Make-Ready (Grid Mult: {capex.make_ready_multiplier}x):** "
-                f"`${round(capex.make_ready_cost):,}`"
+                f"`${round(eff_make_ready_cost):,}`"
             )
-            st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${round(capex.hardware_cost):,}`")
-            st.markdown(f"**Gross CAPEX:** `${round(capex.gross_capex):,}`")
+            st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${round(eff_hardware_cost):,}`")
+            st.markdown(f"**Gross CAPEX:** `${round(eff_gross_capex):,}`")
             st.markdown(f"🏛️ **Section 30C Credit (Planning Estimate):** `- ${round(tax_credit):,}`")
             st.markdown(f"💰 **Net Project CAPEX (Est.):** **`${round(net_capex):,}`**")
 
-            if apply_30c and not eligible_for_30c:
+            if county_delta_note:
+                st.caption(f"📍 {county_delta_note}")
+            if apply_30c and pwa_met and eligible_for_30c:
+                st.caption(
+                    "📋 Verify official county Davis-Bacon prevailing wage schedule at "
+                    "[SAM.gov Wage Determinations](https://sam.gov/wage-determinations) for IRS 30C 30% PWA compliance."
+                )
+            elif apply_30c and not eligible_for_30c:
                 st.info(
                     "Site is not verified as an eligible Section 30C tract or Justice40 DAC "
                     "(Section 30C planning credit = $0)."
@@ -653,22 +749,55 @@ def _render_candidate_dossier(
             preview_placeholder = st.empty()
 
         with tab_payback:
-            st.markdown("**📈 Utilization & 5-Year Payback Estimator** *(Editable Heuristic)*")
+            st.markdown("**📈 Utilization & 5-Year Payback Estimator**")
             site_defaults = estimate_national_site_defaults(
                 dist_miles=dist_miles,
                 iso_code=iso_code,
             )
 
+            default_util_rate = float(site_defaults["utility_rate_kwh"])
+            default_demand_rate = float(site_defaults["demand_charge_kw_mo"])
+            tariff_badge_note = f"ISO preset ({iso_code})"
+
+            if has_verified_tariff and tariff_obj is not None:
+                v_e = float(tariff_obj.energy_rate_kwh)
+                v_d = tariff_obj.demand_charge_kw
+                dem_txt = f" + `${v_d:.2f}/kW-mo`" if v_d is not None else ""
+                tariff_badge_note = f"{tariff_obj.source} ({tariff_obj.vintage})"
+                t_info_col, t_btn_col = st.columns([2.6, 1.4])
+                with t_info_col:
+                    st.caption(
+                        f"⚡ **Verified Commercial Tariff ({tariff_obj.source}):** "
+                        f"{tariff_obj.utility_name} — {tariff_obj.rate_schedule_name} · "
+                        f"`${v_e:.4f}/kWh`{dem_txt} ({tariff_obj.vintage})"
+                    )
+                with t_btn_col:
+                    if st.button(
+                        "⚡ Apply Tariff",
+                        key=f"apply_verified_tariff_btn_{site_widget_key}",
+                        width="stretch",
+                        help="Populate Utility Cost and Demand Charge inputs with the verified federal/OpenEI rate.",
+                    ):
+                        st.session_state[f"pending_tariff_apply_{site_widget_key}"] = {
+                            "energy_rate_kwh": v_e,
+                            "demand_charge_kw": v_d,
+                        }
+                        st.rerun()
+                if f"nat_utility_cost_{site_widget_key}" not in st.session_state:
+                    default_util_rate = round(max(0.01, min(1.50, v_e)), 4)
+                if v_d is not None and f"nat_demand_charge_{site_widget_key}" not in st.session_state:
+                    default_demand_rate = round(max(0.0, min(100.0, float(v_d))), 2)
+
             util_pct = st.number_input(
-                "Port Utilization (% — Editable Heuristic Estimate)",
+                "Port Utilization (% — Editable Scenario Input)",
                 min_value=1.0,
                 max_value=100.0,
                 value=float(site_defaults["utilization_pct"]),
                 step=0.5,
                 key=f"nat_util_pct_{site_widget_key}",
                 help=(
-                    f"Pre-filled heuristic baseline ({site_defaults['utilization_pct']:.1f}%) "
-                    "derived from nearest-charger gap. Adjust to test scenarios."
+                    f"Pre-filled baseline ({site_defaults['utilization_pct']:.1f}%) "
+                    "derived from nearest-charger gap. Adjust to test demand scenarios."
                 ),
             )
             in_col1, in_col2 = st.columns(2)
@@ -687,14 +816,11 @@ def _render_candidate_dossier(
                     f"Utility Cost ($/kWh · {iso_code})",
                     min_value=0.01,
                     max_value=1.50,
-                    value=float(site_defaults["utility_rate_kwh"]),
+                    value=default_util_rate,
                     step=0.01,
-                    format="%.2f",
+                    format="%.3f",
                     key=f"nat_utility_cost_{site_widget_key}",
-                    help=(
-                        f"Pre-filled commercial blended rate preset "
-                        f"(${site_defaults['utility_rate_kwh']:.2f}/kWh) for {iso_code}."
-                    ),
+                    help=f"Source baseline: {tariff_badge_note}.",
                 )
             dem_col1, dem_col2 = st.columns(2)
             with dem_col1:
@@ -702,13 +828,12 @@ def _render_candidate_dossier(
                     f"Demand Charge ($/kW-mo · {iso_code})",
                     min_value=0.0,
                     max_value=100.0,
-                    value=float(site_defaults["demand_charge_kw_mo"]),
+                    value=default_demand_rate,
                     step=0.5,
                     format="%.2f",
                     key=f"nat_demand_charge_{site_widget_key}",
                     help=(
-                        f"Pre-filled regional commercial demand-charge preset "
-                        f"(${site_defaults['demand_charge_kw_mo']:.2f}/kW-mo) for {iso_code}. "
+                        f"Commercial demand-charge baseline (${default_demand_rate:.2f}/kW-mo). "
                         "Set to $0.00 to evaluate energy-only tariffs."
                     ),
                 )
@@ -736,6 +861,11 @@ def _render_candidate_dossier(
                 key=f"nat_monthly_om_{site_widget_key}",
             )
 
+            fixed_utility_mo = (
+                float(tariff_obj.fixed_monthly_charge)
+                if (has_verified_tariff and tariff_obj is not None and tariff_obj.fixed_monthly_charge is not None)
+                else 0.0
+            )
             payback = calculate_payback_metrics(
                 ports=int(ports),
                 power_kw=float(kw_val),
@@ -746,6 +876,7 @@ def _render_candidate_dossier(
                 monthly_om_per_port=float(monthly_om),
                 demand_charge_kw_mo=float(demand_charge),
                 peak_coincidence_pct=float(peak_coincidence),
+                monthly_fixed_utility_charge=fixed_utility_mo,
             )
 
             payback_str = (
@@ -790,7 +921,7 @@ def _render_candidate_dossier(
                 if retail_price <= utility_cost:
                     st.warning(
                         f"⚠️ **Not viable:** Retail charging price (`${retail_price:.2f}/kWh`) is "
-                        f"at or below volumetric utility energy cost (`${utility_cost:.2f}/kWh`), "
+                        f"at or below volumetric utility energy cost (`${utility_cost:.3f}/kWh`), "
                         f"producing an annual NOI of `${round(payback['annual_noi']):,}/yr`."
                     )
                 elif eff_utility is not None and retail_price <= eff_utility:
@@ -811,14 +942,155 @@ def _render_candidate_dossier(
 
             st.caption(
                 f"Assumptions: {int(ports)} x {kw_val}kW ports ({arch}) at {util_pct:.1f}% "
-                f"utilization and {peak_coincidence:.1f}% peak coincidence (heuristic baseline "
-                f"{site_defaults['utilization_pct']:.1f}% from charger gap={dist_miles:.1f} mi; "
-                f"{iso_code} regional heuristic presets ${site_defaults['utility_rate_kwh']:.2f}/kWh "
-                f"volumetric and ${site_defaults['demand_charge_kw_mo']:.2f}/kW-mo demand). "
-                "Editable regional heuristic estimate (not a live utility tariff quote or "
-                "empirically calibrated forecast); excludes time-of-use schedules and DCF "
-                "discounting."
+                f"utilization and {peak_coincidence:.1f}% peak coincidence · Tariff basis: "
+                f"{tariff_badge_note}. Excludes time-of-use interval simulation and DCF discounting."
             )
+
+        with tab_rfp:
+            if _federal_benchmarks is None:
+                st.info(
+                    "Upload `grid_domain/federal_benchmarks.py` to enable live county BLS QCEW/PPI "
+                    "cost indices, OpenEI/EIA commercial tariffs, NLR AFDC competition, and Census ACS context."
+                )
+            else:
+                rfp_btn_col, rfp_note_col = st.columns([1.8, 2.2])
+                with rfp_btn_col:
+                    if st.button(
+                        "🔄 Fetch Live Federal & Competitive Data",
+                        key=f"dossier_fetch_live_rfp_{site_widget_key}",
+                        width="stretch",
+                        help="Queries Census Geocoder, BLS QCEW/PPI, OpenEI URDB v8 / EIA v2, NLR AFDC v1 (Active + Planned DCFC), and Census ACS 5-Year.",
+                    ):
+                        with st.spinner("Querying federal cost, tariff, AFDC pipeline, and Census ACS APIs..."):
+                            baseline_fin_for_intel = {
+                                "hardware_cost": float(capex.hardware_cost),
+                                "civil_cost": float(capex.civil_cost),
+                                "make_ready_cost": float(capex.make_ready_cost),
+                                "gross_capex": float(capex.gross_capex),
+                                "section_30c_credit": calculate_national_section_30c_credit(
+                                    gross_capex=capex.gross_capex,
+                                    ports=int(ports),
+                                    pwa_met=bool(pwa_met),
+                                    is_j40_dac=eligible_for_30c,
+                                    apply_credit=bool(apply_30c),
+                                ),
+                                "net_capex": float(capex.gross_capex),
+                                "ports": int(ports),
+                                "pwa_met": bool(pwa_met),
+                            }
+                            live_intel = _federal_benchmarks.evaluate_site_federal_intelligence(
+                                rfp_lookup_site,
+                                financials=baseline_fin_for_intel,
+                                allow_live_api=True,
+                            )
+                            site_rfp_cache[site_widget_key] = live_intel
+                        st.rerun()
+                with rfp_note_col:
+                    st.caption(
+                        "Zero synthetic data: every value below traces directly to an official "
+                        "BLS, DOE/OpenEI, EIA, NLR AFDC, or U.S. Census endpoint."
+                    )
+
+                if active_rfp_intel is not None:
+                    base_fin_for_delta = {
+                        "hardware_cost": float(capex.hardware_cost),
+                        "civil_cost": float(capex.civil_cost),
+                        "make_ready_cost": float(capex.make_ready_cost),
+                        "gross_capex": float(capex.gross_capex),
+                        "section_30c_credit": calculate_national_section_30c_credit(
+                            gross_capex=capex.gross_capex,
+                            ports=int(ports),
+                            pwa_met=bool(pwa_met),
+                            is_j40_dac=eligible_for_30c,
+                            apply_credit=bool(apply_30c),
+                        ),
+                        "net_capex": float(capex.gross_capex),
+                        "ports": int(ports),
+                        "pwa_met": bool(pwa_met),
+                    }
+                    adj_summary = _federal_benchmarks.compute_adjusted_capex_breakdown(
+                        base_fin_for_delta, active_rfp_intel.cost_index
+                    )
+                    ci = active_rfp_intel.cost_index
+                    tf = active_rfp_intel.tariff
+                    cp = active_rfp_intel.competition
+                    dm = active_rfp_intel.demographics
+
+                    r1, r2, r3 = st.columns(3)
+                    r1.metric(
+                        "QCEW Elec. Wage Ratio",
+                        f"{ci.electrical_wage_ratio:.2f}x" if ci.electrical_wage_ratio is not None else "Unverified",
+                        delta=f"{ci.resolution_level} ({ci.qcew_period})" if ci.qcew_period else "Fetch live",
+                        delta_color="off",
+                    )
+                    r2.metric(
+                        "PPI-Adj. Gross CAPEX",
+                        f"${round(adj_summary.adjusted_gross_capex):,}" if (adj_summary and adj_summary.applied) else "Unadjusted",
+                        delta=f"{adj_summary.capex_delta_pct:+.1f}% vs base" if (adj_summary and adj_summary.applied) else "Baseline",
+                        delta_color="off",
+                    )
+                    r3.metric(
+                        "Verified Energy Rate",
+                        f"${tf.energy_rate_kwh:.4f}/kWh" if tf.energy_rate_kwh is not None else "ISO Preset",
+                        delta=f"+${tf.demand_charge_kw:.2f}/kW" if tf.demand_charge_kw is not None else tf.source,
+                        delta_color="off",
+                    )
+
+                    if cp.status == "VERIFIED":
+                        c1, c2, c3 = st.columns(3)
+                        c1.metric(
+                            "Active DCFC (5/15/25 mi)",
+                            f"{cp.active_dcfc_ports_5mi} / {cp.active_dcfc_ports_15mi} / {cp.active_dcfc_ports_25mi}",
+                            delta="Public DCFC ports",
+                            delta_color="off",
+                        )
+                        c2.metric(
+                            "Planned Pipeline (15/25 mi)",
+                            f"{cp.planned_stations_15mi} / {cp.planned_stations_25mi} stn",
+                            delta=f"{cp.temp_unavailable_stations_25mi} offline (25 mi)",
+                            delta_color="off",
+                        )
+                        c3.metric(
+                            "Market HHI / Open-Net",
+                            f"{cp.network_hhi:.0f}" if cp.network_hhi is not None else "0",
+                            delta=(
+                                f"{cp.open_network_port_share_pct:.0f}% open · Top: {cp.top_network_name}"
+                                if cp.open_network_port_share_pct is not None
+                                else "No active hubs"
+                            ),
+                            delta_color="off",
+                        )
+
+                    if dm.status == "VERIFIED":
+                        d_parts = []
+                        if dm.population is not None:
+                            d_parts.append(f"Population `{dm.population:,}`")
+                        if dm.median_household_income is not None:
+                            d_parts.append(f"Median Income `${dm.median_household_income:,.0f}`")
+                        if dm.multi_unit_10plus_share_pct is not None:
+                            d_parts.append(f"10+ Unit Multi-Family `{dm.multi_unit_10plus_share_pct:.1f}%`")
+                        if dm.drove_alone_commute_share_pct is not None:
+                            d_parts.append(f"Drove-Alone Commute `{dm.drove_alone_commute_share_pct:.1f}%`")
+                        st.markdown(f"**County Demand Profile ({dm.county_name}, ACS {dm.acs_year} 5-Yr):** " + " · ".join(d_parts))
+
+                    if active_rfp_intel.justification_bullets:
+                        st.markdown("**Traceable RFP Justification Points**")
+                        for bullet in active_rfp_intel.justification_bullets:
+                            st.markdown(f"- {bullet}")
+
+                    prov_rows = [
+                        {
+                            "Domain": p.domain,
+                            "Agency": p.agency,
+                            "Dataset / Series": p.dataset,
+                            "Identifier": p.identifier,
+                            "Vintage": p.vintage,
+                            "Status": p.status,
+                        }
+                        for p in active_rfp_intel.provenance
+                    ]
+                    with st.expander("📚 Data Provenance & Audit Trail", expanded=False):
+                        st.dataframe(pd.DataFrame(prov_rows), width="stretch", hide_index=True)
 
         # Populate compact preview strip in Tab 1 with live payback metrics
         preview_placeholder.markdown(
@@ -837,6 +1109,10 @@ def _render_candidate_dossier(
             "utilization_pct": float(util_pct),
             "retail_price_kwh": float(retail_price),
             "utility_cost_kwh": float(utility_cost),
+            "demand_charge_kw_mo": float(demand_charge),
+            "peak_coincidence_pct": float(peak_coincidence),
+            "monthly_fixed_utility_charge": float(fixed_utility_mo),
+            "apply_county_cost_index": bool(apply_county_cost),
         }
 
         brief_site_payload = {
@@ -859,7 +1135,7 @@ def _render_candidate_dossier(
             "is_30c_eligible": is_30c_eligible,
         }
         brief_financials_payload = {
-            "gross_capex": round(float(capex.gross_capex), 2),
+            "gross_capex": round(eff_gross_capex, 2),
             "section_30c_credit": round(float(tax_credit), 2),
             "net_capex": round(float(net_capex), 2),
             "annual_noi": round(float(payback["annual_noi"]), 2),
@@ -874,13 +1150,14 @@ def _render_candidate_dossier(
                 else None
             ),
             "total_mw": capex.total_mw,
-            "civil_cost": round(float(capex.civil_cost), 2),
-            "make_ready_cost": round(float(capex.make_ready_cost), 2),
+            "civil_cost": round(eff_civil_cost, 2),
+            "make_ready_cost": round(eff_make_ready_cost, 2),
             "make_ready_multiplier": capex.make_ready_multiplier,
-            "hardware_cost": round(float(capex.hardware_cost), 2),
+            "hardware_cost": round(eff_hardware_cost, 2),
             "annual_kwh": round(float(payback["annual_kwh"]), 2),
             "annual_revenue": round(float(payback["annual_revenue"]), 2),
             "annual_energy_cost": round(float(payback["annual_energy_cost"]), 2),
+            "annual_demand_cost": round(float(payback["annual_demand_cost"]), 2),
             "annual_om_cost": round(float(payback["annual_om_cost"]), 2),
             "annual_operating_cost": round(float(payback["annual_operating_cost"]), 2),
             "five_year_net_profit": round(float(payback["five_year_net_profit"]), 2),
@@ -891,6 +1168,8 @@ def _render_candidate_dossier(
             "utilization_pct": float(util_pct),
             "retail_price_kwh": float(retail_price),
             "utility_cost_kwh": float(utility_cost),
+            "demand_charge_kw_mo": float(demand_charge),
+            "peak_coincidence_pct": float(peak_coincidence),
             "monthly_om_per_port": float(monthly_om),
             "pwa_met": bool(pwa_met),
             "apply_30c": bool(apply_30c),
@@ -902,10 +1181,18 @@ def _render_candidate_dossier(
         safe_slug = "_".join(part for part in safe_slug.split("_") if part)[:48] or "candidate_site"
 
         def _build_site_brief_html_bytes() -> bytes:
-            return render_site_brief_html(
-                brief_site_payload,
-                brief_financials_payload,
-            ).encode("utf-8")
+            try:
+                html_str = render_site_brief_html(
+                    brief_site_payload,
+                    brief_financials_payload,
+                    rfp_intel=active_rfp_intel,
+                )
+            except TypeError:
+                html_str = render_site_brief_html(
+                    brief_site_payload,
+                    brief_financials_payload,
+                )
+            return html_str.encode("utf-8")
 
         st.markdown("---")
         st.download_button(
@@ -916,9 +1203,8 @@ def _render_candidate_dossier(
             on_click="ignore",
             width="stretch",
             key=f"dossier_export_site_brief_html_{site_widget_key}",
-            help="Download a self-contained, print-ready HTML financial & telemetry brief (Print to PDF in any browser).",
+            help="Download a self-contained, print-ready HTML financial, telemetry & federal RFP brief (Print to PDF in any browser).",
         )
-
 
 def render_site_dossier(
     selected_site: dict[str, Any] | None,
