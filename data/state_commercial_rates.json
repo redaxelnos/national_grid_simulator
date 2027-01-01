@@ -1,0 +1,8 @@
+{
+  "generated_at": "2027-01-01 06:07 UTC",
+  "source": "https://api.eia.gov/v2/electricity/retail-sales/data/",
+  "sector": "COM",
+  "frequency": "monthly",
+  "states": {},
+  "warning": "EIA refresh skipped: HTTP 403: <HTML><HEAD> <TITLE>Access Denied</TITLE> </HEAD><BODY> <H1>Access Denied</H1>   You don't have permission to access \"http&#58;&#47;&#47;api&#45;a&#46;eia&#46;gov&#47;v2&#47;electr"
+}
