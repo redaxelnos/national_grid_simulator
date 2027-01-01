@@ -106,7 +106,6 @@ from grid_domain import (
 from grid_domain import (
     estimate_national_site_defaults as estimate_national_site_defaults,
 )
-from grid_domain.legends import ARC_TARGET_RGBA, HUB_CORE_RGBA, HUB_HALO_RGBA
 from shortlist_utils import compute_suitability_scores
 from spatial_validation import (
     CONUS_BOUNDS as CONUS_BOUNDS,
@@ -126,66 +125,9 @@ from spatial_validation import (
 from spatial_validation import (
     validate_custom_polygon as validate_custom_polygon,
 )
+from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 # Optional / sibling modules loaded defensively across PR revisions
-try:
-    from ui_theme import DEFAULT_BASEMAP_STYLE
-except ImportError:
-    try:
-        from grid_domain.legends import DEFAULT_BASEMAP_STYLE
-    except ImportError:
-        DEFAULT_BASEMAP_STYLE = "Dark Matter"
-
-try:
-    from ui_theme import get_basemap_palette
-except ImportError:
-    try:
-        from grid_domain.legends import get_basemap_palette
-    except ImportError:
-        try:
-            from grid_domain import get_basemap_palette
-        except ImportError:
-
-            def get_basemap_palette(
-                basemap_style: str = DEFAULT_BASEMAP_STYLE,
-            ) -> dict[str, tuple[int, int, int, int]]:
-                is_light = str(basemap_style).strip().lower() in {
-                    "positron",
-                    "voyager",
-                    "light",
-                    "road",
-                }
-                if is_light:
-                    return {
-                        "voltage_high_rgba": (190, 24, 93, 210),
-                        "voltage_mid_rgba": (180, 83, 9, 200),
-                        "voltage_low_rgba": (3, 105, 161, 190),
-                        "critical_rgba": (217, 45, 32, 225),
-                        "moderate_rgba": (217, 119, 6, 220),
-                        "prime_rgba": (2, 132, 199, 215),
-                        "arc_critical_rgba": (217, 45, 32, 190),
-                        "arc_moderate_rgba": (217, 119, 6, 175),
-                        "arc_prime_rgba": (2, 132, 199, 165),
-                        "arc_target_rgba": tuple(ARC_TARGET_RGBA),
-                        "hub_rgba": (5, 150, 105, 230),
-                        "hub_halo_rgba": (5, 150, 105, 140),
-                    }
-                return {
-                    "voltage_high_rgba": (255, 107, 158, 195),
-                    "voltage_mid_rgba": (245, 166, 35, 185),
-                    "voltage_low_rgba": (86, 180, 233, 175),
-                    "critical_rgba": (255, 82, 82, 225),
-                    "moderate_rgba": (245, 166, 35, 220),
-                    "prime_rgba": (86, 180, 233, 215),
-                    "arc_critical_rgba": (255, 82, 82, 190),
-                    "arc_moderate_rgba": (245, 166, 35, 175),
-                    "arc_prime_rgba": (86, 180, 233, 165),
-                    "arc_target_rgba": tuple(ARC_TARGET_RGBA),
-                    "hub_rgba": tuple(HUB_CORE_RGBA),
-                    "hub_halo_rgba": tuple(HUB_HALO_RGBA),
-                }
-
-
 try:
     import db_pool as _db_pool_mod
     from db_pool import (
@@ -472,12 +414,19 @@ def get_sqlalchemy_engine() -> Engine:
 
 def _is_connection_error(exc: BaseException) -> bool:
     seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
         seen.add(id(current))
         if isinstance(current, (psycopg2.OperationalError, psycopg2.InterfaceError)):
             return True
-        current = current.__cause__ or current.__context__
+        stack.extend(
+            nxt
+            for nxt in (current.__cause__, current.__context__, getattr(current, "orig", None))
+            if isinstance(nxt, BaseException) and id(nxt) not in seen
+        )
     return False
 
 
@@ -570,7 +519,7 @@ def get_ev_chargers_columns(_conn=None) -> set[str]:
 
 
 def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
-    """Execute a read-only SQL query and return a DataFrame without triggering pandas cursor.close bugs."""
+    """Execute a read-only SQL query and return a DataFrame across psycopg2 and SQLAlchemy 2.x connections."""
     if pd.read_sql is not _ORIG_PD_READ_SQL or getattr(pd.read_sql, "__module__", "").startswith(
         "unittest.mock"
     ):
@@ -581,11 +530,31 @@ def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
     ):
         pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
         return _db_pool_mod.fetch_dataframe(pool, sql, params=params)
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-        cols = [desc[0] for desc in (cur.description or [])]
-    return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "cursor"):
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in (cur.description or [])]
+        return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "exec_driver_sql"):
+        result = (
+            conn.exec_driver_sql(sql, params) if params is not None else conn.exec_driver_sql(sql)
+        )
+        try:
+            rows = [tuple(row) for row in result.fetchall()]
+            cols = list(result.keys())
+        finally:
+            close_fn = getattr(result, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "connection") and hasattr(conn.connection, "cursor"):
+        with conn.connection.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in (cur.description or [])]
+        return pd.DataFrame(rows, columns=cols)
+    raise TypeError(f"Unsupported database connection object: {type(conn).__name__}")
 
 
 # ---------------------------------------------------------
@@ -865,7 +834,9 @@ def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
     for attempt in range(2):
         try:
             return operation()
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+        except Exception as exc:
+            if not _is_connection_error(exc):
+                raise
             last_exc = exc
             logger.warning(
                 "PostGIS %s query connection error on attempt %s; reconnecting.",
