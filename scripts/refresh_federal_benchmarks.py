@@ -275,31 +275,108 @@ def build_county_cost_table(
     return records, qcew_period, round(national_wage_23821, 2)
 
 
+def _clean_api_key(raw: str | None) -> str:
+    """Trim whitespace, accidental quotes, or pasted 'KEY = value' prefixes from a CI secret."""
+    if not raw:
+        return ""
+    val = str(raw).strip()
+    if "=" in val:
+        left, right = val.split("=", 1)
+        if left.strip().replace("_", "").isalnum() and left.strip().isupper():
+            val = right.strip()
+    return val.strip().strip('"').strip("'").strip()
+
+
+def _extract_eia_error_detail(resp: requests.Response, api_key: str) -> str:
+    """Extract redacted error code/message from an EIA API v2 error response."""
+    detail = f"HTTP {resp.status_code}"
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                detail = f"HTTP {resp.status_code} ({code}: {msg})" if code else f"HTTP {resp.status_code}: {msg}"
+            elif isinstance(err, str) and err.strip():
+                detail = f"HTTP {resp.status_code}: {err.strip()}"
+    except ValueError:
+        snippet = (resp.text or "").strip().replace("\n", " ")[:180]
+        if snippet:
+            detail = f"HTTP {resp.status_code}: {snippet}"
+    if api_key and api_key in detail:
+        detail = detail.replace(api_key, "[REDACTED]")
+    return detail
+
+
 def fetch_state_commercial_rates(
     session: requests.Session,
     eia_api_key: str | None,
 ) -> dict[str, Any]:
     """Fetch latest monthly commercial retail electricity prices ($/kWh) for all U.S. states via EIA API v2."""
-    if not eia_api_key:
+    clean_key = _clean_api_key(eia_api_key)
+    empty_payload = {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "source": EIA_RETAIL_SALES_URL,
+        "sector": "COM",
+        "frequency": "monthly",
+        "states": {},
+    }
+    if not clean_key:
         logger.warning("EIA_API_KEY not set; skipping EIA monthly commercial retail sales refresh.")
-        return {"generated_at": datetime.now(timezone.utc).isoformat(), "source": EIA_RETAIL_SALES_URL, "states": {}}
+        return empty_payload
 
-    logger.info("Fetching latest monthly commercial electricity retail prices from EIA API v2...")
-    resp = session.get(
-        EIA_RETAIL_SALES_URL,
-        params=[
-            ("api_key", eia_api_key),
-            ("frequency", "monthly"),
-            ("data[0]", "price"),
-            ("facets[sectorid][]", "COM"),
-            ("sort[0][column]", "period"),
-            ("sort[0][direction]", "desc"),
-            ("length", "600"),
-        ],
-        headers=DEFAULT_HTTP_HEADERS,
-        timeout=30,
+    logger.info(
+        "Fetching latest monthly commercial electricity retail prices from EIA API v2 (key length=%d)...",
+        len(clean_key),
     )
-    resp.raise_for_status()
+    base_params = [
+        ("frequency", "monthly"),
+        ("data[0]", "price"),
+        ("facets[sectorid][]", "COM"),
+        ("sort[0][column]", "period"),
+        ("sort[0][direction]", "desc"),
+        ("length", "600"),
+    ]
+    eia_headers = {
+        "User-Agent": DEFAULT_HTTP_HEADERS["User-Agent"],
+        "Accept": "application/json",
+    }
+
+    attempts = [
+        ("query-param", [("api_key", clean_key), *base_params], eia_headers),
+        ("X-Api-Key header", base_params, {**eia_headers, "X-Api-Key": clean_key}),
+    ]
+    resp: requests.Response | None = None
+    last_detail = ""
+    for mode_label, params, headers in attempts:
+        try:
+            candidate = session.get(
+                EIA_RETAIL_SALES_URL,
+                params=params,
+                headers=headers,
+                timeout=30,
+            )
+            if candidate.ok:
+                resp = candidate
+                break
+            last_detail = _extract_eia_error_detail(candidate, clean_key)
+            logger.warning("EIA retail-sales (%s) returned %s.", mode_label, last_detail)
+            if candidate.status_code != 403:
+                break
+        except requests.RequestException as exc:
+            last_detail = f"{type(exc).__name__}"
+            logger.warning("EIA retail-sales (%s) request error: %s", mode_label, last_detail)
+            break
+
+    if resp is None:
+        logger.warning(
+            "Continuing without EIA commercial retail rates refresh (%s). "
+            "Check that GitHub Actions secret EIA_API_KEY contains only the raw 40-char key with no quotes.",
+            last_detail,
+        )
+        return {**empty_payload, "warning": f"EIA refresh skipped: {last_detail}"}
+
     rows = resp.json().get("response", {}).get("data", [])
 
     states_out: dict[str, dict[str, Any]] = {}
@@ -442,6 +519,7 @@ def main() -> int:
     if len(county_records) < 2500:
         raise RuntimeError(f"Expected >= 2,500 U.S. counties from BLS QCEW, got {len(county_records)}.")
 
+    clean_bls_key = _clean_api_key(os.environ.get("BLS_API_KEY"))
     ppi_data = fetch_bls_ppi_series(
         series_ids=(
             BLS_PPI_SWITCHGEAR_SERIES,
@@ -449,8 +527,13 @@ def main() -> int:
             BLS_PPI_GOV_CONSTRUCTION_SERIES,
         ),
         base_year=args.base_year,
-        bls_api_key=os.environ.get("BLS_API_KEY"),
+        bls_api_key=clean_bls_key or None,
         session=session,
+    )
+    logger.info(
+        "Fetched %d BLS PPI series (%s).",
+        len(ppi_data),
+        ", ".join(f"{k}={v.get('ratio')}x" for k, v in ppi_data.items()) or "none",
     )
     state_rates_payload = fetch_state_commercial_rates(session, os.environ.get("EIA_API_KEY"))
 
