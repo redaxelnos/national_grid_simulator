@@ -19,9 +19,6 @@ import psycopg2
 import requests
 import streamlit as st
 from psycopg2.pool import ThreadedConnectionPool
-from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
-from sqlalchemy.pool import NullPool
 
 from custom_sites import MAX_CUSTOM_UPLOAD_SITES
 from grid_domain import (
@@ -420,19 +417,6 @@ def get_db_pool():
     )
 
 
-@st.cache_resource(show_spinner=False)
-def get_sqlalchemy_engine() -> Engine:
-    db_url = _get_secret("DATABASE_URL")
-    if not db_url:
-        raise RuntimeError("MISSING_DATABASE_URL")
-    sqlalchemy_url = (
-        "postgresql+psycopg2://" + db_url.split("://", 1)[1]
-        if db_url.startswith("postgresql://")
-        else db_url
-    )
-    return create_engine(sqlalchemy_url, poolclass=NullPool, future=True)
-
-
 def _is_connection_error(exc: BaseException) -> bool:
     seen: set[int] = set()
     stack: list[BaseException] = [exc]
@@ -500,8 +484,6 @@ def get_db_connection():
 def reset_db_connection() -> None:
     if hasattr(get_db_pool, "clear"):
         get_db_pool.clear()
-    if hasattr(get_sqlalchemy_engine, "clear"):
-        get_sqlalchemy_engine.clear()
     if hasattr(get_ev_chargers_columns, "clear"):
         get_ev_chargers_columns.clear()
 
@@ -829,28 +811,6 @@ def extract_transmission_paths(
     return trans_df
 
 
-@contextmanager
-def _get_read_sql_connectable(fallback_conn: Any):
-    engine_fn = _resolve_hook(
-        "get_sqlalchemy_engine", get_sqlalchemy_engine, _ORIG_GET_SQLALCHEMY_ENGINE
-    )
-    if engine_fn is _ORIG_GET_SQLALCHEMY_ENGINE and not isinstance(
-        fallback_conn, psycopg2.extensions.connection
-    ):
-        # Mocked psycopg2 connections in unit/AppTest suites should not trigger a
-        # separate SQLAlchemy connection attempt.
-        yield fallback_conn
-        return
-    try:
-        engine = engine_fn()
-        with engine.connect() as sa_conn:
-            yield sa_conn
-            return
-    except TypeError:
-        # Mocked psycopg2 connections in unit/AppTest suites cannot be registered by SQLAlchemy.
-        yield fallback_conn
-
-
 def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
     last_exc: Exception | None = None
     for attempt in range(2):
@@ -961,14 +921,14 @@ def _resolve_dataset_isos(df: pd.DataFrame, chargers_df: pd.DataFrame) -> None:
         chargers_df["site_iso_name"] = [name for _, name in resolved_chg_isos]
 
 
-@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
-def fetch_regional_dataset(
+def _execute_regional_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
     transmission_cap: int = MAX_TRANSMISSION_ROWS,
     show_transmission: bool = True,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+    query_label: str = "regional",
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
     tolerance = max(0.0, float(simplify_tolerance))
 
@@ -1064,7 +1024,27 @@ def fetch_regional_dataset(
         _resolve_dataset_isos(df, chargers_df)
         return df, chargers_df, trans_df, tract_table_available, site_truncated, trans_truncated
 
-    return _run_with_db_reconnect("regional", _execute)
+    return _run_with_db_reconnect(query_label, _execute)
+
+
+@st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
+def fetch_regional_dataset(
+    polygon_geojson: str,
+    candidate_cap: int = MAX_CANDIDATE_ROWS,
+    charger_cap: int = MAX_CHARGER_ROWS,
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+    show_transmission: bool = True,
+    simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
+    return _execute_regional_dataset(
+        polygon_geojson=polygon_geojson,
+        candidate_cap=candidate_cap,
+        charger_cap=charger_cap,
+        transmission_cap=transmission_cap,
+        show_transmission=show_transmission,
+        simplify_tolerance=simplify_tolerance,
+        query_label="regional",
+    )
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
@@ -1073,68 +1053,14 @@ def fetch_iso_full_dataset(
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
-        with _resolve_hook(
-            "get_db_connection", get_db_connection, _ORIG_GET_DB_CONNECTION
-        )() as conn:
-            truncated: list[str] = []
-            charger_cols = _resolve_hook(
-                "get_ev_chargers_columns", get_ev_chargers_columns, _ORIG_GET_EV_CHARGERS_COLUMNS
-            )(conn)
-            chargers_sql = _build_chargers_query(charger_cols)
-            tract_table_available = False
-
-            with _get_read_sql_connectable(conn) as sa_conn:
-                df: pd.DataFrame
-                if callable(build_candidates_query):
-                    try:
-                        tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
-                        if tract_sql.count("%s") == 1:
-                            bounded_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                            df = _query_dataframe(
-                                sa_conn,
-                                bounded_sql,
-                                params=(polygon_geojson, candidate_cap + 1),
-                            )
-                        else:
-                            df = _query_dataframe(sa_conn, tract_sql, params=(polygon_geojson,))
-                        tract_table_available = True
-                    except Exception as tract_err:
-                        if "census_tracts_eligibility" in str(tract_err).lower():
-                            sa_conn.rollback()
-                            fallback_sql = _build_fallback_candidates_query(charger_cols)
-                            df = _query_dataframe(
-                                sa_conn,
-                                fallback_sql,
-                                params=(polygon_geojson, candidate_cap + 1),
-                            )
-                            tract_table_available = False
-                        else:
-                            raise
-                else:
-                    fallback_sql = _build_fallback_candidates_query(charger_cols)
-                    df = _query_dataframe(
-                        sa_conn, fallback_sql, params=(polygon_geojson, candidate_cap + 1)
-                    )
-
-                if len(df) > candidate_cap:
-                    truncated.append(f"candidate sites (capped at {candidate_cap:,})")
-                    df = df.iloc[:candidate_cap].copy()
-
-                chargers_df = _query_dataframe(
-                    sa_conn,
-                    chargers_sql,
-                    params=(polygon_geojson, charger_cap + 1),
-                )
-                if len(chargers_df) > charger_cap:
-                    truncated.append(f"EV chargers (capped at {charger_cap:,})")
-                    chargers_df = chargers_df.iloc[:charger_cap].copy()
-
-            chargers_df = merge_simulator_target_chargers(df, chargers_df)
-            _resolve_dataset_isos(df, chargers_df)
-            return df, chargers_df, tract_table_available, truncated
-
-    return _run_with_db_reconnect("site", _execute)
+    df, chargers_df, _, tract_table_available, site_truncated, _ = _execute_regional_dataset(
+        polygon_geojson=polygon_geojson,
+        candidate_cap=candidate_cap,
+        charger_cap=charger_cap,
+        show_transmission=False,
+        query_label="site",
+    )
+    return df, chargers_df, tract_table_available, site_truncated
 
 
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
@@ -1143,11 +1069,15 @@ def fetch_custom_sites_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
     charger_cap: int = MAX_CHARGER_ROWS,
-) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    transmission_cap: int = MAX_TRANSMISSION_ROWS,
+    show_transmission: bool = False,
+    simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
     """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
     safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+    tolerance = max(0.0, float(simplify_tolerance))
 
-    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
+    def _execute() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
         if not callable(build_custom_sites_query):
             raise RuntimeError("Custom sites PostGIS query builder is unavailable.")
         exec_regional = _resolve_hook(
@@ -1173,7 +1103,17 @@ def fetch_custom_sites_dataset(
         )
         custom_params = (points_json, safe_candidate_cap)
         truncated: list[str] = []
+        trans_truncated: list[str] = []
         query_metadata: dict[str, Any] = {}
+
+        def _parse_transmission(
+            rows: list[tuple[Any, Any]],
+            _trans_truncated: list[str] = trans_truncated,
+        ) -> pd.DataFrame:
+            if len(rows) > transmission_cap:
+                _trans_truncated.append(f"transmission lines (capped at {transmission_cap:,})")
+                rows = rows[:transmission_cap]
+            return extract_transmission_paths(rows)
 
         def _merge_chargers(
             raw_df: pd.DataFrame,
@@ -1187,22 +1127,24 @@ def fetch_custom_sites_dataset(
                 bounded_chargers = raw_chargers_df
             return merge_simulator_target_chargers(raw_df, bounded_chargers)
 
-        df, chargers_df, _ = exec_regional(
+        df, chargers_df, trans_df = exec_regional(
             pool=pool,
             candidates_query=custom_sql,
             chargers_query=chargers_sql,
             transmission_query=TRANSMISSION_QUERY,
             polygon_str=polygon_geojson,
-            show_transmission=False,
+            show_transmission=show_transmission,
             candidates_params=custom_params,
             chargers_params=(polygon_geojson, charger_cap + 1),
+            transmission_params=(polygon_geojson, tolerance, transmission_cap + 1),
             fallback_candidates_query=fallback_sql,
             fallback_candidates_params=custom_params,
+            transmission_parser=_parse_transmission,
             charger_merger=_merge_chargers,
             query_metadata=query_metadata,
         )
         tract_table_available = bool(query_metadata.get("tract_table_available", True))
-        return df, chargers_df, tract_table_available, truncated
+        return df, chargers_df, trans_df, tract_table_available, truncated, trans_truncated
 
     return _run_with_db_reconnect("custom-site", _execute)
 
@@ -1684,7 +1626,6 @@ _ORIG_EXECUTE_REGIONAL_QUERIES = execute_regional_queries
 _ORIG_GET_DB_POOL = get_db_pool
 _ORIG_GET_DB_CONNECTION = get_db_connection
 _ORIG_GET_EV_CHARGERS_COLUMNS = get_ev_chargers_columns
-_ORIG_GET_SQLALCHEMY_ENGINE = get_sqlalchemy_engine
 _ORIG_RESET_DB_CONNECTION = reset_db_connection
 _ORIG_PROBE_EIA_ENDPOINT = probe_eia_endpoint
 _ORIG_RESOLVE_SITE_ISOS = resolve_site_isos

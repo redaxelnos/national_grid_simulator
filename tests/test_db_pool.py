@@ -441,11 +441,10 @@ def test_apptest_transmission_cursor_closes_on_query_failure():
         at.run()
         assert not at.exception
         assert any("Unable to load spatial grid data right now" in e.value for e in at.error)
-        # Connection stays open (healthy) and rolled back, and transmission cursor was closed
-        assert len(connections) == 1
-        assert connections[0].closed == 0
-        assert connections[0].rollbacks == 1
-        assert connections[0].cursors_created == connections[0].cursors_closed
+        # Connections stay open (healthy, autocommit) and every transmission cursor was closed
+        assert 1 <= len(connections) <= 3
+        assert all(conn.closed == 0 for conn in connections)
+        assert all(conn.cursors_created == conn.cursors_closed for conn in connections)
 
 
 class PoolFakeCursor:

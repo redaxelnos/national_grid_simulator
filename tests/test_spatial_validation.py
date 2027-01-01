@@ -81,17 +81,18 @@ def _run_custom_boundary_app(
     """Run national_grid_simulator.py in Custom Boundary mode with PostGIS query tracking."""
     dispatched_queries: list[str] = []
 
-    def fake_fetch_iso_full_dataset(polygon_str, candidate_cap=5000, charger_cap=5000):
+    def fake_fetch_regional_dataset(
+        polygon_str,
+        candidate_cap=5000,
+        charger_cap=5000,
+        transmission_cap=2500,
+        show_transmission=True,
+        simplify_tolerance=0.001,
+    ):
         dispatched_queries.append(polygon_str)
         import pandas as pd
 
-        return pd.DataFrame(), pd.DataFrame(), False, []
-
-    def fake_fetch_transmission_lines(polygon_str, transmission_cap=2500):
-        dispatched_queries.append(polygon_str)
-        import pandas as pd
-
-        return pd.DataFrame(), []
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), False, [], []
 
     def fake_st_folium(*args, **kwargs):
         if draw_geom is not None:

@@ -110,13 +110,26 @@ def clear_caches():
 
 def test_simulator_has_no_nullpool_or_sqlalchemy_engine():
     root = Path(__file__).resolve().parent.parent
-    source = (root / "national_grid_simulator.py").read_text(encoding="utf-8")
-    data_access_source = (root / "simulator" / "data_access.py").read_text(encoding="utf-8")
+    targets = [root / "national_grid_simulator.py", *sorted((root / "simulator").rglob("*.py"))]
+    forbidden = (
+        "NullPool",
+        "get_sqlalchemy_engine",
+        "create_engine",
+        "_get_read_sql_connectable",
+    )
+    for path in targets:
+        source = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in source, (
+                f"Found forbidden symbol {token!r} in {path.relative_to(root)}"
+            )
 
-    assert "NullPool" not in source
-    assert "get_sqlalchemy_engine" not in source
-    assert "create_engine" not in source
+    data_access_source = (root / "simulator" / "data_access.py").read_text(encoding="utf-8")
     assert "execute_regional_queries(" in data_access_source
+
+    entrypoint_source = (root / "national_grid_simulator.py").read_text(encoding="utf-8")
+    assert "fetch_regional_dataset(" in entrypoint_source
+    assert "fetch_iso_full_dataset(" not in entrypoint_source
 
 
 def test_statement_timeout_propagates_to_pool_and_simulator():
@@ -585,3 +598,194 @@ def test_apptest_toggle_transmission_reuses_cached_site_data():
         trans_checkbox.set_value(True).run()
         assert not at.exception
         assert counts == {"schema": 1, "candidates": 1, "chargers": 1, "transmission": 1}
+
+
+def test_render_app_dispatches_regional_queries_concurrently_without_sqlalchemy_engine():
+    from streamlit.testing.v1 import AppTest
+
+    barrier = threading.Barrier(3, timeout=3.0)
+    concurrent_conn_ids: set[int] = set()
+    lock = threading.Lock()
+
+    def handler(conn, query, params):
+        if "information_schema.columns" in query:
+            return ([("column_name",)], [("station_name",), ("ports",), ("ev_network",)])
+        if "FROM fuel_stations" in query:
+            with lock:
+                concurrent_conn_ids.add(conn.conn_id)
+            barrier.wait()
+            return (
+                [
+                    ("site_name",),
+                    ("source_lon",),
+                    ("source_lat",),
+                    ("nearest_charger",),
+                    ("target_lon",),
+                    ("target_lat",),
+                    ("dist_miles",),
+                    ("trans_dist_miles",),
+                ],
+                [("Parallel Site", -79.5, 40.0, "Parallel Hub", -79.4, 40.1, 2.5, 1.2)],
+            )
+        if "FROM ev_chargers" in query:
+            with lock:
+                concurrent_conn_ids.add(conn.conn_id)
+            barrier.wait()
+            return (
+                [("station_name",), ("ports",), ("ev_network",), ("lon",), ("lat",)],
+                [("Parallel Hub", 8, "Tesla", -79.4, 40.1)],
+            )
+        if "FROM transmission_lines" in query:
+            with lock:
+                concurrent_conn_ids.add(conn.conn_id)
+            barrier.wait()
+            line = json.dumps({"type": "LineString", "coordinates": [[-80.0, 40.0], [-79.0, 40.5]]})
+            return ([("voltage",), ("geojson",)], [(500, line)])
+        raise AssertionError(f"Unexpected query: {query}")
+
+    pool = MockPool([MockConnection(i, handler) for i in range(1, 7)], maxconn=6)
+
+    def _run_app_entrypoint() -> None:
+        import national_grid_simulator as app_mod
+
+        app_mod.render_app()
+
+    with (
+        patch.object(ngs, "get_db_pool", return_value=pool),
+        patch(
+            "sqlalchemy.create_engine",
+            side_effect=AssertionError("SQLAlchemy engine must not be created"),
+        ) as mock_create_engine,
+        patch("streamlit_folium.st_folium", return_value=None),
+        patch("streamlit.pydeck_chart", return_value=None),
+        patch("requests.Session.get", side_effect=requests.RequestException("offline")),
+    ):
+        at = AppTest.from_function(_run_app_entrypoint, default_timeout=30)
+        at.secrets["DATABASE_URL"] = "postgresql://fake/db"
+        at.secrets["EIA_API_KEY"] = "fake-key"
+        at.run()
+
+        assert not at.exception
+        assert not at.error
+        assert len(concurrent_conn_ids) == 3
+        mock_create_engine.assert_not_called()
+        assert pool.checked_out_count == 0
+
+
+def test_custom_sites_and_iso_full_dataset_use_pooled_parallel_queries():
+    custom_barrier = threading.Barrier(3, timeout=3.0)
+    custom_conn_ids: set[int] = set()
+    iso_barrier = threading.Barrier(2, timeout=3.0)
+    iso_conn_ids: set[int] = set()
+    lock = threading.Lock()
+
+    def custom_handler(conn, query, params):
+        if "information_schema.columns" in query:
+            return ([("column_name",)], [("station_name",), ("ports",), ("ev_network",)])
+        if "jsonb_to_recordset" in query:
+            with lock:
+                custom_conn_ids.add(conn.conn_id)
+            custom_barrier.wait()
+            return (
+                [
+                    ("site_name",),
+                    ("source_lon",),
+                    ("source_lat",),
+                    ("nearest_charger",),
+                    ("target_lon",),
+                    ("target_lat",),
+                    ("dist_miles",),
+                    ("trans_dist_miles",),
+                ],
+                [("Custom Site", -82.99, 39.96, "Custom Hub", -82.95, 39.98, 1.8, 0.9)],
+            )
+        if "FROM ev_chargers" in query:
+            with lock:
+                custom_conn_ids.add(conn.conn_id)
+            custom_barrier.wait()
+            return (
+                [("station_name",), ("ports",), ("ev_network",), ("lon",), ("lat",)],
+                [("Custom Hub", 6, "EVgo", -82.95, 39.98)],
+            )
+        if "FROM transmission_lines" in query:
+            with lock:
+                custom_conn_ids.add(conn.conn_id)
+            custom_barrier.wait()
+            line = json.dumps({"type": "LineString", "coordinates": [[-83.0, 39.9], [-82.9, 40.0]]})
+            return ([("voltage",), ("geojson",)], [(345, line)])
+        raise AssertionError(f"Unexpected query: {query}")
+
+    def iso_handler(conn, query, params):
+        if "information_schema.columns" in query:
+            return ([("column_name",)], [("station_name",), ("ports",), ("ev_network",)])
+        if "FROM fuel_stations" in query:
+            with lock:
+                iso_conn_ids.add(conn.conn_id)
+            iso_barrier.wait()
+            return (
+                [
+                    ("site_name",),
+                    ("source_lon",),
+                    ("source_lat",),
+                    ("nearest_charger",),
+                    ("target_lon",),
+                    ("target_lat",),
+                    ("dist_miles",),
+                    ("trans_dist_miles",),
+                ],
+                [("ISO Site", -79.5, 40.0, "ISO Hub", -79.4, 40.1, 1.5, 0.8)],
+            )
+        if "FROM ev_chargers" in query:
+            with lock:
+                iso_conn_ids.add(conn.conn_id)
+            iso_barrier.wait()
+            return (
+                [("station_name",), ("ports",), ("ev_network",), ("lon",), ("lat",)],
+                [("ISO Hub", 8, "Tesla", -79.4, 40.1)],
+            )
+        raise AssertionError(f"Unexpected query: {query}")
+
+    custom_pool = MockPool([MockConnection(i, custom_handler) for i in range(1, 7)], maxconn=6)
+    with (
+        patch.object(ngs, "get_db_pool", return_value=custom_pool),
+        patch(
+            "sqlalchemy.create_engine",
+            side_effect=AssertionError("SQLAlchemy engine must not be created"),
+        ),
+    ):
+        points_json = json.dumps([{"site_name": "Custom Site", "lat": 39.96, "lon": -82.99}])
+        df, chargers_df, trans_df, tract_ok, site_trunc, trans_trunc = (
+            ngs.fetch_custom_sites_dataset(
+                points_json,
+                '{"type":"Polygon","custom":true}',
+                show_transmission=True,
+                transmission_cap=10,
+                simplify_tolerance=0.002,
+            )
+        )
+    assert len(custom_conn_ids) == 3
+    assert tract_ok is True
+    assert site_trunc == []
+    assert trans_trunc == []
+    assert len(df) == 1
+    assert len(chargers_df) == 1
+    assert len(trans_df) == 1
+    assert custom_pool.checked_out_count == 0
+
+    iso_pool = MockPool([MockConnection(i, iso_handler) for i in range(1, 6)], maxconn=5)
+    with (
+        patch.object(ngs, "get_db_pool", return_value=iso_pool),
+        patch(
+            "sqlalchemy.create_engine",
+            side_effect=AssertionError("SQLAlchemy engine must not be created"),
+        ),
+    ):
+        iso_df, iso_chargers, iso_tract_ok, iso_trunc = ngs.fetch_iso_full_dataset(
+            '{"type":"Polygon","iso_parallel":true}'
+        )
+    assert len(iso_conn_ids) == 2
+    assert iso_tract_ok is True
+    assert iso_trunc == []
+    assert len(iso_df) == 1
+    assert len(iso_chargers) == 1
+    assert iso_pool.checked_out_count == 0

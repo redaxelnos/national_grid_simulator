@@ -616,8 +616,12 @@ def test_fetch_custom_sites_dataset_uses_parameterized_query_and_merges_target_h
     )
 
     with patch.object(ngs, "get_db_pool", return_value=_FakePool()):
-        df, chargers_df, tract_ok, trunc = ngs.fetch_custom_sites_dataset(points_json, poly_json)
+        df, chargers_df, trans_df, tract_ok, trunc, trans_trunc = ngs.fetch_custom_sites_dataset(
+            points_json, poly_json
+        )
 
+    assert trans_df.empty
+    assert trans_trunc == []
     assert tract_ok is True
     assert trunc == []
     assert len(df) == 1
@@ -639,9 +643,10 @@ def test_app_selection_mode_includes_upload_custom_sites_and_shows_prompt() -> N
 
     with (
         patch.object(
-            ngs, "fetch_iso_full_dataset", return_value=(pd.DataFrame(), pd.DataFrame(), True, [])
+            ngs,
+            "fetch_regional_dataset",
+            return_value=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), True, [], []),
         ),
-        patch.object(ngs, "fetch_transmission_lines", return_value=(pd.DataFrame(), [])),
         patch.object(ngs, "fetch_real_time_grid_load", return_value=(68.4, True, "EIA-930 PJM")),
     ):
         at.run()
@@ -753,8 +758,8 @@ def test_fetch_iso_and_custom_datasets_rollback_on_missing_tract_table() -> None
         patch.object(ngs, "get_db_connection", return_value=custom_db_conn),
         patch("db_pool.fetch_dataframe", side_effect=custom_fetch_df),
     ):
-        custom_df, custom_chargers, custom_tract_ok, custom_trunc = ngs.fetch_custom_sites_dataset(
-            points_json, poly_json
+        custom_df, custom_chargers, _, custom_tract_ok, custom_trunc, _ = (
+            ngs.fetch_custom_sites_dataset(points_json, poly_json)
         )
 
     assert custom_tract_ok is False
@@ -847,7 +852,9 @@ def test_fetch_iso_and_custom_datasets_reconnect_retries() -> None:
         patch.object(ngs, "reset_db_connection") as mock_reset_custom,
         patch("db_pool.fetch_dataframe", side_effect=custom_flaky_fetch_df),
     ):
-        custom_df, _, custom_tract_ok, _ = ngs.fetch_custom_sites_dataset(points_json, poly_json)
+        custom_df, _, _, custom_tract_ok, _, _ = ngs.fetch_custom_sites_dataset(
+            points_json, poly_json
+        )
 
     assert len(custom_df) == 1
     assert custom_tract_ok is True

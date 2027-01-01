@@ -236,6 +236,7 @@ from simulator import (
     compute_zoom_for_bounds,
     fetch_custom_sites_dataset,
     fetch_real_time_grid_load,
+    fetch_regional_dataset,
     fetch_transmission_lines,
     format_load_display,
     get_voltage_color,
@@ -355,9 +356,6 @@ from simulator import (
     _get_eia_http_session as _get_eia_http_session,
 )
 from simulator import (
-    _get_read_sql_connectable as _get_read_sql_connectable,
-)
-from simulator import (
     _get_secret_with_source as _get_secret_with_source,
 )
 from simulator import (
@@ -416,9 +414,6 @@ from simulator import (
 )
 from simulator import (
     fetch_iso_full_dataset as fetch_iso_full_dataset,
-)
-from simulator import (
-    fetch_regional_dataset as fetch_regional_dataset,
 )
 from simulator import (
     format_ports_display as format_ports_display,
@@ -772,26 +767,194 @@ def render_app() -> None:
     with st.spinner(spinner_label):
         try:
             if input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None:
-                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                    fetch_custom_sites_dataset(
-                        custom_points_json,
-                        polygon_str,
-                        candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
-                        charger_cap=chg_cap,
-                    )
+                loaded_custom_with_trans: set[tuple[str, str, int, int, int]] = (
+                    st.session_state.setdefault("_loaded_custom_with_trans", set())
                 )
+                loaded_custom_no_trans: set[tuple[str, str, int, int]] = (
+                    st.session_state.setdefault("_loaded_custom_no_trans", set())
+                )
+                custom_trans_cache_key = (
+                    custom_points_json,
+                    polygon_str,
+                    MAX_CUSTOM_UPLOAD_SITES,
+                    chg_cap,
+                    trans_cap,
+                )
+                custom_site_cache_key = (
+                    custom_points_json,
+                    polygon_str,
+                    MAX_CUSTOM_UPLOAD_SITES,
+                    chg_cap,
+                )
+
+                if sidebar_state.show_transmission:
+                    if (
+                        custom_site_cache_key in loaded_custom_no_trans
+                        and custom_trans_cache_key not in loaded_custom_with_trans
+                    ):
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_custom_sites_dataset(
+                            custom_points_json,
+                            polygon_str,
+                            candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=False,
+                            simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                        )
+                        cached_trans_df, trans_trunc = fetch_transmission_lines(
+                            polygon_str, transmission_cap=trans_cap
+                        )
+                    else:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            cached_trans_df,
+                            tract_table_available,
+                            site_trunc,
+                            trans_trunc,
+                        ) = fetch_custom_sites_dataset(
+                            custom_points_json,
+                            polygon_str,
+                            candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=True,
+                            simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                        )
+                        loaded_custom_with_trans.add(custom_trans_cache_key)
+                else:
+                    if custom_trans_cache_key in loaded_custom_with_trans:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_custom_sites_dataset(
+                            custom_points_json,
+                            polygon_str,
+                            candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=True,
+                            simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                        )
+                    else:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_custom_sites_dataset(
+                            custom_points_json,
+                            polygon_str,
+                            candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=False,
+                            simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                        )
+                        loaded_custom_no_trans.add(custom_site_cache_key)
+                    cached_trans_df = pd.DataFrame()
+                    trans_trunc = []
             else:
-                cached_df, cached_chargers_df, tract_table_available, site_trunc = (
-                    fetch_iso_full_dataset(polygon_str, candidate_cap=cand_cap, charger_cap=chg_cap)
+                loaded_with_trans: set[tuple[str, int, int, int]] = st.session_state.setdefault(
+                    "_loaded_regional_with_trans", set()
                 )
+                loaded_no_trans: set[tuple[str, int, int]] = st.session_state.setdefault(
+                    "_loaded_regional_no_trans", set()
+                )
+                trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
+                site_cache_key = (polygon_str, cand_cap, chg_cap)
+
+                if sidebar_state.show_transmission:
+                    if (
+                        site_cache_key in loaded_no_trans
+                        and trans_cache_key not in loaded_with_trans
+                    ):
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_regional_dataset(
+                            polygon_str,
+                            candidate_cap=cand_cap,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=False,
+                        )
+                        cached_trans_df, trans_trunc = fetch_transmission_lines(
+                            polygon_str, transmission_cap=trans_cap
+                        )
+                    else:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            cached_trans_df,
+                            tract_table_available,
+                            site_trunc,
+                            trans_trunc,
+                        ) = fetch_regional_dataset(
+                            polygon_str,
+                            candidate_cap=cand_cap,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=True,
+                        )
+                        loaded_with_trans.add(trans_cache_key)
+                else:
+                    if trans_cache_key in loaded_with_trans:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_regional_dataset(
+                            polygon_str,
+                            candidate_cap=cand_cap,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=True,
+                        )
+                    else:
+                        (
+                            cached_df,
+                            cached_chargers_df,
+                            _,
+                            tract_table_available,
+                            site_trunc,
+                            _,
+                        ) = fetch_regional_dataset(
+                            polygon_str,
+                            candidate_cap=cand_cap,
+                            charger_cap=chg_cap,
+                            transmission_cap=trans_cap,
+                            show_transmission=False,
+                        )
+                        loaded_no_trans.add(site_cache_key)
+                    cached_trans_df = pd.DataFrame()
+                    trans_trunc = []
+
             df = cached_df
             chargers_df = cached_chargers_df
             truncated_layers.extend(site_trunc)
 
             if sidebar_state.show_transmission:
-                cached_trans_df, trans_trunc = fetch_transmission_lines(
-                    polygon_str, transmission_cap=trans_cap
-                )
                 if (
                     not cached_trans_df.empty
                     and "voltage" in cached_trans_df.columns
@@ -815,6 +978,8 @@ def render_app() -> None:
                 reset_db_connection()
                 st.session_state.pop("_loaded_regional_with_trans", None)
                 st.session_state.pop("_loaded_regional_no_trans", None)
+                st.session_state.pop("_loaded_custom_with_trans", None)
+                st.session_state.pop("_loaded_custom_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
@@ -834,6 +999,8 @@ def render_app() -> None:
                 reset_db_connection()
                 st.session_state.pop("_loaded_regional_with_trans", None)
                 st.session_state.pop("_loaded_regional_no_trans", None)
+                st.session_state.pop("_loaded_custom_with_trans", None)
+                st.session_state.pop("_loaded_custom_no_trans", None)
                 st.cache_resource.clear()
                 st.cache_data.clear()
                 st.rerun()
