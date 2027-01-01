@@ -2,7 +2,7 @@
 
 Zero-synthetic-data module combining pre-cached county/state federal artifacts with
 on-demand federal/state API lookups:
-  - County Electrical Labor Ratio: BLS QCEW Open Data CSV API (NAICS 238210)
+  - County Electrical Labor Ratio: BLS QCEW Open Data CSV API (NAICS 23821 Electrical Contractors)
   - Equipment & Civil Cost Escalation: BLS Producer Price Index API v2
       * PCU335313335313 (Switchgear and Switchboard Apparatus Manufacturing)
       * WPUSI012011 (Inputs to Construction Industries, Goods)
@@ -120,7 +120,7 @@ class CountyCostIndex:
     county_fips: str
     state_abbr: str
     county_name: str
-    resolution_level: str  # "county_238210" | "county_238" | "state_238210" | "unverified"
+    resolution_level: str  # "county_23821" | "county_238212" | "county_238" | "state_23821" | "unverified"
     qcew_period: str
     electrical_avg_weekly_wage: float | None
     national_avg_weekly_wage: float | None
@@ -410,13 +410,17 @@ def resolve_county_fips_from_coords(
 # ------------------------------------------------------------------------------
 # 2. County Construction Cost Index (Local Artifact -> Live BLS QCEW + PPI)
 # ------------------------------------------------------------------------------
+_DIRECT_COUNTY_QCEW_LEVELS = frozenset({"county_23821", "county_238212", "county_238210"})
+_QCEW_ELECTRICAL_PRIORITY: tuple[str, ...] = ("23821", "238212", "238210", "2382", "238")
+
+
 def _candidate_qcew_periods(now: datetime | None = None) -> list[tuple[int, int]]:
     """Return recent (year, qtr) pairs ordered newest-first accounting for ~6mo BLS QCEW lag."""
     ref = now or datetime.now(timezone.utc)
-    # QCEW has an ~6 month publication lag; start from 2 quarters prior and walk back 6 quarters
+    # QCEW has an ~6 month publication lag; start from 2 quarters prior and walk back 8 quarters
     total_q = (ref.year * 4) + ((ref.month - 1) // 3) - 2
     periods: list[tuple[int, int]] = []
-    for offset in range(6):
+    for offset in range(8):
         q_idx = total_q - offset
         yr = q_idx // 4
         qtr = (q_idx % 4) + 1
@@ -428,11 +432,18 @@ def _candidate_qcew_periods(now: datetime | None = None) -> list[tuple[int, int]
 def _fetch_live_qcew_area_wage(
     area_fips: str,
     *,
+    preferred_industries: tuple[str, ...] = _QCEW_ELECTRICAL_PRIORITY,
     session: requests.Session | None = None,
     timeout: float = 8.0,
 ) -> tuple[float | None, str, str]:
-    """Fetch private NAICS 238210 (or 238 fallback) avg_wkly_wage from BLS QCEW area slice."""
+    """Fetch private NAICS 23821 Electrical Contractors (or fallback) avg_wkly_wage from BLS QCEW area slice.
+
+    Note: BLS QCEW splits 6-digit electrical contractors into BLS-only residential (238211)
+    and nonresidential (238212) codes and publishes the combined industry under 5-digit 23821
+    (6-digit 238210 returns HTTP 404 on QCEW Open Data).
+    """
     http = session or requests
+    target_set = set(preferred_industries)
     for yr, qtr in _candidate_qcew_periods():
         url = BLS_QCEW_AREA_URL.format(year=yr, qtr=qtr, area_fips=area_fips)
         try:
@@ -441,26 +452,23 @@ def _fetch_live_qcew_area_wage(
                 continue
             resp.raise_for_status()
             reader = csv.DictReader(io.StringIO(resp.text))
-            wage_238210: float | None = None
-            wage_238: float | None = None
+            wages_by_ind: dict[str, float] = {}
             for row in reader:
                 if str(row.get("own_code", "")).strip() != "5":  # Private sector
+                    continue
+                if str(row.get("size_code", "0")).strip() not in ("", "0"):  # All establishment sizes
                     continue
                 if str(row.get("disclosure_code", "")).strip().upper() == "N":
                     continue
                 ind = str(row.get("industry_code", "")).strip()
-                wage = _safe_float(row.get("avg_wkly_wage"), None)
-                if wage is None or wage <= 0:
+                if ind not in target_set or ind in wages_by_ind:
                     continue
-                if ind == "238210":
-                    wage_238210 = wage
-                    break
-                if ind == "238" and wage_238 is None:
-                    wage_238 = wage
-            if wage_238210 is not None:
-                return wage_238210, f"{yr} Q{qtr}", "238210"
-            if wage_238 is not None:
-                return wage_238, f"{yr} Q{qtr}", "238"
+                wage = _safe_float(row.get("avg_wkly_wage"), None)
+                if wage is not None and wage > 0:
+                    wages_by_ind[ind] = wage
+            for ind in preferred_industries:
+                if ind in wages_by_ind:
+                    return wages_by_ind[ind], f"{yr} Q{qtr}", ind
         except Exception as exc:
             logger.debug("BLS QCEW area fetch failed for %s (%s Q%s): %s", area_fips, yr, qtr, exc)
             continue
@@ -579,7 +587,7 @@ def resolve_county_cost_index(
     if fips and fips in county_map:
         rec = county_map[fips]
         c_name = county_name or str(rec.get("county_name") or f"County {fips}")
-        res_level = str(rec.get("resolution_level") or "county_238210")
+        res_level = str(rec.get("resolution_level") or "county_23821")
         qcew_period = str(rec.get("qcew_period") or metadata.get("qcew_period") or "")
         elec_wage = _safe_float(rec.get("electrical_avg_weekly_wage"), None)
         nat_wage = _safe_float(rec.get("national_avg_weekly_wage"), None)
@@ -598,7 +606,7 @@ def resolve_county_cost_index(
             if wage_ratio is not None
             else None
         )
-        status = "VERIFIED" if res_level == "county_238210" else "FALLBACK"
+        status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
         return CountyCostIndex(
             county_fips=fips,
             state_abbr=state_abbr or str(rec.get("state_abbr") or ""),
@@ -646,9 +654,11 @@ def resolve_county_cost_index(
             if state_wage is not None:
                 county_wage = state_wage
                 q_period = sq_period
+                ind_used = s_ind
                 res_level = f"state_{s_ind}"
 
-        nat_wage, _, _ = _fetch_live_qcew_area_wage("US000", session=session)
+        nat_pref = (ind_used,) + _QCEW_ELECTRICAL_PRIORITY if ind_used else _QCEW_ELECTRICAL_PRIORITY
+        nat_wage, _, _ = _fetch_live_qcew_area_wage("US000", preferred_industries=nat_pref, session=session)
         wage_ratio = (
             round(county_wage / nat_wage, 4)
             if (county_wage is not None and nat_wage is not None and nat_wage > 0)
@@ -662,7 +672,7 @@ def resolve_county_cost_index(
             hw_mult = round(eff_sw, 4) if sw_ratio is not None else None
             civ_mult = round(eff_labor * eff_civ, 4) if wage_ratio is not None else None
             mr_mult = round((0.55 * eff_labor) + (0.45 * eff_sw), 4) if wage_ratio is not None else None
-            status = "VERIFIED" if res_level == "county_238210" else "FALLBACK"
+            status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
             return CountyCostIndex(
                 county_fips=fips,
                 state_abbr=state_abbr,
@@ -1254,7 +1264,7 @@ def compute_adjusted_capex_breakdown(
         formula_note=(
             f"HW x{eff_hw_m:.3f} (BLS {BLS_PPI_SWITCHGEAR_SERIES}) · "
             f"Civil x{eff_civ_m:.3f} (QCEW/ACF x {BLS_PPI_CONSTRUCTION_INPUTS_SERIES}) · "
-            f"Make-Ready x{eff_mr_m:.3f} (55% QCEW 238210 + 45% Switchgear PPI)"
+            f"Make-Ready x{eff_mr_m:.3f} (55% QCEW NAICS 23821 + 45% Switchgear PPI)"
         ),
     )
 
@@ -1416,7 +1426,7 @@ def evaluate_site_federal_intelligence(
         ProvenanceItem(
             domain="Regional Electrical Labor",
             agency="U.S. Bureau of Labor Statistics (BLS)",
-            dataset="Quarterly Census of Employment and Wages (QCEW) — NAICS 238210",
+            dataset="Quarterly Census of Employment and Wages (QCEW) — NAICS 23821",
             identifier=f"FIPS {cost_index.county_fips or 'N/A'} ({cost_index.resolution_level})",
             vintage=cost_index.qcew_period or "Unavailable",
             status=cost_index.status,
