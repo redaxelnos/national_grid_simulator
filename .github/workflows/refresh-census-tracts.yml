@@ -96,8 +96,7 @@ jobs:
     if: ${{ needs.refresh-postgis-tracts.outputs.metadata_changed == 'true' && inputs.dry_run != true && inputs.dry_run != 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,9 +107,19 @@ jobs:
           name: census-tracts-metadata
           path: data
 
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DATA_REFRESH_APP_ID }}
+          private-key: ${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open Pull Request for updated vintage metadata
         uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
+          token: ${{ steps.app-token.outputs.token }}
           commit-message: "chore(data): update PostGIS census-tract vintage metadata"
           branch: "automated/refresh-census-tracts"
           title: "chore(data): update PostGIS census-tract vintage metadata"

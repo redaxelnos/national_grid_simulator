@@ -296,3 +296,29 @@ def test_invalid_states_fail_fast_without_running_python_or_injection(
     assert "Invalid states input" in result.stderr
     assert captured_args is None
     assert not (tmp_path / "pwned").exists()
+
+
+def test_refresh_workflows_mint_github_app_token_and_keep_github_token_read_only() -> None:
+    sha_pin_re = re.compile(r"actions/create-github-app-token@[0-9a-f]{40}\b")
+    pr_pin = "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
+
+    for wf_name in ("data-refresh.yml", "refresh-census-tracts.yml"):
+        wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        assert not re.search(r"^\s*contents:\s*write\b", wf_text, re.MULTILINE)
+        assert not re.search(r"^\s*pull-requests:\s*write\b", wf_text, re.MULTILINE)
+        assert sha_pin_re.search(wf_text), f"Missing SHA-pinned app token action in {wf_name}"
+        assert "vars.DATA_REFRESH_APP_ID" in wf_text
+        assert "secrets.DATA_REFRESH_APP_PRIVATE_KEY" in wf_text
+        assert "permission-contents: write" in wf_text
+        assert "permission-pull-requests: write" in wf_text
+        assert pr_pin in wf_text
+        assert "token: ${{ steps.app-token.outputs.token }}" in wf_text
+        assert wf_text.index("actions/create-github-app-token@") < wf_text.index(pr_pin)
+
+    # Confirm refresh-census-tracts.yml keeps token minting only in commit-vintage-metadata.
+    census_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    etl_section, commit_section = census_text.split("  commit-vintage-metadata:", maxsplit=1)
+    assert "actions/create-github-app-token@" not in etl_section
+    assert "peter-evans/create-pull-request@" not in etl_section
+    assert "actions/create-github-app-token@" in commit_section
+    assert pr_pin in commit_section
