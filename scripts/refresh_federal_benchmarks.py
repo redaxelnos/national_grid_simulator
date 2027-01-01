@@ -2,7 +2,7 @@
 """Batch-refresh traceable county construction cost indices and state commercial electric rates.
 
 Pulls directly from official federal APIs (zero synthetic data):
-  1. BLS QCEW Open Data CSV API (NAICS 238210 Electrical Contractors + NAICS 238 fallback)
+  1. BLS QCEW Open Data CSV API (NAICS 23821 Electrical Contractors + NAICS 238 fallback)
      -> data/county_cost_indices.csv.gz (all ~3,143 U.S. counties with disclosure-safe state fallback)
   2. BLS Public Data API v2 (PCU335313335313 Switchgear PPI, WPUSI012011 Construction Inputs PPI,
      WPUFD432 Gov Construction PPI)
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import importlib.util
 import io
 import json
 import logging
@@ -34,25 +35,37 @@ from typing import Any
 
 import requests
 
-# Ensure repo root is on sys.path when invoked as `python scripts/refresh_federal_benchmarks.py`
+# Load grid_domain/federal_benchmarks.py directly so lightweight CI runners do NOT trigger
+# grid_domain/__init__.py (which imports ev_grid_shared, pandas, streamlit, etc.).
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from grid_domain.federal_benchmarks import (  # noqa: E402
-    BLS_PPI_CONSTRUCTION_INPUTS_SERIES,
-    BLS_PPI_GOV_CONSTRUCTION_SERIES,
-    BLS_PPI_SWITCHGEAR_SERIES,
-    BLS_QCEW_INDUSTRY_URL,
-    COUNTY_COST_FILENAME,
-    DEFAULT_HTTP_HEADERS,
-    EIA_RETAIL_SALES_URL,
-    METADATA_FILENAME,
-    STATE_FIPS_TO_ABBR,
-    STATE_RATES_FILENAME,
-    _candidate_qcew_periods,
-    fetch_bls_ppi_series,
-)
+
+def _load_federal_benchmarks_module():
+    module_path = _REPO_ROOT / "grid_domain" / "federal_benchmarks.py"
+    if not module_path.is_file():
+        raise FileNotFoundError(f"Expected federal benchmarks module at {module_path}")
+    spec = importlib.util.spec_from_file_location("_standalone_federal_benchmarks", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to construct import spec for {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_fb = _load_federal_benchmarks_module()
+BLS_PPI_CONSTRUCTION_INPUTS_SERIES = _fb.BLS_PPI_CONSTRUCTION_INPUTS_SERIES
+BLS_PPI_GOV_CONSTRUCTION_SERIES = _fb.BLS_PPI_GOV_CONSTRUCTION_SERIES
+BLS_PPI_SWITCHGEAR_SERIES = _fb.BLS_PPI_SWITCHGEAR_SERIES
+BLS_QCEW_INDUSTRY_URL = _fb.BLS_QCEW_INDUSTRY_URL
+COUNTY_COST_FILENAME = _fb.COUNTY_COST_FILENAME
+DEFAULT_HTTP_HEADERS = _fb.DEFAULT_HTTP_HEADERS
+EIA_RETAIL_SALES_URL = _fb.EIA_RETAIL_SALES_URL
+METADATA_FILENAME = _fb.METADATA_FILENAME
+STATE_FIPS_TO_ABBR = _fb.STATE_FIPS_TO_ABBR
+STATE_RATES_FILENAME = _fb.STATE_RATES_FILENAME
+_candidate_qcew_periods = _fb._candidate_qcew_periods
+fetch_bls_ppi_series = _fb.fetch_bls_ppi_series
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,30 +87,48 @@ def _safe_int(val: Any) -> int:
     return round(num) if num is not None else 0
 
 
+def _format_qcew_period(yr: int, qtr: int | str) -> str:
+    return f"{yr} Annual" if str(qtr).lower() == "a" else f"{yr} Q{qtr}"
+
+
 def _fetch_qcew_industry_slice(
     naics: str,
     session: requests.Session,
-    preferred_period: tuple[int, int] | None = None,
-) -> tuple[list[dict[str, str]], int, int]:
-    """Download the latest available BLS QCEW quarterly industry CSV slice."""
-    periods = [preferred_period] if preferred_period else _candidate_qcew_periods()
+    preferred_period: tuple[int, int | str] | None = None,
+) -> tuple[list[dict[str, str]], int, int | str]:
+    """Download the latest available BLS QCEW industry CSV slice (quarterly, with annual fallback)."""
+    periods: list[tuple[int, int | str]]
+    if preferred_period is not None:
+        periods = [preferred_period]
+    else:
+        periods = list(_candidate_qcew_periods())
+        now_yr = datetime.now(UTC).year
+        for fallback_yr in (now_yr - 1, now_yr - 2):
+            if fallback_yr >= 2022:
+                periods.append((fallback_yr, "a"))
+
     for yr, qtr in periods:
         url = BLS_QCEW_INDUSTRY_URL.format(year=yr, qtr=qtr, naics=naics)
-        logger.info("Fetching BLS QCEW NAICS %s slice for %s Q%s...", naics, yr, qtr)
+        period_lbl = _format_qcew_period(yr, qtr)
+        logger.info("Fetching BLS QCEW NAICS %s slice for %s (%s)...", naics, period_lbl, url)
         try:
             resp = session.get(url, headers=DEFAULT_HTTP_HEADERS, timeout=45)
             if resp.status_code == 404:
-                logger.info("BLS QCEW %s Q%s not published yet (HTTP 404); stepping back.", yr, qtr)
+                logger.info(
+                    "BLS QCEW NAICS %s %s not published (HTTP 404); stepping back.",
+                    naics,
+                    period_lbl,
+                )
                 continue
             resp.raise_for_status()
             rows = list(csv.DictReader(io.StringIO(resp.text)))
             if rows:
                 logger.info(
-                    "Downloaded %s rows for NAICS %s (%s Q%s).", f"{len(rows):,}", naics, yr, qtr
+                    "Downloaded %s rows for NAICS %s (%s).", f"{len(rows):,}", naics, period_lbl
                 )
                 return rows, yr, qtr
         except requests.RequestException as exc:
-            logger.warning("QCEW request error for NAICS %s (%s Q%s): %s", naics, yr, qtr, exc)
+            logger.warning("QCEW request error for NAICS %s (%s): %s", naics, period_lbl, exc)
     raise RuntimeError(f"Unable to fetch any recent BLS QCEW slice for NAICS {naics}.")
 
 
@@ -116,34 +147,55 @@ def _load_optional_dod_acf(csv_path: Path | None) -> dict[str, float]:
     return mapping
 
 
+def _extract_qcew_row_metrics(row: dict[str, str]) -> tuple[float | None, int, int]:
+    """Extract (avg_wkly_wage, establishments, employment) across quarterly or annual QCEW layouts."""
+    wage = _safe_float(row.get("avg_wkly_wage"))
+    if wage is None:
+        annual_pay = _safe_float(row.get("avg_annual_pay"))
+        if annual_pay is not None and annual_pay > 0:
+            wage = annual_pay / 52.0
+    estabs = _safe_int(row.get("qtrly_estabs")) or _safe_int(row.get("annual_avg_estabs"))
+    emp = (
+        _safe_int(row.get("month3_emplvl"))
+        or _safe_int(row.get("month1_emplvl"))
+        or _safe_int(row.get("annual_avg_emplvl"))
+    )
+    return wage, estabs, emp
+
+
 def build_county_cost_table(
     session: requests.Session,
     dod_acf_map: dict[str, float],
 ) -> tuple[list[dict[str, Any]], str, float]:
-    """Compile county electrical contractor cost ratios from BLS QCEW NAICS 238210 + 238."""
-    rows_238210, yr, qtr = _fetch_qcew_industry_slice("238210", session)
-    rows_238, _, _ = _fetch_qcew_industry_slice("238", session, preferred_period=(yr, qtr))
-    qcew_period = f"{yr} Q{qtr}"
+    """Compile county electrical contractor cost ratios from BLS QCEW NAICS 23821 + 238.
 
-    national_wage_238210: float | None = None
-    state_wages_238210: dict[str, float] = {}
-    county_238210: dict[str, dict[str, Any]] = {}
+    BLS QCEW splits 6-digit electrical contractors into BLS-only residential (238211)
+    and nonresidential (238212) codes and publishes the combined industry under 5-digit
+    NAICS 23821 (6-digit 238210 returns HTTP 404 on the QCEW Open Data API).
+    """
+    rows_23821, yr, qtr = _fetch_qcew_industry_slice("23821", session)
+    rows_238, _, _ = _fetch_qcew_industry_slice("238", session, preferred_period=(yr, qtr))
+    qcew_period = _format_qcew_period(yr, qtr)
+
+    national_wage_23821: float | None = None
+    state_wages_23821: dict[str, float] = {}
+    county_23821: dict[str, dict[str, Any]] = {}
     all_county_fips: set[str] = set()
 
-    for row in rows_238210:
+    for row in rows_23821:
         if str(row.get("own_code", "")).strip() != "5":  # Private sector
+            continue
+        if str(row.get("size_code", "0")).strip() not in ("", "0"):  # All establishment sizes
             continue
         fips = str(row.get("area_fips", "")).strip()
         disclosed = str(row.get("disclosure_code", "")).strip().upper() != "N"
-        wage = _safe_float(row.get("avg_wkly_wage"))
-        estabs = _safe_int(row.get("qtrly_estabs"))
-        emp = _safe_int(row.get("month3_emplvl")) or _safe_int(row.get("month1_emplvl"))
+        wage, estabs, emp = _extract_qcew_row_metrics(row)
 
         if fips == "US000" and disclosed and wage and wage > 0:
-            national_wage_238210 = wage
+            national_wage_23821 = wage
         elif len(fips) == 5 and fips.endswith("000") and fips[:2] in STATE_FIPS_TO_ABBR:
             if disclosed and wage and wage > 0:
-                state_wages_238210[fips[:2]] = wage
+                state_wages_23821[fips[:2]] = wage
         elif (
             len(fips) == 5
             and fips.isdigit()
@@ -153,14 +205,14 @@ def build_county_cost_table(
             if not fips.endswith("999"):
                 all_county_fips.add(fips)
                 if disclosed and wage and wage > 0:
-                    county_238210[fips] = {
+                    county_23821[fips] = {
                         "wage": wage,
                         "estabs": estabs,
                         "emp": emp,
                     }
 
-    if national_wage_238210 is None or national_wage_238210 <= 0:
-        raise RuntimeError(f"Missing US000 national NAICS 238210 wage in QCEW {qcew_period}.")
+    if national_wage_23821 is None or national_wage_23821 <= 0:
+        raise RuntimeError(f"Missing US000 national NAICS 23821 wage in QCEW {qcew_period}.")
 
     # Parse NAICS 238 (Specialty Trade Contractors) for disclosure-suppressed rural counties
     county_238: dict[str, dict[str, Any]] = {}
@@ -168,9 +220,11 @@ def build_county_cost_table(
     for row in rows_238:
         if str(row.get("own_code", "")).strip() != "5":
             continue
+        if str(row.get("size_code", "0")).strip() not in ("", "0"):
+            continue
         fips = str(row.get("area_fips", "")).strip()
         disclosed = str(row.get("disclosure_code", "")).strip().upper() != "N"
-        wage = _safe_float(row.get("avg_wkly_wage"))
+        wage, estabs, emp = _extract_qcew_row_metrics(row)
         if fips == "US000" and disclosed and wage and wage > 0:
             national_wage_238 = wage
         elif (
@@ -184,9 +238,8 @@ def build_county_cost_table(
             if disclosed and wage and wage > 0:
                 county_238[fips] = {
                     "wage": wage,
-                    "estabs": _safe_int(row.get("qtrly_estabs")),
-                    "emp": _safe_int(row.get("month3_emplvl"))
-                    or _safe_int(row.get("month1_emplvl")),
+                    "estabs": estabs,
+                    "emp": emp,
                 }
 
     records: list[dict[str, Any]] = []
@@ -195,22 +248,22 @@ def build_county_cost_table(
         st_abbr = STATE_FIPS_TO_ABBR.get(st_fips, "")
         estabs = 0
         emp = 0
-        if fips in county_238210:
-            wage = county_238210[fips]["wage"]
-            estabs = county_238210[fips]["estabs"]
-            emp = county_238210[fips]["emp"]
-            ratio = round(wage / national_wage_238210, 4)
-            res_level = "county_238210"
+        if fips in county_23821:
+            wage = county_23821[fips]["wage"]
+            estabs = county_23821[fips]["estabs"]
+            emp = county_23821[fips]["emp"]
+            ratio = round(wage / national_wage_23821, 4)
+            res_level = "county_23821"
         elif fips in county_238 and national_wage_238 and national_wage_238 > 0:
             wage = county_238[fips]["wage"]
             estabs = county_238[fips]["estabs"]
             emp = county_238[fips]["emp"]
             ratio = round(wage / national_wage_238, 4)
             res_level = "county_238"
-        elif st_fips in state_wages_238210:
-            wage = state_wages_238210[st_fips]
-            ratio = round(wage / national_wage_238210, 4)
-            res_level = "state_238210"
+        elif st_fips in state_wages_23821:
+            wage = state_wages_23821[st_fips]
+            ratio = round(wage / national_wage_23821, 4)
+            res_level = "state_23821"
         else:
             continue
 
@@ -222,7 +275,7 @@ def build_county_cost_table(
                 "resolution_level": res_level,
                 "qcew_period": qcew_period,
                 "electrical_avg_weekly_wage": round(wage, 2),
-                "national_avg_weekly_wage": round(national_wage_238210, 2),
+                "national_avg_weekly_wage": round(national_wage_23821, 2),
                 "electrical_wage_ratio": ratio,
                 "electrical_establishments": estabs,
                 "electrical_employment": emp,
@@ -231,11 +284,11 @@ def build_county_cost_table(
         )
 
     logger.info(
-        "Compiled %s U.S. counties (national NAICS 238210 weekly wage: $%.2f).",
+        "Compiled %s U.S. counties (national NAICS 23821 weekly wage: $%.2f).",
         f"{len(records):,}",
-        national_wage_238210,
+        national_wage_23821,
     )
-    return records, qcew_period, round(national_wage_238210, 2)
+    return records, qcew_period, round(national_wage_23821, 2)
 
 
 def fetch_state_commercial_rates(
@@ -472,16 +525,17 @@ def main() -> int:
     metadata = {
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "qcew_period": qcew_period,
-        "qcew_national_238210_weekly_wage": national_wage,
+        "qcew_naics_code": "23821",
+        "qcew_national_23821_weekly_wage": national_wage,
         "county_count": len(county_records),
-        "county_238210_direct_count": sum(
-            1 for r in county_records if r["resolution_level"] == "county_238210"
+        "county_23821_direct_count": sum(
+            1 for r in county_records if r["resolution_level"] == "county_23821"
         ),
         "county_238_fallback_count": sum(
             1 for r in county_records if r["resolution_level"] == "county_238"
         ),
-        "state_238210_fallback_count": sum(
-            1 for r in county_records if r["resolution_level"] == "state_238210"
+        "state_23821_fallback_count": sum(
+            1 for r in county_records if r["resolution_level"] == "state_23821"
         ),
         "ppi_base_year": args.base_year,
         "bls_ppi": ppi_data,
