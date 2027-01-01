@@ -18,7 +18,7 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 
 ## Live Demo
 
-> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and run `python scripts/sync_github_metadata.py`.
+> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `national_grid_simulator.py` as the entrypoint and configuring the required secrets below. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and merge to `main` (which automatically runs [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) via `METADATA_SYNC_TOKEN`); you can also trigger that workflow manually via `workflow_dispatch` or run `python scripts/sync_github_metadata.py` locally.
 
 ## Repository Contents
 
@@ -32,8 +32,8 @@ An interactive **Streamlit + PyDeck + Folium + PostGIS** 3D geospatial simulator
 | `data_manifest.json` | Freshness manifest recording verified upstream API/source status and timestamps. |
 | `portfolio-metadata.json` | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
 | `scripts/validate_readme_and_metadata.py` | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
-| `scripts/sync_github_metadata.py` | Manual-dispatch script syncing `portfolio-metadata.json` to GitHub repository settings. |
-| `.github/workflows/` | CI linting/import verification (`ci.yml`), docs/metadata validation (`docs-check.yml`), and weekly/manual data refresh (`data-refresh.yml`). |
+| `scripts/sync_github_metadata.py` | Script syncing `portfolio-metadata.json` to GitHub repository settings (automated via `sync-metadata.yml` or invoked manually). |
+| `.github/workflows/` | CI linting/import verification (`ci.yml`), docs/metadata validation (`docs-check.yml`), automated metadata sync on `main` pushes and manual `workflow_dispatch` via `METADATA_SYNC_TOKEN` (`sync-metadata.yml`), and weekly/manual data refresh (`data-refresh.yml`). |
 | `tests/` | Automated unit tests (`pytest`). |
 | `LICENSE` | MIT License. |
 
