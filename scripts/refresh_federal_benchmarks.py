@@ -34,25 +34,39 @@ from typing import Any
 
 import requests
 
-# Ensure repo root is on sys.path when invoked as `python scripts/refresh_federal_benchmarks.py`
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+import importlib.util
 
-from grid_domain.federal_benchmarks import (  # noqa: E402
-    BLS_PPI_CONSTRUCTION_INPUTS_SERIES,
-    BLS_PPI_GOV_CONSTRUCTION_SERIES,
-    BLS_PPI_SWITCHGEAR_SERIES,
-    BLS_QCEW_INDUSTRY_URL,
-    COUNTY_COST_FILENAME,
-    DEFAULT_HTTP_HEADERS,
-    EIA_RETAIL_SALES_URL,
-    METADATA_FILENAME,
-    STATE_FIPS_TO_ABBR,
-    STATE_RATES_FILENAME,
-    _candidate_qcew_periods,
-    fetch_bls_ppi_series,
-)
+# Load grid_domain/federal_benchmarks.py directly so lightweight CI runners do NOT trigger
+# grid_domain/__init__.py (which imports ev_grid_shared, pandas, streamlit, etc.).
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_federal_benchmarks_module():
+    module_path = _REPO_ROOT / "grid_domain" / "federal_benchmarks.py"
+    if not module_path.is_file():
+        raise FileNotFoundError(f"Expected federal benchmarks module at {module_path}")
+    spec = importlib.util.spec_from_file_location("_standalone_federal_benchmarks", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to construct import spec for {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_fb = _load_federal_benchmarks_module()
+BLS_PPI_CONSTRUCTION_INPUTS_SERIES = _fb.BLS_PPI_CONSTRUCTION_INPUTS_SERIES
+BLS_PPI_GOV_CONSTRUCTION_SERIES = _fb.BLS_PPI_GOV_CONSTRUCTION_SERIES
+BLS_PPI_SWITCHGEAR_SERIES = _fb.BLS_PPI_SWITCHGEAR_SERIES
+BLS_QCEW_INDUSTRY_URL = _fb.BLS_QCEW_INDUSTRY_URL
+COUNTY_COST_FILENAME = _fb.COUNTY_COST_FILENAME
+DEFAULT_HTTP_HEADERS = _fb.DEFAULT_HTTP_HEADERS
+EIA_RETAIL_SALES_URL = _fb.EIA_RETAIL_SALES_URL
+METADATA_FILENAME = _fb.METADATA_FILENAME
+STATE_FIPS_TO_ABBR = _fb.STATE_FIPS_TO_ABBR
+STATE_RATES_FILENAME = _fb.STATE_RATES_FILENAME
+_candidate_qcew_periods = _fb._candidate_qcew_periods
+fetch_bls_ppi_series = _fb.fetch_bls_ppi_series
 
 logging.basicConfig(
     level=logging.INFO,
