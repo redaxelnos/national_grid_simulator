@@ -54,19 +54,28 @@ jobs:
           STATES: ${{ inputs.states }}
         run: |
           LC_ALL=C
-          if [ "$DRY_RUN" = "true" ] || [ -z "$DATABASE_URL" ]; then
+          if [ "${DRY_RUN:-}" = "true" ]; then
             echo "Running in dry-run validation mode (sample state PA=42, county Allegheny=42003)."
             python scripts/refresh_postgis_tracts.py --dry-run --states 42 --counties 42003 --min-rows 350
-          elif [ -n "$STATES" ]; then
-            states_pattern='^[0-9]{2}( [0-9]{2})*$'
-            if [[ "$STATES" == *$'\n'* || "$STATES" == *$'\r'* ]] || [[ ! "$STATES" =~ $states_pattern ]]; then
-              echo "Error: Invalid states input '$STATES'. Expected space-separated 2-digit state FIPS codes (e.g. '42' or '42 06')." >&2
+          else
+            db_url_stripped="${DATABASE_URL:-}"
+            db_url_stripped="${db_url_stripped//[[:space:]]/}"
+            db_url_upper="${db_url_stripped^^}"
+            if [ -z "$db_url_stripped" ] || [[ "$db_url_upper" == *YOUR_* ]] || [[ "$db_url_upper" == *USER:PASSWORD* ]] || [[ "$db_url_upper" == *PLACEHOLDER* ]] || [[ "$db_url_upper" == *REPLACE_ME* ]] || [[ "$db_url_upper" == *CHANGEME* ]]; then
+              echo "Error: DATABASE_URL secret is missing or placeholder. Configure DATABASE_URL for live PostGIS refreshes, or explicitly dispatch with dry_run=true." >&2
               exit 1
             fi
-            read -r -a state_args <<< "$STATES"
-            python scripts/refresh_postgis_tracts.py --states "${state_args[@]}"
-          else
-            python scripts/refresh_postgis_tracts.py --min-rows 70000
+            if [ -n "${STATES:-}" ]; then
+              states_pattern='^[0-9]{2}( [0-9]{2})*$'
+              if [[ "$STATES" == *$'\n'* || "$STATES" == *$'\r'* ]] || [[ ! "$STATES" =~ $states_pattern ]]; then
+                echo "Error: Invalid states input '$STATES'. Expected space-separated 2-digit state FIPS codes (e.g. '42' or '42 06')." >&2
+                exit 1
+              fi
+              read -r -a state_args <<< "$STATES"
+              python scripts/refresh_postgis_tracts.py --states "${state_args[@]}"
+            else
+              python scripts/refresh_postgis_tracts.py --min-rows 70000
+            fi
           fi
 
       - name: Run tract eligibility test suite

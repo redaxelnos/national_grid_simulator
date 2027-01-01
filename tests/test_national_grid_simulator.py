@@ -408,7 +408,7 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
 
     carto_resp = MagicMock(status_code=200, ok=True)
     with patch("scripts.refresh_data.requests.head", return_value=carto_resp):
-        rc = refresh_data.main()
+        rc = refresh_data.main(["--allow-partial"])
 
     assert rc == 0
     manifest = json.loads((tmp_path / "data_manifest.json").read_text(encoding="utf-8"))
@@ -446,7 +446,7 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
         patch("scripts.refresh_data.requests.get", return_value=eia_resp),
         patch("scripts.refresh_data.psycopg2.connect", return_value=fake_conn),
     ):
-        rc_live = refresh_data.main()
+        rc_live = refresh_data.main(["--allow-partial"])
 
     assert rc_live == 0
     manifest_live = json.loads((tmp_path / "data_manifest.json").read_text(encoding="utf-8"))
