@@ -1303,6 +1303,10 @@ def enrich_candidate_sites(
         return pd.DataFrame(), {}, metric_label, 0, tract_warnings
 
     enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
+    if "dist_miles_str" not in enriched.columns and "dist_miles" in enriched.columns:
+        enriched["dist_miles_str"] = enriched["dist_miles"].apply(format_distance)
+    if "trans_dist_miles_str" not in enriched.columns and "trans_dist_miles" in enriched.columns:
+        enriched["trans_dist_miles_str"] = enriched["trans_dist_miles"].apply(format_distance)
 
     if callable(normalize_tract_eligibility) and tract_table_available:
         enriched, tract_warnings = normalize_tract_eligibility(
