@@ -141,11 +141,14 @@ def clear_focus_state(session_state) -> None:
 
 
 def sync_focus_state_for_scope(session_state, scope_signature: str) -> bool:
-    """Reset local focus state whenever the active region or custom boundary changes."""
+    """Reset local focus and active selection state whenever the region or boundary changes."""
     previous_scope = session_state.get("active_scope_signature")
     changed = previous_scope is not None and previous_scope != scope_signature
     if changed:
         clear_focus_state(session_state)
+        session_state.pop("active_selected_site_record", None)
+        session_state.pop("active_selected_site_type", None)
+        session_state.pop("last_toasted_site_key", None)
     session_state["active_scope_signature"] = scope_signature
     return changed
 
@@ -161,8 +164,10 @@ def resolve_effective_render_mode(
     return render_mode
 
 
-def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any]:
+def build_deck_tooltip(effective_render_mode: str) -> dict[str, Any] | bool:
     """Build the PyDeck hover tooltip for the active render mode."""
+    if effective_render_mode == "HeatmapLayer (All Points)":
+        return False
     style = {
         "backgroundColor": "rgba(13, 17, 23, 0.96)",
         "color": "#f0f6fc",
@@ -582,9 +587,14 @@ def _append_pinned_sites_highlight_layer(
     lod_notes: dict[str, Any],
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
 ) -> None:
-    """Append a distinct high-contrast ring overlay for all pinned comparison finalists."""
+    """Append a pixel-clamped, translucent halo ring overlay for all pinned comparison finalists."""
     if not pinned_sites:
         return
+
+    base_rgba = list(get_basemap_palette(basemap_style)["pinned_ring_rgba"])
+    r_ch, g_ch, b_ch = int(base_rgba[0]), int(base_rgba[1]), int(base_rgba[2])
+    fill_rgba = [r_ch, g_ch, b_ch, 34]
+    line_rgba = [r_ch, g_ch, b_ch, 225]
 
     rows: list[dict[str, Any]] = []
     for idx, site in enumerate(pinned_sites, start=1):
@@ -603,6 +613,8 @@ def _append_pinned_sites_highlight_layer(
                 "source_lat": lat,
                 "site_title": str(site.get("site_title", f"Finalist #{idx}")),
                 "pin_order": idx,
+                "ring_fill_color": fill_rgba,
+                "ring_line_color": line_rgba,
             }
         )
 
@@ -610,27 +622,93 @@ def _append_pinned_sites_highlight_layer(
         return
 
     pinned_df = pd.DataFrame(rows)
-    pinned_ring_rgba = list(get_basemap_palette(basemap_style)["pinned_ring_rgba"])
     layers.append(
         pdk.Layer(
             "ScatterplotLayer",
             id="pinned_comparison_sites",
             data=pinned_df,
             get_position=["source_lon", "source_lat"],
-            filled=False,
+            filled=True,
             stroked=True,
-            get_line_color=pinned_ring_rgba,
-            get_line_width=3.5,
+            get_fill_color="ring_fill_color",
+            get_line_color="ring_line_color",
+            get_line_width=2.5,
             line_width_units="pixels",
-            radius_units="meters",
-            get_radius=450,
-            radius_min_pixels=11,
-            radius_max_pixels=22,
+            line_width_min_pixels=2,
+            line_width_max_pixels=3,
+            radius_units="pixels",
+            get_radius=14,
+            radius_min_pixels=10,
+            radius_max_pixels=18,
             pickable=False,
             auto_highlight=False,
         )
     )
     lod_notes["pinned_rendered"] = len(pinned_df)
+
+
+def _append_selected_site_beacon_layer(
+    layers: list[pdk.Layer],
+    selected_site: Mapping[str, Any] | None,
+    lod_notes: dict[str, Any],
+    basemap_style: str = DEFAULT_BASEMAP_STYLE,
+) -> None:
+    """Append a translucent selection beacon around the currently clicked/active site."""
+    if not selected_site:
+        return
+
+    raw_lat = selected_site.get("source_lat", selected_site.get("lat"))
+    raw_lon = selected_site.get("source_lon", selected_site.get("lon"))
+    if raw_lat is None or raw_lon is None:
+        pos = selected_site.get("position")
+        if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            raw_lon, raw_lat = pos[0], pos[1]
+    try:
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+    except (TypeError, ValueError):
+        return
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return
+
+    is_light = str(basemap_style).strip().lower() in {"positron", "voyager", "light", "road"}
+    fill_rgba = [0, 100, 120, 44] if is_light else [0, 229, 255, 44]
+    line_rgba = [0, 100, 120, 245] if is_light else [0, 229, 255, 245]
+
+    selected_df = pd.DataFrame(
+        [
+            {
+                "source_lon": lon,
+                "source_lat": lat,
+                "site_title": str(selected_site.get("site_title", "Selected Site")),
+                "beacon_fill_color": fill_rgba,
+                "beacon_line_color": line_rgba,
+            }
+        ]
+    )
+    layers.append(
+        pdk.Layer(
+            "ScatterplotLayer",
+            id="active_selected_site",
+            data=selected_df,
+            get_position=["source_lon", "source_lat"],
+            filled=True,
+            stroked=True,
+            get_fill_color="beacon_fill_color",
+            get_line_color="beacon_line_color",
+            get_line_width=3.0,
+            line_width_units="pixels",
+            line_width_min_pixels=2,
+            line_width_max_pixels=3,
+            radius_units="pixels",
+            get_radius=19,
+            radius_min_pixels=15,
+            radius_max_pixels=24,
+            pickable=False,
+            auto_highlight=False,
+        )
+    )
+    lod_notes["selected_rendered"] = 1
 
 
 def build_viewport_deck_layers(
@@ -652,6 +730,7 @@ def build_viewport_deck_layers(
     focus_point: tuple[float, float] | None = None,
     pinned_sites: Sequence[Mapping[str, Any]] | None = None,
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
+    selected_site: Mapping[str, Any] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
     layers: list[pdk.Layer] = []
     lod_notes: dict[str, Any] = {
@@ -661,6 +740,7 @@ def build_viewport_deck_layers(
         "arcs_rendered": 0,
         "arcs_sampled": 0,
         "pinned_rendered": 0,
+        "selected_rendered": 0,
         "bucketed": False,
         "arcs_guarded": False,
         "halos_guarded": False,
@@ -759,6 +839,9 @@ def build_viewport_deck_layers(
         _append_pinned_sites_highlight_layer(
             layers, pinned_sites, lod_notes, basemap_style=basemap_style
         )
+        _append_selected_site_beacon_layer(
+            layers, selected_site, lod_notes, basemap_style=basemap_style
+        )
         return layers, lod_notes
 
     # Point/Column views (bucketed LOD default or uncapped all points)
@@ -835,7 +918,7 @@ def build_viewport_deck_layers(
                     radius_min_pixels=4,
                     radius_max_pixels=9,
                     pickable=True,
-                    auto_highlight=False,
+                    auto_highlight=True,
                 )
             )
         else:
@@ -861,7 +944,7 @@ def build_viewport_deck_layers(
                     get_fill_color="pillar_color",
                     extruded=True,
                     pickable=True,
-                    auto_highlight=False,
+                    auto_highlight=True,
                 )
             )
 
@@ -900,6 +983,8 @@ def build_viewport_deck_layers(
                     get_line_color="color_halo",
                     get_line_width=1.5,
                     line_width_units="pixels",
+                    line_width_min_pixels=1,
+                    line_width_max_pixels=2,
                     radius_units="meters",
                     get_radius=350,
                     radius_min_pixels=5,
@@ -923,20 +1008,32 @@ def build_viewport_deck_layers(
                 radius_min_pixels=5,
                 radius_max_pixels=10,
                 pickable=True,
-                auto_highlight=False,
+                auto_highlight=True,
             )
         )
 
     _append_pinned_sites_highlight_layer(
         layers, pinned_sites, lod_notes, basemap_style=basemap_style
     )
+    _append_selected_site_beacon_layer(
+        layers, selected_site, lod_notes, basemap_style=basemap_style
+    )
     return layers, lod_notes
 
 
 def parse_map_selection(map_selection: Any) -> tuple[dict[str, Any] | None, str | None]:
-    if not map_selection or not getattr(map_selection, "selection", None):
+    if not map_selection:
         return None, None
-    sel_objects = map_selection.selection.get("objects", {})
+    selection_obj = (
+        map_selection.get("selection")
+        if isinstance(map_selection, Mapping)
+        else getattr(map_selection, "selection", None)
+    )
+    if not isinstance(selection_obj, Mapping):
+        return None, None
+    sel_objects = selection_obj.get("objects", {})
+    if not isinstance(sel_objects, Mapping):
+        return None, None
     if sel_objects.get("candidate_sites"):
         return sel_objects["candidate_sites"][0], "candidate"
     if sel_objects.get("charger_core"):

@@ -26,6 +26,7 @@ from grid_domain import (
     render_comparison_brief_html,
     render_site_dossier,
 )
+from grid_domain.payback import compute_site_financial_summary
 from shortlist_utils import (
     COMPARISON_BASKET_STATE_KEY,
     COMPARISON_WARNING_STATE_KEY,
@@ -408,26 +409,117 @@ def _format_metric_number(value: Any, decimals: int = 1, suffix: str = "") -> st
     return f"{num:.{decimals}f}{suffix}"
 
 
+def _fmt_currency_compact(value: Any) -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if not math.isfinite(num):
+        return "N/A"
+    return f"-${abs(round(num)):,}" if num < 0 else f"${round(num):,}"
+
+
+def _format_rank_badge(raw_rank: Any, fallback_rank: int) -> str:
+    try:
+        if raw_rank is not None and pd.notna(raw_rank):
+            return f"#{int(raw_rank)}"
+    except (TypeError, ValueError):
+        pass
+    return f"#{fallback_rank}"
+
+
+def _compute_financial_best_flags(
+    sites: list[dict[str, Any]],
+    fin_list: list[dict[str, Any]],
+) -> tuple[dict[str, set[str]], float | None, float | None]:
+    """Identify best-performing site_keys across financial columns plus leader benchmarks."""
+    fin_best: dict[str, set[str]] = {
+        "net_capex": set(),
+        "annual_noi": set(),
+        "simple_payback_years": set(),
+        "five_year_roi_pct": set(),
+    }
+    top_suitability: float | None = None
+    min_net_capex: float | None = None
+
+    suit_vals = [
+        _safe_float(s.get("suitability_score"), math.nan)
+        for s in sites
+    ]
+    finite_suit = [v for v in suit_vals if math.isfinite(v)]
+    if finite_suit:
+        top_suitability = max(finite_suit)
+
+    net_pairs: list[tuple[str, float]] = []
+    noi_pairs: list[tuple[str, float]] = []
+    pb_pairs: list[tuple[str, float]] = []
+    roi_pairs: list[tuple[str, float]] = []
+
+    for site, fin in zip(sites, fin_list, strict=True):
+        key = make_site_key(site)
+        net_val = _safe_float(fin.get("net_capex"), math.nan)
+        if math.isfinite(net_val):
+            net_pairs.append((key, net_val))
+        noi_val = _safe_float(fin.get("annual_noi"), math.nan)
+        if math.isfinite(noi_val):
+            noi_pairs.append((key, noi_val))
+        raw_pb = fin.get("simple_payback_years")
+        if fin.get("is_viable", True) and raw_pb is not None:
+            pb_val = _safe_float(raw_pb, math.nan)
+            if math.isfinite(pb_val):
+                pb_pairs.append((key, pb_val))
+        raw_roi = fin.get("five_year_roi_pct")
+        if raw_roi is not None:
+            roi_val = _safe_float(raw_roi, math.nan)
+            if math.isfinite(roi_val):
+                roi_pairs.append((key, roi_val))
+
+    if net_pairs:
+        min_net_capex = min(v for _, v in net_pairs)
+    if len(sites) >= 2:
+        if net_pairs and min_net_capex is not None:
+            fin_best["net_capex"] = {
+                k for k, v in net_pairs if math.isclose(v, min_net_capex, rel_tol=1e-9, abs_tol=1e-2)
+            }
+        if noi_pairs:
+            max_noi = max(v for _, v in noi_pairs)
+            fin_best["annual_noi"] = {
+                k for k, v in noi_pairs if math.isclose(v, max_noi, rel_tol=1e-9, abs_tol=1e-2)
+            }
+        if pb_pairs:
+            min_pb = min(v for _, v in pb_pairs)
+            fin_best["simple_payback_years"] = {
+                k for k, v in pb_pairs if math.isclose(v, min_pb, rel_tol=1e-9, abs_tol=1e-3)
+            }
+        if roi_pairs:
+            max_roi = max(v for _, v in roi_pairs)
+            fin_best["five_year_roi_pct"] = {
+                k for k, v in roi_pairs if math.isclose(v, max_roi, rel_tol=1e-9, abs_tol=1e-2)
+            }
+
+    return fin_best, top_suitability, min_net_capex
+
+
 def _build_comparison_card_html(
     site: Mapping[str, Any],
     best_flags: Mapping[str, set[str]],
     fallback_rank: int,
+    *,
+    financials: Mapping[str, Any] | None = None,
+    fin_best_flags: Mapping[str, set[str]] | None = None,
+    top_suitability: float | None = None,
+    min_net_capex: float | None = None,
 ) -> str:
-    """Build accessible WCAG 2.2 AA HTML for a single pinned finalist comparison card."""
+    """Build accessible WCAG 2.2 AA HTML for a data-rich pinned finalist comparison card."""
     site_key = make_site_key(site)
-    raw_rank = site.get("rank")
-    try:
-        rank_label = (
-            f"#{int(raw_rank)}"
-            if raw_rank is not None and pd.notna(raw_rank)
-            else f"#{fallback_rank}"
-        )
-    except (TypeError, ValueError):
-        rank_label = f"#{fallback_rank}"
+    rank_label = _format_rank_badge(site.get("rank"), fallback_rank)
 
     site_title = html.escape(str(site.get("site_title", "Unknown Site")))
     status_text = html.escape(str(site.get("status", "N/A")))
     j40_text = html.escape(str(site.get("j40_status", "No")))
+    sec_30c_text = html.escape(normalize_text_field(site.get("section_30c_status"), "Unverified"))
+    iso_code = html.escape(normalize_text_field(site.get("site_iso_code"), "N/A"))
+    load_disp = html.escape(normalize_text_field(site.get("site_load_display"), "Baseline"))
     nearest_hub = html.escape(normalize_text_field(site.get("nearest_charger"), "Unknown Charger"))
     coords_text = html.escape(
         format_coordinates(
@@ -437,6 +529,13 @@ def _build_comparison_card_html(
     )
 
     suitability_str = _format_metric_number(site.get("suitability_score"), decimals=1)
+    if top_suitability is not None and suitability_str != "N/A":
+        s_num = _safe_float(site.get("suitability_score"), math.nan)
+        if math.isfinite(s_num):
+            s_diff = s_num - top_suitability
+            if abs(s_diff) >= 0.05:
+                suitability_str = f"{suitability_str} ({s_diff:+.1f})"
+
     dist_str = _format_metric_number(site.get("dist_miles"), decimals=2, suffix=" mi")
     trans_str = _format_metric_number(site.get("trans_dist_miles"), decimals=2, suffix=" mi")
     stress_str = _format_metric_number(site.get("real_grid_stress"), decimals=1)
@@ -451,10 +550,51 @@ def _build_comparison_card_html(
         ("EV Desert / Nearest DCFC", dist_str, site_key in best_flags.get("dist_miles", set())),
         ("Transmission Gap", trans_str, site_key in best_flags.get("trans_dist_miles", set())),
         ("Grid Stress Index", stress_str, site_key in best_flags.get("real_grid_stress", set())),
+        ("Balancing Auth. / Load", f"{iso_code} · {load_disp}", False),
         ("Justice40 DAC", j40_text, site_key in best_flags.get("is_j40_dac", set())),
-        ("Nearest DCFC Hub", nearest_hub, False),
-        ("Coordinates", coords_text, False),
+        ("IRS Section 30C", sec_30c_text, False),
     ]
+
+    if financials is not None:
+        fb = fin_best_flags or {}
+        net_val = _safe_float(financials.get("net_capex"), math.nan)
+        net_str = _fmt_currency_compact(net_val)
+        if min_net_capex is not None and math.isfinite(net_val):
+            n_diff = net_val - min_net_capex
+            if abs(n_diff) >= 1.0:
+                net_str = f"{net_str} (+${round(n_diff):,})"
+        mr_mult = _safe_float(financials.get("make_ready_multiplier"), 1.0)
+        raw_pb = financials.get("simple_payback_years")
+        pb_str = (
+            f"{float(raw_pb):.2f} yrs"
+            if financials.get("is_viable", True)
+            and raw_pb is not None
+            and math.isfinite(_safe_float(raw_pb, math.nan))
+            else "Not viable"
+        )
+        raw_roi = financials.get("five_year_roi_pct")
+        roi_str = (
+            f"{float(raw_roi):+.1f}%"
+            if raw_roi is not None and math.isfinite(_safe_float(raw_roi, math.nan))
+            else "N/A"
+        )
+        rows.extend(
+            [
+                ("Gross CAPEX (MR Mult.)", f"{_fmt_currency_compact(financials.get('gross_capex'))} ({mr_mult:.2f}x)", False),
+                ("Section 30C Credit", _fmt_currency_compact(financials.get("section_30c_credit")), False),
+                ("Net CAPEX", net_str, site_key in fb.get("net_capex", set())),
+                ("Annual NOI", f"{_fmt_currency_compact(financials.get('annual_noi'))}/yr", site_key in fb.get("annual_noi", set())),
+                ("Simple Payback", pb_str, site_key in fb.get("simple_payback_years", set())),
+                ("5-Year ROI", roi_str, site_key in fb.get("five_year_roi_pct", set())),
+            ]
+        )
+
+    rows.extend(
+        [
+            ("Nearest DCFC Hub", nearest_hub, False),
+            ("Coordinates", coords_text, False),
+        ]
+    )
 
     row_html_parts: list[str] = []
     for label, value, is_best in rows:
@@ -495,17 +635,217 @@ def _parse_finite_coordinates(raw_lat: Any, raw_lon: Any) -> tuple[float, float]
     return (lat, lon)
 
 
+def _build_comparative_analysis_dataframes(
+    basket: list[dict[str, Any]],
+    fin_list: list[dict[str, Any]],
+    top_suitability: float | None,
+    min_net_capex: float | None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build dense Financial and Grid/Policy comparative DataFrames with a Portfolio summary row."""
+    fin_rows: list[dict[str, Any]] = []
+    grid_rows: list[dict[str, Any]] = []
+
+    tot_hw = tot_civ = tot_mr = tot_gross = tot_cred = tot_net = 0.0
+    tot_kwh = tot_rev = tot_opex = tot_noi = 0.0
+    suit_acc: list[float] = []
+    dist_acc: list[float] = []
+    trans_acc: list[float] = []
+    stress_acc: list[float] = []
+    mr_mult_acc: list[float] = []
+    util_acc: list[float] = []
+    j40_cnt = 0
+
+    for idx, (site, fin) in enumerate(zip(basket, fin_list, strict=True), start=1):
+        title = normalize_text_field(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
+        rank_lbl = _format_rank_badge(site.get("rank"), idx)
+
+        hw = _safe_float(fin.get("hardware_cost"), 0.0)
+        civ = _safe_float(fin.get("civil_cost"), 0.0)
+        mr = _safe_float(fin.get("make_ready_cost"), 0.0)
+        mr_mult = _safe_float(fin.get("make_ready_multiplier"), 1.0)
+        gross = _safe_float(fin.get("gross_capex"), 0.0)
+        cred = _safe_float(fin.get("section_30c_credit"), 0.0)
+        net = _safe_float(fin.get("net_capex"), 0.0)
+        kwh = _safe_float(fin.get("annual_kwh"), 0.0)
+        rev = _safe_float(fin.get("annual_revenue"), 0.0)
+        opex = _safe_float(fin.get("annual_operating_cost"), 0.0)
+        noi = _safe_float(fin.get("annual_noi"), 0.0)
+        util = _safe_float(fin.get("utilization_pct"), 15.0)
+        retail = _safe_float(fin.get("retail_price_kwh"), 0.45)
+        utility = _safe_float(fin.get("utility_cost_kwh"), 0.15)
+        profit_5y = _safe_float(fin.get("five_year_net_profit"), (5.0 * noi) - net)
+
+        raw_pb = fin.get("simple_payback_years")
+        pb_str = (
+            f"{float(raw_pb):.2f} yrs"
+            if fin.get("is_viable", True) and raw_pb is not None and math.isfinite(_safe_float(raw_pb, math.nan))
+            else "Not viable"
+        )
+        raw_roi = fin.get("five_year_roi_pct")
+        roi_str = (
+            f"{float(raw_roi):+.1f}%"
+            if raw_roi is not None and math.isfinite(_safe_float(raw_roi, math.nan))
+            else "N/A"
+        )
+        net_delta_str = (
+            "Lowest"
+            if (min_net_capex is not None and abs(net - min_net_capex) < 1.0)
+            else (f"+${round(net - min_net_capex):,}" if min_net_capex is not None else "—")
+        )
+
+        tot_hw += hw
+        tot_civ += civ
+        tot_mr += mr
+        tot_gross += gross
+        tot_cred += cred
+        tot_net += net
+        tot_kwh += kwh
+        tot_rev += rev
+        tot_opex += opex
+        tot_noi += noi
+        mr_mult_acc.append(mr_mult)
+        util_acc.append(util)
+
+        fin_rows.append(
+            {
+                "Rank": rank_lbl,
+                "Site Name": title,
+                "Config": f"{int(fin.get('ports', 4))}x{int(fin.get('power_kw', 150))}kW",
+                "Hardware ($)": _fmt_currency_compact(hw),
+                "Civil ($)": _fmt_currency_compact(civ),
+                "Make-Ready ($)": _fmt_currency_compact(mr),
+                "Gross CAPEX": _fmt_currency_compact(gross),
+                "30C Credit": _fmt_currency_compact(cred),
+                "Net CAPEX": _fmt_currency_compact(net),
+                "Δ vs Lowest CAPEX": net_delta_str,
+                "Util. %": f"{util:.1f}%",
+                "Tariff (Ret/Util)": f"${retail:.2f}/${utility:.2f}",
+                "Annual kWh": f"{round(kwh):,}",
+                "Annual Rev.": _fmt_currency_compact(rev),
+                "Annual OpEx": _fmt_currency_compact(opex),
+                "Annual NOI": _fmt_currency_compact(noi),
+                "Simple Payback": pb_str,
+                "5-Yr Net Profit": _fmt_currency_compact(profit_5y),
+                "5-Yr ROI": roi_str,
+            }
+        )
+
+        suit_num = _safe_float(site.get("suitability_score"), math.nan)
+        dist_num = _safe_float(site.get("dist_miles"), math.nan)
+        trans_num = _safe_float(site.get("trans_dist_miles"), math.nan)
+        stress_num = _safe_float(site.get("real_grid_stress"), math.nan)
+        if math.isfinite(suit_num):
+            suit_acc.append(suit_num)
+        if math.isfinite(dist_num):
+            dist_acc.append(dist_num)
+        if math.isfinite(trans_num):
+            trans_acc.append(trans_num)
+        if math.isfinite(stress_num):
+            stress_acc.append(stress_num)
+        if bool(site.get("is_j40_dac")):
+            j40_cnt += 1
+
+        suit_delta = (
+            "Leader"
+            if (top_suitability is not None and math.isfinite(suit_num) and abs(suit_num - top_suitability) < 0.05)
+            else (
+                f"{suit_num - top_suitability:+.1f}"
+                if (top_suitability is not None and math.isfinite(suit_num))
+                else "—"
+            )
+        )
+
+        grid_rows.append(
+            {
+                "Rank": rank_lbl,
+                "Site Name": title,
+                "Suitability": f"{suit_num:.1f}" if math.isfinite(suit_num) else "N/A",
+                "Δ vs Leader": suit_delta,
+                "Classification": normalize_text_field(site.get("status"), "N/A"),
+                "EV Desert (mi)": f"{dist_num:.2f}" if math.isfinite(dist_num) else "N/A",
+                "Nearest Active DCFC": normalize_text_field(site.get("nearest_charger"), "Unknown"),
+                "Trans. Gap (mi)": f"{trans_num:.2f}" if math.isfinite(trans_num) else "N/A",
+                "Grid Stress": f"{stress_num:.1f}" if math.isfinite(stress_num) else "N/A",
+                "MR Mult.": f"{mr_mult:.2f}x",
+                "ISO": normalize_text_field(site.get("site_iso_code") or fin.get("iso_code"), "N/A"),
+                "Regional Load": normalize_text_field(site.get("site_load_display"), "Baseline"),
+                "Justice40 DAC": normalize_text_field(site.get("j40_status"), "No"),
+                "IRS 30C": normalize_text_field(site.get("section_30c_status"), "Unverified"),
+                "Tract GEOID": normalize_text_field(site.get("tract_geoid"), "Unverified"),
+                "Coordinates": format_coordinates(
+                    site.get("source_lat", site.get("lat")),
+                    site.get("source_lon", site.get("lon")),
+                ),
+            }
+        )
+
+    if len(basket) >= 2:
+        port_5y_profit = (5.0 * tot_noi) - tot_net
+        port_pb = f"{(tot_net / tot_noi):.2f} yrs" if tot_noi > 0 and tot_net >= 0 else "Not viable"
+        port_roi = f"{((port_5y_profit / tot_net) * 100.0):+.1f}%" if tot_net > 0 else "N/A"
+        fin_rows.append(
+            {
+                "Rank": "SUM",
+                "Site Name": f"Portfolio Total / Blended ({len(basket)} sites)",
+                "Config": "Blended",
+                "Hardware ($)": _fmt_currency_compact(tot_hw),
+                "Civil ($)": _fmt_currency_compact(tot_civ),
+                "Make-Ready ($)": _fmt_currency_compact(tot_mr),
+                "Gross CAPEX": _fmt_currency_compact(tot_gross),
+                "30C Credit": _fmt_currency_compact(tot_cred),
+                "Net CAPEX": _fmt_currency_compact(tot_net),
+                "Δ vs Lowest CAPEX": "—",
+                "Util. %": f"{(sum(util_acc) / len(util_acc)):.1f}% avg" if util_acc else "—",
+                "Tariff (Ret/Util)": "—",
+                "Annual kWh": f"{round(tot_kwh):,}",
+                "Annual Rev.": _fmt_currency_compact(tot_rev),
+                "Annual OpEx": _fmt_currency_compact(tot_opex),
+                "Annual NOI": _fmt_currency_compact(tot_noi),
+                "Simple Payback": port_pb,
+                "5-Yr Net Profit": _fmt_currency_compact(port_5y_profit),
+                "5-Yr ROI": port_roi,
+            }
+        )
+        grid_rows.append(
+            {
+                "Rank": "AVG",
+                "Site Name": f"Portfolio Average ({len(basket)} sites)",
+                "Suitability": f"{(sum(suit_acc) / len(suit_acc)):.1f}" if suit_acc else "N/A",
+                "Δ vs Leader": "—",
+                "Classification": "—",
+                "EV Desert (mi)": f"{(sum(dist_acc) / len(dist_acc)):.2f}" if dist_acc else "N/A",
+                "Nearest Active DCFC": "—",
+                "Trans. Gap (mi)": f"{(sum(trans_acc) / len(trans_acc)):.2f}" if trans_acc else "N/A",
+                "Grid Stress": f"{(sum(stress_acc) / len(stress_acc)):.1f}" if stress_acc else "N/A",
+                "MR Mult.": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}x" if mr_mult_acc else "1.00x",
+                "ISO": "—",
+                "Regional Load": "—",
+                "Justice40 DAC": f"{j40_cnt}/{len(basket)} DAC",
+                "IRS 30C": "—",
+                "Tract GEOID": "—",
+                "Coordinates": "—",
+            }
+        )
+
+    return pd.DataFrame(fin_rows), pd.DataFrame(grid_rows)
+
+
 def _render_comparison_panel(
     basket: list[dict[str, Any]],
     primary_iso_code: str,
     render_mode: str = "Bucketed LOD Columns (Fastest)",
 ) -> None:
-    """Render the Side-by-Side Site Comparison matrix and curated export toolbar."""
+    """Render the data-heavy Side-by-Side Site Comparison matrix and executive export toolbar."""
     st.markdown("---")
     count = len(basket)
     basket_df = basket_to_dataframe(basket)
     best_flags = compute_comparison_best_flags(basket)
     active_assumptions = st.session_state.get(ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY)
+    fin_list = (
+        [compute_site_financial_summary(site, assumptions=active_assumptions) for site in basket]
+        if basket
+        else []
+    )
 
     def _build_cmp_csv_payload() -> bytes:
         if basket_df.empty:
@@ -524,6 +864,7 @@ def _render_comparison_panel(
             return b""
         return render_comparison_brief_html(
             basket,
+            financials_list=fin_list,
             assumptions=active_assumptions,
             primary_iso_code=primary_iso_code,
             best_flags=best_flags,
@@ -565,7 +906,7 @@ def _render_comparison_panel(
         )
     with html_col:
         st.download_button(
-            "📄 Export Comparison Brief (HTML)",
+            "📄 Export Executive Brief (HTML)",
             data=_build_cmp_html_brief_payload,
             file_name=f"site_comparison_brief_{primary_iso_code.lower()}.html",
             mime="text/html",
@@ -573,7 +914,7 @@ def _render_comparison_panel(
             disabled=count == 0,
             width="stretch",
             key="comparison_download_html_brief",
-            help="Download a print-ready HTML financial comparison brief for pinned finalists.",
+            help="Download a print-ready executive investment committee HTML brief with SVG charts and full pro-forma tables.",
         )
     with clear_col:
         if st.button(
@@ -597,22 +938,65 @@ def _render_comparison_panel(
     if count == 0:
         st.info(
             "Pin 2 to 5 candidate sites using **Pin Selected Rows** above or **Pin to Compare** "
-            "in the Site Due Diligence Dossier to compare finalists side by side and export curated packets."
+            "in the Site Due Diligence Dossier to compare finalists side by side and export executive packets."
         )
         return
 
+    fin_best_flags, top_suitability, min_net_capex = _compute_financial_best_flags(basket, fin_list)
+
+    # Portfolio Rollup KPI Strip
+    tot_gross = sum(_safe_float(f.get("gross_capex"), 0.0) for f in fin_list)
+    tot_credit = sum(_safe_float(f.get("section_30c_credit"), 0.0) for f in fin_list)
+    tot_net = sum(_safe_float(f.get("net_capex"), 0.0) for f in fin_list)
+    tot_noi = sum(_safe_float(f.get("annual_noi"), 0.0) for f in fin_list)
+    port_5y_profit = (5.0 * tot_noi) - tot_net
+    port_pb = f"{(tot_net / tot_noi):.2f} yrs" if tot_noi > 0 and tot_net >= 0 else "Not viable"
+    port_roi = f"{((port_5y_profit / tot_net) * 100.0):+.1f}% 5-Yr ROI" if tot_net > 0 else "N/A"
+    lead_site = max(
+        basket,
+        key=lambda s: _safe_float(s.get("suitability_score"), -1.0),
+    )
+    lead_name = normalize_text_field(lead_site.get("site_title") or lead_site.get("site_name"), "Finalist #1")
+    lead_score = _format_metric_number(lead_site.get("suitability_score"), decimals=1)
+
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    kpi1.metric(
+        "Portfolio Net CAPEX",
+        _fmt_currency_compact(tot_net),
+        delta=f"Gross {_fmt_currency_compact(tot_gross)} · 30C -{_fmt_currency_compact(tot_credit)}",
+        delta_color="off",
+    )
+    kpi2.metric(
+        "Combined Annual NOI",
+        f"{_fmt_currency_compact(tot_noi)}/yr",
+        delta=f"5-Yr Profit {_fmt_currency_compact(port_5y_profit)}",
+        delta_color="off",
+    )
+    kpi3.metric(
+        "Blended Payback",
+        port_pb,
+        delta=port_roi,
+        delta_color="off",
+    )
+    kpi4.metric(
+        "Lead Finalist",
+        f"Score {lead_score}",
+        delta=lead_name[:32],
+        delta_color="off",
+    )
+
     if count == 1:
         st.caption(
-            "1 finalist pinned - pin at least 1 more site (2-5 finalists) to highlight best-in-row metrics side by side."
+            "1 finalist pinned — pin at least 1 more site (2–5 finalists) to unlock side-by-side winner highlights and leader deltas."
         )
     else:
         st.caption(
             "Best-performing value in each metric row is highlighted in emerald with ★ "
-            "(highest Suitability Score & EV Desert distance, lowest Transmission Gap & Grid Stress, Justice40 DAC eligible)."
+            "(highest Suitability, EV Desert gap, Annual NOI & 5-Yr ROI; lowest Transmission Gap, Grid Stress, Net CAPEX & Payback)."
         )
 
     card_cols = st.columns(count)
-    for idx, (col, site) in enumerate(zip(card_cols, basket, strict=True)):
+    for idx, (col, site, fin) in enumerate(zip(card_cols, basket, fin_list, strict=True)):
         site_key = make_site_key(site)
         site_label = normalize_text_field(
             site.get("site_title") or site.get("site_name"),
@@ -622,7 +1006,15 @@ def _render_comparison_panel(
         s_lon = site.get("source_lon", site.get("lon"))
         with col:
             st.markdown(
-                _build_comparison_card_html(site, best_flags, fallback_rank=idx + 1),
+                _build_comparison_card_html(
+                    site,
+                    best_flags,
+                    fallback_rank=idx + 1,
+                    financials=fin,
+                    fin_best_flags=fin_best_flags,
+                    top_suitability=top_suitability,
+                    min_net_capex=min_net_capex,
+                ),
                 unsafe_allow_html=True,
             )
             if count >= 4:
@@ -640,7 +1032,21 @@ def _render_comparison_panel(
                     coords = _parse_finite_coordinates(s_lat, s_lon)
                     if coords is not None:
                         lat, lon = coords
+                        site_title = normalize_text_field(
+                            site.get("site_title") or site.get("site_name"),
+                            f"Candidate Site #{idx + 1}",
+                        )
                         st.session_state["lod_focus_point"] = (lat, lon)
+                        st.session_state["active_selected_site_record"] = {
+                            "site_title": site_title,
+                            "source_lat": lat,
+                            "source_lon": lon,
+                        }
+                        st.session_state["active_selected_site_type"] = "candidate"
+                        candidate_sid = f"candidate:{site_title}:{lat:.5f}:{lon:.5f}"
+                        st.session_state["national_site_selected_id"] = candidate_sid
+                        st.session_state["nat_keyboard_site_selector"] = candidate_sid
+                        st.session_state["national_site_source"] = "selector"
                         if render_mode == "HexagonLayer (All Points)":
                             st.session_state["lod_focus_render_mode"] = (
                                 "Bucketed LOD Columns (Fastest)"
@@ -670,6 +1076,26 @@ def _render_comparison_panel(
                         f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
                     )
                     st.rerun()
+
+    # Data-Heavy Comparative Decision Matrices (Financial Stack + Grid/Policy Telemetry)
+    fin_matrix_df, grid_matrix_df = _build_comparative_analysis_dataframes(
+        basket, fin_list, top_suitability=top_suitability, min_net_capex=min_net_capex
+    )
+    tabs_fn = getattr(st, "tabs", None)
+    if callable(tabs_fn):
+        fin_tab, grid_tab = tabs_fn(
+            [
+                "💵 Full CAPEX & 5-Year Pro-Forma Matrix",
+                "⚡ Spatial, Grid Telemetry & Policy Matrix",
+            ]
+        )
+        with fin_tab:
+            st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
+        with grid_tab:
+            st.dataframe(grid_matrix_df, width="stretch", hide_index=True)
+    else:
+        st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
+        st.dataframe(grid_matrix_df, width="stretch", hide_index=True)
 
 
 def render_dossier_section(

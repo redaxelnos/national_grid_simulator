@@ -474,6 +474,9 @@ def test_comparison_panel_renders_unique_site_buttons_and_queues_announcements()
             button_labels.append(label)
             return label == "Remove Alpha Station"
 
+        def metric(self, *args, **kwargs):
+            return None
+
     def _fake_button(label, **kwargs):
         button_labels.append(label)
         return label == "Remove Alpha Station"
@@ -483,6 +486,7 @@ def test_comparison_panel_renders_unique_site_buttons_and_queues_announcements()
     fake_st.columns.side_effect = lambda spec, **kw: [
         _FakeCol() for _ in range(spec if isinstance(spec, int) else len(spec))
     ]
+    fake_st.tabs.side_effect = lambda labels, **kw: [_FakeCol() for _ in labels]
     fake_st.button.side_effect = _fake_button
 
     basket = [

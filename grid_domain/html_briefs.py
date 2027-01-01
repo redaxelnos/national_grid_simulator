@@ -1,15 +1,16 @@
-"""Self-contained, print-ready HTML financial brief generators using Jinja2 autoescaping.
+"""Self-contained, print-ready executive HTML financial brief generators using Jinja2 autoescaping.
 
-Produces offline-renderable Site Due Diligence Briefs and Multi-Site Comparison Briefs
-with inline CSS, print pagination rules, spatial telemetry, grid stress warnings,
-CAPEX/payback financial tables, and explicit heuristic disclaimers.
+Produces offline-renderable Site Due Diligence Briefs and Executive Multi-Site Comparison
+Briefs with institutional boardroom styling, inline vector SVG charts, print pagination rules,
+spatial telemetry, grid stress warnings, full CAPEX/5-year pro-forma financial matrices,
+portfolio rollups, and explicit heuristic disclaimers.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from jinja2 import BaseLoader, Environment, select_autoescape
@@ -31,129 +32,234 @@ _JINJA_ENV = Environment(
 
 _COMMON_CSS = """
 @page {
-  size: letter;
-  margin: 0.55in;
+  size: letter portrait;
+  margin: 0.48in;
 }
 * {
   box-sizing: border-box;
 }
 body {
   margin: 0;
-  padding: 24px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  color: #111827;
-  background: #f8fafc;
+  padding: 28px 20px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: #0f172a;
+  background: #eef2f6;
   line-height: 1.45;
-  font-size: 13px;
+  font-size: 12.5px;
+  -webkit-font-smoothing: antialiased;
 }
 .report-shell {
-  max-width: 960px;
+  max-width: 1120px;
   margin: 0 auto;
   background: #ffffff;
-  border: 1px solid #d1d5db;
+  border: 1px solid #cbd5e1;
   border-radius: 10px;
-  padding: 28px 32px;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
 }
-.report-header {
+.exec-banner {
+  background: linear-gradient(135deg, #0b132b 0%, #162447 58%, #1b3a57 100%);
+  color: #f8fafc;
+  padding: 26px 32px 22px 32px;
+  border-bottom: 4px solid #0d9488;
+}
+.exec-banner-top {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 16px;
-  border-bottom: 2px solid #0f172a;
-  padding-bottom: 14px;
-  margin-bottom: 18px;
+  gap: 20px;
 }
 .eyebrow {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: #0369a1;
-  margin: 0 0 4px 0;
+  color: #5eead4;
+  margin: 0 0 6px 0;
 }
-h1 {
+.exec-banner h1 {
   margin: 0;
-  font-size: 22px;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   line-height: 1.2;
-  color: #0f172a;
+  color: #ffffff;
 }
-h2 {
-  margin: 20px 0 8px 0;
-  font-size: 15px;
-  color: #0f172a;
-  border-bottom: 1px solid #e2e8f0;
-  padding-bottom: 4px;
-  break-after: avoid;
-  page-break-after: avoid;
+.exec-subtitle {
+  margin: 6px 0 0 0;
+  font-size: 12.5px;
+  color: #cbd5e1;
 }
 .meta-right {
   text-align: right;
-  font-size: 12px;
-  color: #475569;
+  font-size: 11.5px;
+  color: #cbd5e1;
   white-space: nowrap;
+  line-height: 1.65;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 8px;
+  padding: 9px 13px;
+}
+.meta-right strong {
+  color: #ffffff;
 }
 .badge-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 7px;
+  margin-top: 12px;
 }
 .badge {
   display: inline-block;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  border: 1px solid #cbd5e1;
-  background: #f1f5f9;
-  color: #0f172a;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
 }
 .badge-emerald {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(110, 231, 183, 0.55);
+  color: #a7f3d0;
+}
+.badge-amber {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(252, 211, 77, 0.55);
+  color: #fde68a;
+}
+.badge-rose {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(253, 164, 175, 0.55);
+  color: #fecdd3;
+}
+.badge-light {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #1e293b;
+}
+.badge-light-emerald {
   background: #ecfdf5;
   border-color: #6ee7b7;
   color: #065f46;
 }
-.badge-amber {
+.badge-light-amber {
   background: #fffbeb;
   border-color: #fcd34d;
   color: #92400e;
 }
-.badge-rose {
+.badge-light-rose {
   background: #fff1f2;
   border-color: #fda4af;
   color: #9f1239;
 }
+.report-body {
+  padding: 24px 32px 28px 32px;
+}
+h2 {
+  margin: 22px 0 10px 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #0f172a;
+  border-bottom: 2px solid #e2e8f0;
+  padding-bottom: 5px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+.section-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #64748b;
+}
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 11px;
+  margin: 0 0 18px 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.kpi-grid-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
-  margin: 14px 0 18px 0;
+  margin: 0 0 18px 0;
   break-inside: avoid;
   page-break-inside: avoid;
 }
 .kpi-card {
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  padding: 10px 12px;
+  border: 1px solid #dbe2ea;
+  border-top: 3px solid #0f172a;
+  border-radius: 7px;
+  padding: 11px 13px;
   background: #f8fafc;
 }
+.kpi-card-accent {
+  border-top-color: #0d9488;
+  background: #f0fdfa;
+}
 .kpi-label {
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 700;
   color: #475569;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
 }
 .kpi-value {
   font-size: 18px;
   font-weight: 700;
   color: #0f172a;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-sub {
+  font-size: 10.5px;
+  color: #64748b;
   margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.exec-summary-box {
+  border: 1px solid #99f6e4;
+  border-left: 5px solid #0d9488;
+  background: linear-gradient(90deg, #f0fdfa 0%, #ffffff 100%);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin: 0 0 16px 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.exec-summary-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #0f766e;
+  margin: 0 0 5px 0;
+}
+.exec-summary-headline {
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0 0 6px 0;
+}
+.exec-summary-copy {
+  margin: 0;
+  color: #334155;
+  font-size: 12.5px;
 }
 .callout {
-  border-radius: 8px;
+  border-radius: 7px;
   padding: 10px 14px;
-  margin: 12px 0;
+  margin: 10px 0 14px 0;
+  border: 1px solid #bae6fd;
   border-left: 4px solid #0284c7;
   background: #f0f9ff;
   color: #0c4a6e;
@@ -161,30 +267,80 @@ h2 {
   page-break-inside: avoid;
 }
 .callout-critical {
+  border-color: #fecdd3;
   border-left-color: #be123c;
   background: #fff1f2;
   color: #881337;
 }
 .callout-moderate {
+  border-color: #fde68a;
   border-left-color: #d97706;
   background: #fffbeb;
   color: #78350f;
 }
 .callout-prime {
+  border-color: #a7f3d0;
   border-left-color: #059669;
   background: #ecfdf5;
   color: #064e3b;
 }
 .section-card {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
+}
+.avoid-break {
   break-inside: avoid;
   page-break-inside: avoid;
+}
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 10px 0 16px 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.chart-card {
+  border: 1px solid #dbe2ea;
+  border-radius: 8px;
+  padding: 13px 15px;
+  background: #ffffff;
+}
+.chart-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0 0 2px 0;
+}
+.chart-subtitle {
+  font-size: 10.5px;
+  color: #64748b;
+  margin: 0 0 10px 0;
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 10.5px;
+  color: #475569;
+  margin-bottom: 8px;
+}
+.chart-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
 }
 table {
   width: 100%;
   border-collapse: collapse;
-  margin: 8px 0 12px 0;
-  font-size: 12.5px;
+  margin: 6px 0 10px 0;
+  font-size: 11.6px;
 }
 thead {
   display: table-header-group;
@@ -194,27 +350,47 @@ tr {
   page-break-inside: avoid;
 }
 th, td {
-  border: 1px solid #e2e8f0;
-  padding: 7px 10px;
+  border: 1px solid #dbe2ea;
+  padding: 6.5px 8px;
   text-align: left;
-  vertical-align: top;
+  vertical-align: middle;
 }
 th {
-  background: #f1f5f9;
-  color: #0f172a;
+  background: #0f172a;
+  color: #f8fafc;
   font-weight: 600;
+  font-size: 10.4px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+tbody tr:nth-child(even) td {
+  background: #f8fafc;
 }
 td.num, th.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.delta-pill {
+  display: block;
+  font-size: 9.6px;
+  color: #64748b;
+  font-weight: 500;
+  margin-top: 1px;
 }
 .row-highlight td {
-  background: #f8fafc;
+  background: #eef2f6 !important;
   font-weight: 700;
+  color: #0f172a;
+  border-top: 2px solid #94a3b8;
 }
 .best-cell {
-  background: #ecfdf5;
-  color: #065f46;
+  background: #ecfdf5 !important;
+  color: #065f46 !important;
+  font-weight: 700;
+}
+.neg-cell {
+  color: #be123c !important;
   font-weight: 700;
 }
 .two-col {
@@ -222,13 +398,76 @@ td.num, th.num {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
 }
-.disclaimer {
-  margin-top: 20px;
+.tear-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+.tear-card {
+  border: 1px solid #dbe2ea;
+  border-radius: 8px;
   padding: 12px 14px;
+  background: #ffffff;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.tear-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 7px;
+  margin-bottom: 8px;
+}
+.tear-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0;
+}
+.tear-meta {
+  font-size: 10.5px;
+  color: #64748b;
+  margin-top: 2px;
+}
+.tear-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.tear-stat {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  padding: 5px 7px;
+}
+.tear-stat-label {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  color: #64748b;
+  letter-spacing: 0.04em;
+}
+.tear-stat-val {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+.tear-note {
+  font-size: 11px;
+  color: #334155;
+  margin: 0;
+}
+.disclaimer {
+  margin-top: 18px;
+  padding: 12px 15px;
   border-radius: 8px;
   border: 1px solid #cbd5e1;
   background: #f8fafc;
-  font-size: 11.5px;
+  font-size: 11px;
   color: #334155;
   break-inside: avoid;
   page-break-inside: avoid;
@@ -236,20 +475,35 @@ td.num, th.num {
 .disclaimer strong {
   color: #0f172a;
 }
+.report-footer-bar {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: #64748b;
+  border-top: 1px solid #e2e8f0;
+  margin-top: 14px;
+  padding-top: 8px;
+}
 @media print {
   body {
     background: #ffffff;
     padding: 0;
-    font-size: 11.5px;
+    font-size: 10.6px;
   }
   .report-shell {
     max-width: 100%;
     border: none;
     border-radius: 0;
     box-shadow: none;
-    padding: 0;
   }
-  .kpi-card, .badge, .callout, .disclaimer, th, .best-cell {
+  .report-body {
+    padding: 14px 4px 6px 4px;
+  }
+  .exec-banner {
+    padding: 16px 20px 14px 20px;
+  }
+  .exec-banner, .kpi-card, .kpi-card-accent, .badge, .callout, .disclaimer,
+  th, .best-cell, .exec-summary-box, .row-highlight td, .tear-stat {
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -267,213 +521,247 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
 </head>
 <body>
   <main class="report-shell">
-    <header class="report-header">
-      <div>
-        <p class="eyebrow">National EV Grid Simulator · Site Due Diligence &amp; Financial Brief</p>
-        <h1>{{ site_title }}</h1>
-        <div class="badge-row">
-          <span class="badge">{{ status_label }}</span>
-          {% if suitability_label %}
-          <span class="badge badge-emerald">{{ suitability_label }}</span>
-          {% endif %}
-          <span class="badge">{{ iso_name }} ({{ iso_code }})</span>
-          {% if ev_network %}
-          <span class="badge">Network: {{ ev_network }}</span>
-          {% endif %}
+    <header class="exec-banner">
+      <div class="exec-banner-top">
+        <div>
+          <p class="eyebrow">National EV Grid Simulator · Executive Site Due Diligence Brief</p>
+          <h1>{{ site_title }}</h1>
+          <div class="badge-row">
+            <span class="badge">{{ status_label }}</span>
+            {% if suitability_label %}
+            <span class="badge badge-emerald">{{ suitability_label }}</span>
+            {% endif %}
+            <span class="badge">{{ iso_name }} ({{ iso_code }})</span>
+            {% if ev_network %}
+            <span class="badge">Network: {{ ev_network }}</span>
+            {% endif %}
+          </div>
         </div>
-      </div>
-      <div class="meta-right">
-        <div><strong>Generated:</strong> {{ generated_at }}</div>
-        <div><strong>Coordinates:</strong> {{ coords_label }}</div>
-        <div><strong>Tract GEOID:</strong> {{ tract_geoid }}</div>
+        <div class="meta-right">
+          <div><strong>Generated:</strong> {{ generated_at }}</div>
+          <div><strong>Coordinates:</strong> {{ coords_label }}</div>
+          <div><strong>Tract GEOID:</strong> {{ tract_geoid }}</div>
+        </div>
       </div>
     </header>
 
-    <section class="kpi-grid" aria-label="Headline Financial Summary">
-      <div class="kpi-card">
-        <div class="kpi-label">Net Project CAPEX</div>
-        <div class="kpi-value">{{ net_capex_str }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Section 30C Credit</div>
-        <div class="kpi-value">{{ credit_str }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Annual NOI</div>
-        <div class="kpi-value">{{ annual_noi_str }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Simple Payback / 5-Yr ROI</div>
-        <div class="kpi-value">{{ payback_str }} · {{ roi_str }}</div>
-      </div>
-    </section>
-
-    <div class="callout {{ stress_callout_class }}" role="note">
-      <strong>{{ stress_heading }}:</strong> {{ stress_message }}
-    </div>
-
-    {% if insight %}
-    <div class="callout" role="note">
-      <strong>Executive Insight:</strong> {{ insight }}
-    </div>
-    {% endif %}
-
-    <section class="section-card">
-      <h2>1. Spatial Telemetry &amp; Federal Eligibility</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Telemetry Metric</th>
-            <th>Observed Value</th>
-            <th>Grid &amp; Policy Context</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Coordinates</td>
-            <td>{{ coords_label }}</td>
-            <td>Balancing Authority</td>
-            <td>{{ iso_name }} ({{ iso_code }})</td>
-          </tr>
-          <tr>
-            <td>Nearest Active Fast Charger</td>
-            <td>{{ dist_miles_str }} mi ({{ nearest_charger }})</td>
-            <td>Regional Grid Load</td>
-            <td>{{ load_display }}</td>
-          </tr>
-          <tr>
-            <td>Nearest Transmission Line</td>
-            <td>{{ trans_dist_str }} mi</td>
-            <td>Grid Stress Index</td>
-            <td>{{ stress_display }}</td>
-          </tr>
-          <tr>
-            <td>Census Tract GEOID</td>
-            <td>{{ tract_geoid }}</td>
-            <td>Justice40 DAC Status</td>
-            <td>{{ j40_status }}</td>
-          </tr>
-          <tr>
-            <td>Make-Ready Multiplier</td>
-            <td>{{ make_ready_mult_str }}x</td>
-            <td>IRS Section 30C Eligibility</td>
-            <td>{{ section_30c_status }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </section>
-
-    <div class="two-col">
-      <section class="section-card">
-        <h2>2. CAPEX &amp; Section 30C Breakdown</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Line Item</th>
-              <th class="num">Estimate</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Configuration</td>
-              <td class="num">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</td>
-            </tr>
-            <tr>
-              <td>Architecture</td>
-              <td class="num">{{ architecture }}</td>
-            </tr>
-            <tr>
-              <td>Civil &amp; Trenching</td>
-              <td class="num">{{ civil_cost_str }}</td>
-            </tr>
-            <tr>
-              <td>Utility Make-Ready ({{ make_ready_mult_str }}x)</td>
-              <td class="num">{{ make_ready_cost_str }}</td>
-            </tr>
-            <tr>
-              <td>DC Fast-Charging Hardware</td>
-              <td class="num">{{ hardware_cost_str }}</td>
-            </tr>
-            <tr class="row-highlight">
-              <td>Gross Project CAPEX</td>
-              <td class="num">{{ gross_capex_str }}</td>
-            </tr>
-            <tr>
-              <td>IRS Section 30C Credit ({{ credit_note }})</td>
-              <td class="num">- {{ credit_str }}</td>
-            </tr>
-            <tr class="row-highlight">
-              <td>Net Project CAPEX (Est.)</td>
-              <td class="num">{{ net_capex_str }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-
-      <section class="section-card">
-        <h2>3. 5-Year Payback &amp; Operating Pro Forma</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Operating Metric</th>
-              <th class="num">Annual / 5-Year</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Port Utilization Assumption</td>
-              <td class="num">{{ util_pct_str }}%</td>
-            </tr>
-            <tr>
-              <td>Retail Charging Price / Utility Cost</td>
-              <td class="num">${{ retail_price_str }} / ${{ utility_cost_str }} per kWh</td>
-            </tr>
-            <tr>
-              <td>Monthly O&amp;M per Port</td>
-              <td class="num">{{ monthly_om_str }}/mo</td>
-            </tr>
-            <tr>
-              <td>Annual Energy Dispensed</td>
-              <td class="num">{{ annual_kwh_str }} kWh/yr</td>
-            </tr>
-            <tr>
-              <td>Gross Annual Revenue</td>
-              <td class="num">{{ annual_revenue_str }}/yr</td>
-            </tr>
-            <tr>
-              <td>Annual Energy + O&amp;M Costs</td>
-              <td class="num">{{ annual_opex_str }}/yr</td>
-            </tr>
-            <tr class="row-highlight">
-              <td>Annual Net Operating Income (NOI)</td>
-              <td class="num">{{ annual_noi_str }}/yr</td>
-            </tr>
-            <tr class="row-highlight">
-              <td>Simple Payback / 5-Year Cumulative ROI</td>
-              <td class="num">{{ payback_str }} · {{ roi_str }}</td>
-            </tr>
-          </tbody>
-        </table>
-        {% if not is_viable %}
-        <div class="callout callout-critical" role="alert">
-          <strong>Viability Warning:</strong> Modeled annual NOI ({{ annual_noi_str }}/yr) is zero or negative under current tariff and O&amp;M assumptions.
+    <div class="report-body">
+      <section class="kpi-grid" aria-label="Headline Financial Summary">
+        <div class="kpi-card kpi-card-accent">
+          <div class="kpi-label">Net Project CAPEX</div>
+          <div class="kpi-value">{{ net_capex_str }}</div>
+          <div class="kpi-sub">Gross: {{ gross_capex_str }}</div>
         </div>
-        {% endif %}
+        <div class="kpi-card">
+          <div class="kpi-label">Section 30C Credit</div>
+          <div class="kpi-value">{{ credit_str }}</div>
+          <div class="kpi-sub">{{ credit_note }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Annual NOI</div>
+          <div class="kpi-value">{{ annual_noi_str }}</div>
+          <div class="kpi-sub">5-Yr Net Profit: {{ five_year_profit_str }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Simple Payback / 5-Yr ROI</div>
+          <div class="kpi-value">{{ payback_str }} · {{ roi_str }}</div>
+          <div class="kpi-sub">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</div>
+        </div>
       </section>
-    </div>
 
-    <footer class="disclaimer">
-      <strong>Heuristic Planning Disclaimer:</strong>
-      Financial figures in this brief are editable heuristic planning estimates generated from
-      {{ ports }} &times; {{ power_kw }} kW ports ({{ architecture }}), {{ util_pct_str }}% port
-      utilization, ${{ retail_price_str }}/kWh retail price, ${{ utility_cost_str }}/kWh blended
-      commercial utility cost ({{ iso_code }} preset baseline), and {{ monthly_om_str }}/port/month
-      O&amp;M. Estimates are not empirically calibrated forecasts and exclude discounted cash-flow
-      (DCF) discounting, utility peak demand charges, land lease costs, and site-specific civil
-      engineering quotes. IRS Section 30C tax credit eligibility is a planning estimate subject to
-      formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA) verification.
-    </footer>
+      <div class="callout {{ stress_callout_class }}" role="note">
+        <strong>{{ stress_heading }}:</strong> {{ stress_message }}
+      </div>
+
+      {% if insight %}
+      <div class="callout" role="note">
+        <strong>Executive Insight:</strong> {{ insight }}
+      </div>
+      {% endif %}
+
+      <section class="section-card avoid-break">
+        <h2>
+          <span>1. Spatial Telemetry &amp; Federal Eligibility</span>
+          <span class="section-tag">Corridor &amp; Grid Profile</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Telemetry Metric</th>
+                <th>Observed Value</th>
+                <th>Grid &amp; Policy Context</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Coordinates</td>
+                <td>{{ coords_label }}</td>
+                <td>Balancing Authority</td>
+                <td>{{ iso_name }} ({{ iso_code }})</td>
+              </tr>
+              <tr>
+                <td>Nearest Active Fast Charger</td>
+                <td>{{ dist_miles_str }} mi ({{ nearest_charger }})</td>
+                <td>Regional Grid Load</td>
+                <td>{{ load_display }}</td>
+              </tr>
+              <tr>
+                <td>Nearest Transmission Line</td>
+                <td>{{ trans_dist_str }} mi</td>
+                <td>Grid Stress Index</td>
+                <td>{{ stress_display }}</td>
+              </tr>
+              <tr>
+                <td>Census Tract GEOID</td>
+                <td>{{ tract_geoid }}</td>
+                <td>Justice40 DAC Status</td>
+                <td>{{ j40_status }}</td>
+              </tr>
+              <tr>
+                <td>Make-Ready Multiplier</td>
+                <td>{{ make_ready_mult_str }}x</td>
+                <td>IRS Section 30C Eligibility</td>
+                <td>{{ section_30c_status }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="two-col avoid-break">
+        <section class="section-card">
+          <h2><span>2. CAPEX &amp; Section 30C Breakdown</span></h2>
+          <table>
+            <thead>
+              <tr>
+                <th>Line Item</th>
+                <th class="num">Estimate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Configuration</td>
+                <td class="num">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</td>
+              </tr>
+              <tr>
+                <td>Architecture</td>
+                <td class="num">{{ architecture }}</td>
+              </tr>
+              <tr>
+                <td>Civil &amp; Trenching</td>
+                <td class="num">{{ civil_cost_str }}</td>
+              </tr>
+              <tr>
+                <td>Utility Make-Ready ({{ make_ready_mult_str }}x)</td>
+                <td class="num">{{ make_ready_cost_str }}</td>
+              </tr>
+              <tr>
+                <td>DC Fast-Charging Hardware</td>
+                <td class="num">{{ hardware_cost_str }}</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Gross Project CAPEX</td>
+                <td class="num">{{ gross_capex_str }}</td>
+              </tr>
+              <tr>
+                <td>IRS Section 30C Credit ({{ credit_note }})</td>
+                <td class="num">- {{ credit_str }}</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Net Project CAPEX (Est.)</td>
+                <td class="num">{{ net_capex_str }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="section-card">
+          <h2><span>3. 5-Year Payback &amp; Operating Pro Forma</span></h2>
+          <table>
+            <thead>
+              <tr>
+                <th>Operating Metric</th>
+                <th class="num">Annual / 5-Year</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Port Utilization Assumption</td>
+                <td class="num">{{ util_pct_str }}%</td>
+              </tr>
+              <tr>
+                <td>Retail Charging Price / Utility Cost</td>
+                <td class="num">${{ retail_price_str }} / ${{ utility_cost_str }} per kWh</td>
+              </tr>
+              <tr>
+                <td>Monthly O&amp;M per Port</td>
+                <td class="num">{{ monthly_om_str }}/mo</td>
+              </tr>
+              <tr>
+                <td>Annual Energy Dispensed</td>
+                <td class="num">{{ annual_kwh_str }} kWh/yr</td>
+              </tr>
+              <tr>
+                <td>Gross Annual Revenue</td>
+                <td class="num">{{ annual_revenue_str }}/yr</td>
+              </tr>
+              <tr>
+                <td>Annual Energy + O&amp;M Costs</td>
+                <td class="num">{{ annual_opex_str }}/yr</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Annual Net Operating Income (NOI)</td>
+                <td class="num">{{ annual_noi_str }}/yr</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Simple Payback / 5-Year Cumulative ROI</td>
+                <td class="num">{{ payback_str }} · {{ roi_str }}</td>
+              </tr>
+            </tbody>
+          </table>
+          {% if not is_viable %}
+          <div class="callout callout-critical" role="alert">
+            <strong>Viability Warning:</strong> Modeled annual NOI ({{ annual_noi_str }}/yr) is zero or negative under current tariff and O&amp;M assumptions.
+          </div>
+          {% endif %}
+        </section>
+      </div>
+
+      <section class="chart-card avoid-break">
+        <div class="chart-title">Capital Stack Allocation (Gross CAPEX Components &amp; 30C Offset)</div>
+        <div class="chart-subtitle">Proportional capital exposure across hardware, make-ready interconnection, civil works, and federal tax credit offset</div>
+        <svg viewBox="0 0 720 74" width="100%" height="74" role="img" aria-label="Capital stack bar chart">
+          <rect x="0" y="10" width="{{ capex_bars.hw_w }}" height="24" rx="3" fill="#0f172a" />
+          <rect x="{{ capex_bars.mr_x }}" y="10" width="{{ capex_bars.mr_w }}" height="24" fill="#0284c7" />
+          <rect x="{{ capex_bars.civ_x }}" y="10" width="{{ capex_bars.civ_w }}" height="24" rx="3" fill="#64748b" />
+          {% if capex_bars.cred_w > 0 %}
+          <rect x="0" y="42" width="{{ capex_bars.net_w }}" height="16" rx="3" fill="#1e3a5f" />
+          <rect x="{{ capex_bars.net_w }}" y="42" width="{{ capex_bars.cred_w }}" height="16" rx="3" fill="#059669" />
+          {% else %}
+          <rect x="0" y="42" width="720" height="16" rx="3" fill="#1e3a5f" />
+          {% endif %}
+          <text x="4" y="70" font-size="10.5" fill="#475569">Hardware {{ hardware_cost_str }} ({{ capex_bars.hw_pct }}%) · Make-Ready {{ make_ready_cost_str }} ({{ capex_bars.mr_pct }}%) · Civil {{ civil_cost_str }} ({{ capex_bars.civ_pct }}%) | Net CAPEX {{ net_capex_str }} vs. 30C Credit {{ credit_str }}</text>
+        </svg>
+      </section>
+
+      <footer class="disclaimer">
+        <strong>Heuristic Planning Disclaimer:</strong>
+        Financial figures in this brief are editable heuristic planning estimates generated from
+        {{ ports }} &times; {{ power_kw }} kW ports ({{ architecture }}), {{ util_pct_str }}% port
+        utilization, ${{ retail_price_str }}/kWh retail price, ${{ utility_cost_str }}/kWh blended
+        commercial utility cost ({{ iso_code }} preset baseline), and {{ monthly_om_str }}/port/month
+        O&amp;M. Estimates are not empirically calibrated forecasts and exclude discounted cash-flow
+        (DCF) discounting, utility peak demand charges, land lease costs, and site-specific civil
+        engineering quotes. IRS Section 30C tax credit eligibility is a planning estimate subject to
+        formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA) verification.
+      </footer>
+      <div class="report-footer-bar">
+        <span>National EV Grid Command &amp; Corridor Reach Simulator</span>
+        <span>Decision-Support Brief · {{ generated_at }}</span>
+      </div>
+    </div>
   </main>
 </body>
 </html>
@@ -486,109 +774,313 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Multi-Site Comparison Financial Brief — {{ region_label }}</title>
+  <title>Executive Investment Comparison Brief — {{ region_label }}</title>
   <style>{{ common_css }}</style>
 </head>
 <body>
   <main class="report-shell">
-    <header class="report-header">
-      <div>
-        <p class="eyebrow">National EV Grid Simulator · Multi-Site Comparison &amp; Financial Brief</p>
-        <h1>Finalist Portfolio Review ({{ site_count }} Sites)</h1>
-        <div class="badge-row">
-          <span class="badge">Region: {{ region_label }}</span>
-          <span class="badge">{{ config_summary }}</span>
+    <header class="exec-banner">
+      <div class="exec-banner-top">
+        <div>
+          <p class="eyebrow">National EV Grid Simulator · Executive Investment Committee Packet</p>
+          <h1>Finalist Portfolio Review ({{ site_count }} Sites)</h1>
+          <p class="exec-subtitle">Multi-site spatial, grid interconnection, federal equity, and 5-year capital economics evaluation</p>
+          <div class="badge-row">
+            <span class="badge">Region: {{ region_label }}</span>
+            <span class="badge">{{ config_summary }}</span>
+            <span class="badge badge-emerald">{{ viable_count }}/{{ site_count }} Economically Viable</span>
+            {% if j40_eligible_count > 0 %}
+            <span class="badge badge-emerald">{{ j40_eligible_count }} Justice40 / 30C Qualified</span>
+            {% endif %}
+          </div>
         </div>
-      </div>
-      <div class="meta-right">
-        <div><strong>Generated:</strong> {{ generated_at }}</div>
-        <div><strong>Finalists Compared:</strong> {{ site_count }}</div>
+        <div class="meta-right">
+          <div><strong>Generated:</strong> {{ generated_at }}</div>
+          <div><strong>Finalists Compared:</strong> {{ site_count }}</div>
+          <div><strong>Total Capacity:</strong> {{ portfolio.total_mw_str }} MW</div>
+        </div>
       </div>
     </header>
 
-    {% if stress_warnings %}
-    <div class="callout callout-moderate" role="note">
-      <strong>Grid Stress Alerts:</strong>
-      {% for item in stress_warnings %}
-      <div>&bull; <strong>{{ item.site_title }}</strong> ({{ item.stress_display }}): {{ item.message }}</div>
-      {% endfor %}
+    <div class="report-body">
+      {% if recommendation %}
+      <section class="exec-summary-box" role="region" aria-label="Executive Recommendation">
+        <div class="exec-summary-title">Executive Recommendation · Lead Candidate</div>
+        <div class="exec-summary-headline">{{ recommendation.headline }}</div>
+        <p class="exec-summary-copy">{{ recommendation.rationale }}</p>
+      </section>
+      {% endif %}
+
+      <section class="kpi-grid-5" aria-label="Portfolio Rollup KPIs">
+        <div class="kpi-card">
+          <div class="kpi-label">Portfolio Gross CAPEX</div>
+          <div class="kpi-value">{{ portfolio.gross_capex_str }}</div>
+          <div class="kpi-sub">Avg {{ portfolio.avg_gross_capex_str }} / site</div>
+        </div>
+        <div class="kpi-card kpi-card-accent">
+          <div class="kpi-label">Total 30C Tax Credits</div>
+          <div class="kpi-value">{{ portfolio.credit_str }}</div>
+          <div class="kpi-sub">{{ portfolio.credit_share_str }} of Gross CAPEX</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Portfolio Net CAPEX</div>
+          <div class="kpi-value">{{ portfolio.net_capex_str }}</div>
+          <div class="kpi-sub">Avg {{ portfolio.avg_net_capex_str }} / site</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Combined Annual NOI</div>
+          <div class="kpi-value">{{ portfolio.annual_noi_str }}</div>
+          <div class="kpi-sub">Rev {{ portfolio.annual_revenue_str }} / yr</div>
+        </div>
+        <div class="kpi-card kpi-card-accent">
+          <div class="kpi-label">Blended Payback / 5-Yr ROI</div>
+          <div class="kpi-value">{{ portfolio.payback_str }} · {{ portfolio.roi_str }}</div>
+          <div class="kpi-sub">5-Yr Profit: {{ portfolio.five_year_profit_str }}</div>
+        </div>
+      </section>
+
+      {% if stress_warnings %}
+      <div class="callout callout-moderate" role="note">
+        <strong>Grid Stress Alerts:</strong>
+        {% for item in stress_warnings %}
+        <div>&bull; <strong>{{ item.site_title }}</strong> ({{ item.stress_display }}): {{ item.message }}</div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if rows %}
+      <section class="chart-grid" aria-label="Comparative Executive Charts">
+        <div class="chart-card">
+          <div class="chart-title">Capital Stack by Finalist (Net CAPEX + 30C Credit)</div>
+          <div class="chart-subtitle">Full bar width reflects Gross CAPEX; emerald segment shows IRS Section 30C offset</div>
+          <div class="chart-legend">
+            <span><i class="chart-swatch" style="background:#0f172a;"></i>Net CAPEX</span>
+            <span><i class="chart-swatch" style="background:#059669;"></i>Section 30C Credit</span>
+          </div>
+          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="Capital stack comparison chart">
+            {% for row in rows %}
+            <text x="0" y="{{ row.svg_y + 13 }}" font-size="10.5" font-weight="600" fill="#0f172a">{{ row.short_title }}</text>
+            <rect x="135" y="{{ row.svg_y + 2 }}" width="{{ row.svg_net_w }}" height="16" rx="2" fill="#0f172a" />
+            {% if row.svg_credit_w > 0 %}
+            <rect x="{{ 135 + row.svg_net_w }}" y="{{ row.svg_y + 2 }}" width="{{ row.svg_credit_w }}" height="16" rx="2" fill="#059669" />
+            {% endif %}
+            <text x="{{ 141 + row.svg_net_w + row.svg_credit_w }}" y="{{ row.svg_y + 13 }}" font-size="10" fill="#334155">{{ row.net_capex_str }} net</text>
+            {% endfor %}
+          </svg>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-title">5-Year Cumulative ROI &amp; Simple Payback</div>
+          <div class="chart-subtitle">Relative return profile across modeled finalists under active tariff &amp; utilization settings</div>
+          <div class="chart-legend">
+            <span><i class="chart-swatch" style="background:#0d9488;"></i>Positive 5-Yr ROI</span>
+            <span><i class="chart-swatch" style="background:#be123c;"></i>Negative / Non-Viable</span>
+          </div>
+          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="Five-year ROI comparison chart">
+            {% for row in rows %}
+            <text x="0" y="{{ row.svg_y + 13 }}" font-size="10.5" font-weight="600" fill="#0f172a">{{ row.short_title }}</text>
+            <rect x="135" y="{{ row.svg_y + 2 }}" width="{{ row.svg_roi_w }}" height="16" rx="2" fill="{{ row.svg_roi_color }}" />
+            <text x="{{ 141 + row.svg_roi_w }}" y="{{ row.svg_y + 13 }}" font-size="10" fill="#334155">{{ row.roi_str }} ({{ row.payback_str }})</text>
+            {% endfor %}
+          </svg>
+        </div>
+      </section>
+      {% endif %}
+
+      <section class="section-card">
+        <h2>
+          <span>1. Side-by-Side Spatial, Grid &amp; Policy Telemetry</span>
+          <span class="section-tag">Corridor Access &amp; Federal Eligibility</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Site Name</th>
+                <th class="num">Suitability</th>
+                <th>Classification</th>
+                <th>ISO / Load</th>
+                <th class="num">EV Desert (mi)</th>
+                <th>Nearest Active Hub</th>
+                <th class="num">Trans. Gap (mi)</th>
+                <th class="num">Grid Stress</th>
+                <th class="num">MR Mult.</th>
+                <th>Justice40 DAC</th>
+                <th>30C / Tract</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in rows %}
+              <tr>
+                <td><strong>{{ row.rank_label }}</strong></td>
+                <td>
+                  <strong>{{ row.site_title }}</strong>
+                  <span class="delta-pill">{{ row.coords_label }}</span>
+                </td>
+                <td class="num {% if row.best_suitability %}best-cell{% endif %}">
+                  {{ row.suitability_str }}
+                  {% if row.suitability_delta_str %}<span class="delta-pill">{{ row.suitability_delta_str }}</span>{% endif %}
+                </td>
+                <td>{{ row.status_label }}</td>
+                <td>
+                  {{ row.iso_code }}
+                  <span class="delta-pill">{{ row.load_display }}</span>
+                </td>
+                <td class="num {% if row.best_dist %}best-cell{% endif %}">{{ row.dist_str }}</td>
+                <td>{{ row.nearest_charger }}</td>
+                <td class="num {% if row.best_trans %}best-cell{% endif %}">{{ row.trans_str }}</td>
+                <td class="num {% if row.best_stress %}best-cell{% endif %}">{{ row.stress_str }}</td>
+                <td class="num">{{ row.mr_mult_str }}x</td>
+                <td class="{% if row.best_j40 %}best-cell{% endif %}">{{ row.j40_status }}</td>
+                <td>
+                  {{ row.section_30c_status }}
+                  <span class="delta-pill">{{ row.tract_geoid }}</span>
+                </td>
+              </tr>
+              {% endfor %}
+              <tr class="row-highlight">
+                <td colspan="2">Portfolio Average / Summary ({{ site_count }} sites)</td>
+                <td class="num">{{ portfolio.avg_suitability_str }}</td>
+                <td>—</td>
+                <td>{{ region_label }}</td>
+                <td class="num">{{ portfolio.avg_dist_str }}</td>
+                <td>—</td>
+                <td class="num">{{ portfolio.avg_trans_str }}</td>
+                <td class="num">{{ portfolio.avg_stress_str }}</td>
+                <td class="num">{{ portfolio.avg_mr_mult_str }}x</td>
+                <td>{{ j40_eligible_count }}/{{ site_count }} DAC</td>
+                <td>{{ portfolio.credit_count }}/{{ site_count }} Credited</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section-card">
+        <h2>
+          <span>2. Side-by-Side CAPEX &amp; 5-Year Pro-Forma Financial Matrix</span>
+          <span class="section-tag">Capital Stack &amp; Operating Economics</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Site Name</th>
+                <th class="num">Hardware</th>
+                <th class="num">Civil</th>
+                <th class="num">Make-Ready</th>
+                <th class="num">Gross CAPEX</th>
+                <th class="num">Section 30C Credit</th>
+                <th class="num">Net CAPEX</th>
+                <th class="num">Annual kWh</th>
+                <th class="num">Annual Rev.</th>
+                <th class="num">Annual OpEx</th>
+                <th class="num">Annual NOI</th>
+                <th class="num">Simple Payback</th>
+                <th class="num">5-Year Net Profit</th>
+                <th class="num">5-Year ROI</th>
+                <th class="num">Util. / Tariff</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in rows %}
+              <tr>
+                <td><strong>{{ row.site_title }}</strong></td>
+                <td class="num">{{ row.hardware_cost_str }}</td>
+                <td class="num">{{ row.civil_cost_str }}</td>
+                <td class="num">{{ row.make_ready_cost_str }}</td>
+                <td class="num">{{ row.gross_capex_str }}</td>
+                <td class="num">{{ row.credit_str }}</td>
+                <td class="num {% if row.best_net_capex %}best-cell{% endif %}">
+                  {{ row.net_capex_str }}
+                  {% if row.net_capex_delta_str %}<span class="delta-pill">{{ row.net_capex_delta_str }}</span>{% endif %}
+                </td>
+                <td class="num">{{ row.annual_kwh_str }}</td>
+                <td class="num">{{ row.annual_revenue_str }}</td>
+                <td class="num">{{ row.annual_opex_str }}</td>
+                <td class="num {% if row.best_noi %}best-cell{% elif not row.is_viable %}neg-cell{% endif %}">{{ row.annual_noi_str }}</td>
+                <td class="num {% if row.best_payback %}best-cell{% elif not row.is_viable %}neg-cell{% endif %}">{{ row.payback_str }}</td>
+                <td class="num {% if row.five_year_profit_neg %}neg-cell{% endif %}">{{ row.five_year_profit_str }}</td>
+                <td class="num {% if row.best_roi %}best-cell{% elif row.five_year_profit_neg %}neg-cell{% endif %}">{{ row.roi_str }}</td>
+                <td class="num">{{ row.util_tariff_str }}</td>
+              </tr>
+              {% endfor %}
+              <tr class="row-highlight">
+                <td>Portfolio Total / Blended</td>
+                <td class="num">{{ portfolio.hardware_cost_str }}</td>
+                <td class="num">{{ portfolio.civil_cost_str }}</td>
+                <td class="num">{{ portfolio.make_ready_cost_str }}</td>
+                <td class="num">{{ portfolio.gross_capex_str }}</td>
+                <td class="num">{{ portfolio.credit_str }}</td>
+                <td class="num">{{ portfolio.net_capex_str }}</td>
+                <td class="num">{{ portfolio.annual_kwh_str }}</td>
+                <td class="num">{{ portfolio.annual_revenue_str }}</td>
+                <td class="num">{{ portfolio.annual_opex_str }}</td>
+                <td class="num">{{ portfolio.annual_noi_str }}</td>
+                <td class="num">{{ portfolio.payback_str }}</td>
+                <td class="num">{{ portfolio.five_year_profit_str }}</td>
+                <td class="num">{{ portfolio.roi_str }}</td>
+                <td class="num">{{ portfolio.avg_util_str }}% avg</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section-card">
+        <h2>
+          <span>3. Finalist Due-Diligence Tear-Sheets</span>
+          <span class="section-tag">Site-Level Decision Context</span>
+        </h2>
+        <div class="tear-grid">
+          {% for row in rows %}
+          <article class="tear-card">
+            <div class="tear-card-header">
+              <div>
+                <h3 class="tear-title">{{ row.rank_label }} · {{ row.site_title }}</h3>
+                <div class="tear-meta">{{ row.iso_name }} ({{ row.iso_code }}) · {{ row.coords_label }} · Tract {{ row.tract_geoid }}</div>
+              </div>
+              <span class="badge {{ row.stress_badge_class }}">{{ row.stress_tier_label }}</span>
+            </div>
+            <div class="tear-metrics">
+              <div class="tear-stat">
+                <div class="tear-stat-label">Net CAPEX</div>
+                <div class="tear-stat-val">{{ row.net_capex_str }}</div>
+              </div>
+              <div class="tear-stat">
+                <div class="tear-stat-label">Annual NOI</div>
+                <div class="tear-stat-val">{{ row.annual_noi_str }}</div>
+              </div>
+              <div class="tear-stat">
+                <div class="tear-stat-label">Payback / ROI</div>
+                <div class="tear-stat-val">{{ row.payback_str }} · {{ row.roi_str }}</div>
+              </div>
+            </div>
+            <p class="tear-note">
+              <strong>Corridor Anchor:</strong> {{ row.dist_str }} mi to {{ row.nearest_charger }} ·
+              <strong>Transmission:</strong> {{ row.trans_str }} mi ({{ row.mr_mult_str }}x make-ready) ·
+              <strong>Insight:</strong> {{ row.insight }}
+            </p>
+          </article>
+          {% endfor %}
+        </div>
+      </section>
+
+      <footer class="disclaimer">
+        <strong>Heuristic Planning Disclaimer:</strong>
+        All CAPEX, IRS Section 30C, annual NOI, simple payback, and 5-year ROI figures are editable
+        heuristic planning estimates modeled using {{ config_summary }} and active regional commercial
+        electricity rate presets. They are not empirically calibrated forecasts and exclude DCF
+        discounting, peak demand charges, land acquisition/lease costs, and formal utility
+        interconnection engineering studies. IRS Section 30C tax credit eligibility is subject to
+        formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA) verification.
+      </footer>
+      <div class="report-footer-bar">
+        <span>National EV Grid Command &amp; Corridor Reach Simulator · Executive Investment Brief</span>
+        <span>Region: {{ region_label }} · Generated {{ generated_at }}</span>
+      </div>
     </div>
-    {% endif %}
-
-    <section class="section-card">
-      <h2>1. Side-by-Side Spatial &amp; Grid Telemetry</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Rank</th>
-            <th>Site Name</th>
-            <th class="num">Suitability</th>
-            <th>Classification</th>
-            <th class="num">EV Desert (mi)</th>
-            <th class="num">Trans. Gap (mi)</th>
-            <th class="num">Grid Stress</th>
-            <th>Justice40 DAC</th>
-            <th>Coordinates</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in rows %}
-          <tr>
-            <td>{{ row.rank_label }}</td>
-            <td><strong>{{ row.site_title }}</strong></td>
-            <td class="num {% if row.best_suitability %}best-cell{% endif %}">{{ row.suitability_str }}</td>
-            <td>{{ row.status_label }}</td>
-            <td class="num {% if row.best_dist %}best-cell{% endif %}">{{ row.dist_str }}</td>
-            <td class="num {% if row.best_trans %}best-cell{% endif %}">{{ row.trans_str }}</td>
-            <td class="num {% if row.best_stress %}best-cell{% endif %}">{{ row.stress_str }}</td>
-            <td class="{% if row.best_j40 %}best-cell{% endif %}">{{ row.j40_status }}</td>
-            <td>{{ row.coords_label }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </section>
-
-    <section class="section-card">
-      <h2>2. Side-by-Side Financial Summary</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Site Name</th>
-            <th class="num">Gross CAPEX</th>
-            <th class="num">Section 30C Credit</th>
-            <th class="num">Net CAPEX</th>
-            <th class="num">Annual NOI</th>
-            <th class="num">Simple Payback</th>
-            <th class="num">5-Year ROI</th>
-            <th class="num">Util. / Tariff</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in rows %}
-          <tr>
-            <td><strong>{{ row.site_title }}</strong></td>
-            <td class="num">{{ row.gross_capex_str }}</td>
-            <td class="num">{{ row.credit_str }}</td>
-            <td class="num {% if row.best_net_capex %}best-cell{% endif %}">{{ row.net_capex_str }}</td>
-            <td class="num {% if row.best_noi %}best-cell{% endif %}">{{ row.annual_noi_str }}</td>
-            <td class="num {% if row.best_payback %}best-cell{% endif %}">{{ row.payback_str }}</td>
-            <td class="num {% if row.best_roi %}best-cell{% endif %}">{{ row.roi_str }}</td>
-            <td class="num">{{ row.util_tariff_str }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </section>
-
-    <footer class="disclaimer">
-      <strong>Heuristic Planning Disclaimer:</strong>
-      All CAPEX, IRS Section 30C, annual NOI, simple payback, and 5-year ROI figures are editable
-      heuristic planning estimates modeled using {{ config_summary }} and active regional commercial
-      electricity rate presets. They are not empirically calibrated forecasts and exclude DCF
-      discounting, peak demand charges, land acquisition/lease costs, and formal utility
-      interconnection engineering studies.
-    </footer>
   </main>
 </body>
 </html>
@@ -617,9 +1109,23 @@ def _clean_text(value: Any, default: str = "") -> str:
     return text
 
 
+def _truncate_label(text: str, max_len: int = 21) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
 def _fmt_currency(value: Any) -> str:
     num = _safe_float(value, 0.0)
     return f"-${abs(round(num)):,}" if num < 0 else f"${round(num):,}"
+
+
+def _fmt_signed_currency_delta(value: float) -> str:
+    if abs(value) < 0.5:
+        return "Lowest"
+    sign = "+" if value > 0 else "-"
+    return f"{sign}${abs(round(value)):,}"
 
 
 def _fmt_coords(lat: Any, lon: Any) -> str:
@@ -652,10 +1158,18 @@ def _stress_guidance(stress_score: float) -> tuple[str, str, str]:
     )
 
 
+def _stress_badge(stress_score: float) -> tuple[str, str]:
+    if stress_score >= STRESS_CRITICAL_THRESHOLD:
+        return "badge-light-rose", f"Critical Stress ({stress_score:.1f})"
+    if stress_score >= STRESS_MODERATE_THRESHOLD:
+        return "badge-light-amber", f"Moderate Stress ({stress_score:.1f})"
+    return "badge-light-emerald", f"Prime Grid ({stress_score:.1f})"
+
+
 def _default_timestamp(generated_at: str | None) -> str:
     if generated_at:
         return str(generated_at)
-    return datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def render_site_brief_html(
@@ -721,7 +1235,36 @@ def render_site_brief_html(
         else "N/A"
     )
 
-    credit_val = _safe_float(fin.get("section_30c_credit"), 0.0)
+    gross_val = max(0.0, _safe_float(fin.get("gross_capex"), 0.0))
+    net_val = max(0.0, _safe_float(fin.get("net_capex"), 0.0))
+    credit_val = max(0.0, _safe_float(fin.get("section_30c_credit"), 0.0))
+    hw_val = max(0.0, _safe_float(fin.get("hardware_cost"), 0.0))
+    mr_val = max(0.0, _safe_float(fin.get("make_ready_cost"), 0.0))
+    civ_val = max(0.0, _safe_float(fin.get("civil_cost"), 0.0))
+    annual_noi_val = _safe_float(fin.get("annual_noi"), 0.0)
+    five_year_profit_val = _safe_float(
+        fin.get("five_year_net_profit"), (5.0 * annual_noi_val) - net_val
+    )
+
+    denom = gross_val if gross_val > 0 else max(hw_val + mr_val + civ_val, 1.0)
+    hw_w = round((hw_val / denom) * 720.0, 1)
+    mr_w = round((mr_val / denom) * 720.0, 1)
+    civ_w = max(0.0, round(720.0 - hw_w - mr_w, 1))
+    net_w = round(min(1.0, net_val / denom) * 720.0, 1)
+    cred_w = max(0.0, round(720.0 - net_w, 1)) if credit_val > 0 else 0.0
+    capex_bars = {
+        "hw_w": hw_w,
+        "mr_x": hw_w,
+        "mr_w": mr_w,
+        "civ_x": round(hw_w + mr_w, 1),
+        "civ_w": civ_w,
+        "net_w": net_w,
+        "cred_w": cred_w,
+        "hw_pct": round((hw_val / denom) * 100.0),
+        "mr_pct": round((mr_val / denom) * 100.0),
+        "civ_pct": round((civ_val / denom) * 100.0),
+    }
+
     if credit_val > 0:
         credit_note = "30% PWA" if fin.get("pwa_met", True) else "6% Base"
     elif not fin.get("apply_30c", True):
@@ -740,9 +1283,10 @@ def render_site_brief_html(
         generated_at=_default_timestamp(generated_at),
         coords_label=_fmt_coords(lat, lon),
         tract_geoid=tract_geoid,
-        net_capex_str=_fmt_currency(fin.get("net_capex")),
+        net_capex_str=_fmt_currency(net_val),
         credit_str=_fmt_currency(credit_val),
-        annual_noi_str=_fmt_currency(fin.get("annual_noi")),
+        annual_noi_str=_fmt_currency(annual_noi_val),
+        five_year_profit_str=_fmt_currency(five_year_profit_val),
         payback_str=payback_str,
         roi_str=roi_str,
         stress_callout_class=stress_class,
@@ -761,10 +1305,10 @@ def render_site_brief_html(
         power_kw=int(fin.get("power_kw", 150)),
         total_mw_str=f"{_safe_float(fin.get('total_mw'), 0.6):.2f}",
         architecture=_clean_text(fin.get("architecture"), "Modular"),
-        civil_cost_str=_fmt_currency(fin.get("civil_cost")),
-        make_ready_cost_str=_fmt_currency(fin.get("make_ready_cost")),
-        hardware_cost_str=_fmt_currency(fin.get("hardware_cost")),
-        gross_capex_str=_fmt_currency(fin.get("gross_capex")),
+        civil_cost_str=_fmt_currency(civ_val),
+        make_ready_cost_str=_fmt_currency(mr_val),
+        hardware_cost_str=_fmt_currency(hw_val),
+        gross_capex_str=_fmt_currency(gross_val),
         credit_note=credit_note,
         util_pct_str=f"{_safe_float(fin.get('utilization_pct'), 15.0):.1f}",
         retail_price_str=f"{_safe_float(fin.get('retail_price_kwh'), 0.45):.2f}",
@@ -774,6 +1318,7 @@ def render_site_brief_html(
         annual_revenue_str=_fmt_currency(fin.get("annual_revenue")),
         annual_opex_str=_fmt_currency(fin.get("annual_operating_cost")),
         is_viable=bool(fin.get("is_viable", True)),
+        capex_bars=capex_bars,
     )
 
 
@@ -787,7 +1332,7 @@ def render_comparison_brief_html(
     site_key_fn: Any = None,
     generated_at: str | None = None,
 ) -> str:
-    """Render a standalone, print-ready Multi-Site Comparison Financial Brief HTML document."""
+    """Render a standalone, print-ready Executive Multi-Site Comparison Brief HTML document."""
     cfg = FinancialAssumptions.from_mapping(assumptions)
     resolved_fin: list[dict[str, Any]] = []
     if financials_list is not None and len(financials_list) == len(sites):
@@ -795,11 +1340,31 @@ def render_comparison_brief_html(
     else:
         resolved_fin = [compute_site_financial_summary(site, assumptions=cfg) for site in sites]
 
-    # Identify best-in-column financial metrics when comparing 2+ sites
     best_net_capex_val: float | None = None
     best_noi_val: float | None = None
     best_payback_val: float | None = None
     best_roi_val: float | None = None
+    top_suitability_val: float | None = None
+
+    suit_vals_all = [_safe_float(site.get("suitability_score"), math.nan) for site in sites]
+    finite_suit = [v for v in suit_vals_all if math.isfinite(v)]
+    if finite_suit:
+        top_suitability_val = max(finite_suit)
+
+    gross_vals = [max(0.0, _safe_float(f.get("gross_capex"), 0.0)) for f in resolved_fin]
+    max_gross_capex = max(gross_vals) if gross_vals else 1.0
+    if max_gross_capex <= 0:
+        max_gross_capex = 1.0
+
+    roi_abs_vals = [
+        abs(_safe_float(f.get("five_year_roi_pct"), 0.0))
+        for f in resolved_fin
+        if f.get("five_year_roi_pct") is not None
+    ]
+    max_abs_roi = max(roi_abs_vals) if roi_abs_vals else 100.0
+    if max_abs_roi <= 0:
+        max_abs_roi = 100.0
+
     if len(resolved_fin) >= 2:
         net_vals = [_safe_float(f.get("net_capex"), math.nan) for f in resolved_fin]
         net_vals = [v for v in net_vals if math.isfinite(v)]
@@ -834,6 +1399,26 @@ def render_comparison_brief_html(
     rows: list[dict[str, Any]] = []
     stress_warnings: list[dict[str, str]] = []
 
+    tot_hw = 0.0
+    tot_civ = 0.0
+    tot_mr = 0.0
+    tot_gross = 0.0
+    tot_credit = 0.0
+    tot_net = 0.0
+    tot_kwh = 0.0
+    tot_rev = 0.0
+    tot_opex = 0.0
+    tot_noi = 0.0
+    tot_mw = 0.0
+    dist_acc: list[float] = []
+    trans_acc: list[float] = []
+    stress_acc: list[float] = []
+    mr_mult_acc: list[float] = []
+    util_acc: list[float] = []
+    viable_count = 0
+    j40_eligible_count = 0
+    credit_count = 0
+
     for idx, (site, fin) in enumerate(zip(sites, resolved_fin, strict=True), start=1):
         site_title = _clean_text(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
         site_key = site_key_fn(site) if callable(site_key_fn) else str(site.get("site_key", ""))
@@ -848,6 +1433,13 @@ def render_comparison_brief_html(
         trans_num = _safe_float(site.get("trans_dist_miles"), math.nan)
         stress_num = _safe_float(site.get("real_grid_stress"), math.nan)
 
+        if math.isfinite(dist_num):
+            dist_acc.append(dist_num)
+        if math.isfinite(trans_num):
+            trans_acc.append(trans_num)
+        if math.isfinite(stress_num):
+            stress_acc.append(stress_num)
+
         if math.isfinite(stress_num) and stress_num >= STRESS_MODERATE_THRESHOLD:
             _, stress_heading, stress_msg = _stress_guidance(stress_num)
             stress_warnings.append(
@@ -858,40 +1450,152 @@ def render_comparison_brief_html(
                 }
             )
 
-        net_capex = _safe_float(fin.get("net_capex"), math.nan)
-        annual_noi = _safe_float(fin.get("annual_noi"), math.nan)
+        hw_val = _safe_float(fin.get("hardware_cost"), 0.0)
+        civ_val = _safe_float(fin.get("civil_cost"), 0.0)
+        mr_val = _safe_float(fin.get("make_ready_cost"), 0.0)
+        mr_mult = _safe_float(fin.get("make_ready_multiplier"), 1.0)
+        gross_capex = _safe_float(fin.get("gross_capex"), 0.0)
+        credit_val = _safe_float(fin.get("section_30c_credit"), 0.0)
+        net_capex = _safe_float(fin.get("net_capex"), 0.0)
+        annual_kwh = _safe_float(fin.get("annual_kwh"), 0.0)
+        annual_rev = _safe_float(fin.get("annual_revenue"), 0.0)
+        annual_opex = _safe_float(fin.get("annual_operating_cost"), 0.0)
+        annual_noi = _safe_float(fin.get("annual_noi"), 0.0)
+        util_pct = _safe_float(fin.get("utilization_pct"), 15.0)
+        total_mw = _safe_float(fin.get("total_mw"), (cfg.ports * cfg.power_kw) / 1000.0)
+
+        tot_hw += hw_val
+        tot_civ += civ_val
+        tot_mr += mr_val
+        tot_gross += gross_capex
+        tot_credit += credit_val
+        tot_net += net_capex
+        tot_kwh += annual_kwh
+        tot_rev += annual_rev
+        tot_opex += annual_opex
+        tot_noi += annual_noi
+        tot_mw += total_mw
+        mr_mult_acc.append(mr_mult)
+        util_acc.append(util_pct)
+
+        is_viable = bool(fin.get("is_viable", True))
+        if is_viable:
+            viable_count += 1
+        if bool(site.get("is_j40_dac")) or bool(site.get("is_30c_eligible")):
+            j40_eligible_count += 1
+        if credit_val > 0:
+            credit_count += 1
+
         raw_pb = fin.get("simple_payback_years")
-        pb_val = float(raw_pb) if (fin.get("is_viable", True) and raw_pb is not None) else None
+        pb_val = (
+            float(raw_pb)
+            if (is_viable and raw_pb is not None and math.isfinite(float(raw_pb)))
+            else None
+        )
         raw_roi = fin.get("five_year_roi_pct")
-        roi_val = float(raw_roi) if raw_roi is not None else None
+        roi_val = (
+            float(raw_roi) if (raw_roi is not None and math.isfinite(float(raw_roi))) else None
+        )
+        five_year_profit = _safe_float(
+            fin.get("five_year_net_profit"), (5.0 * annual_noi) - net_capex
+        )
+
+        bar_max_px = 210.0
+        svg_net_w = max(2.0, round((max(0.0, net_capex) / max_gross_capex) * bar_max_px, 1))
+        svg_credit_w = (
+            max(2.0, round((max(0.0, credit_val) / max_gross_capex) * bar_max_px, 1))
+            if credit_val > 0
+            else 0.0
+        )
+        if svg_net_w + svg_credit_w > bar_max_px:
+            scale = bar_max_px / (svg_net_w + svg_credit_w)
+            svg_net_w = round(svg_net_w * scale, 1)
+            svg_credit_w = round(svg_credit_w * scale, 1)
+
+        roi_bar_max = 185.0
+        svg_roi_w = (
+            max(6.0, round((abs(roi_val) / max_abs_roi) * roi_bar_max, 1))
+            if roi_val is not None
+            else 6.0
+        )
+        svg_roi_color = "#0d9488" if (roi_val is not None and roi_val >= 0 and is_viable) else "#be123c"
+
+        suitability_delta_str = ""
+        if len(sites) >= 2 and top_suitability_val is not None and math.isfinite(suitability_num):
+            s_diff = suitability_num - top_suitability_val
+            suitability_delta_str = "Leader" if abs(s_diff) < 0.05 else f"{s_diff:+.1f} vs top"
+
+        net_capex_delta_str = ""
+        if len(sites) >= 2 and best_net_capex_val is not None and math.isfinite(net_capex):
+            net_capex_delta_str = _fmt_signed_currency_delta(net_capex - best_net_capex_val)
+
+        iso_code = _clean_text(site.get("site_iso_code") or fin.get("iso_code"), primary_iso_code or "N/A")
+        iso_name = _clean_text(site.get("site_iso_name"), iso_code)
+        stress_badge_cls, stress_tier_lbl = _stress_badge(
+            stress_num if math.isfinite(stress_num) else 50.0
+        )
 
         rows.append(
             {
                 "rank_label": rank_label,
                 "site_title": site_title,
+                "short_title": _truncate_label(site_title, 20),
+                "suitability_num": suitability_num,
                 "suitability_str": f"{suitability_num:.1f}"
                 if math.isfinite(suitability_num)
                 else "N/A",
+                "suitability_delta_str": suitability_delta_str,
                 "status_label": _clean_text(site.get("status"), "N/A"),
+                "iso_code": iso_code,
+                "iso_name": iso_name,
+                "load_display": _clean_text(site.get("site_load_display"), "Baseline"),
                 "dist_str": f"{dist_num:.2f}" if math.isfinite(dist_num) else "N/A",
+                "nearest_charger": _clean_text(site.get("nearest_charger"), "Nearest Active Hub"),
                 "trans_str": f"{trans_num:.2f}" if math.isfinite(trans_num) else "N/A",
                 "stress_str": f"{stress_num:.1f}" if math.isfinite(stress_num) else "N/A",
+                "mr_mult_str": f"{mr_mult:.2f}",
                 "j40_status": _clean_text(site.get("j40_status"), "No"),
+                "section_30c_status": _clean_text(site.get("section_30c_status"), "Unverified"),
+                "tract_geoid": _clean_text(site.get("tract_geoid"), "Unverified"),
                 "coords_label": _fmt_coords(
                     site.get("source_lat", site.get("lat")),
                     site.get("source_lon", site.get("lon")),
                 ),
-                "gross_capex_str": _fmt_currency(fin.get("gross_capex")),
-                "credit_str": _fmt_currency(fin.get("section_30c_credit")),
+                "insight": _clean_text(
+                    site.get("insight"), "Candidate site evaluated under active weighting."
+                ),
+                "stress_badge_class": stress_badge_cls,
+                "stress_tier_label": stress_tier_lbl,
+                "hardware_cost_str": _fmt_currency(hw_val),
+                "civil_cost_str": _fmt_currency(civ_val),
+                "make_ready_cost_str": _fmt_currency(mr_val),
+                "gross_capex_str": _fmt_currency(gross_capex),
+                "credit_str": _fmt_currency(credit_val),
+                "net_capex_val": net_capex,
                 "net_capex_str": _fmt_currency(net_capex),
+                "net_capex_delta_str": net_capex_delta_str,
+                "annual_kwh_str": f"{round(annual_kwh):,}",
+                "annual_revenue_str": _fmt_currency(annual_rev),
+                "annual_opex_str": _fmt_currency(annual_opex),
+                "annual_noi_val": annual_noi,
                 "annual_noi_str": _fmt_currency(annual_noi),
+                "is_viable": is_viable,
+                "payback_val": pb_val,
                 "payback_str": f"{pb_val:.2f} yrs" if pb_val is not None else "Not viable",
+                "five_year_profit_str": _fmt_currency(five_year_profit),
+                "five_year_profit_neg": five_year_profit < 0,
+                "roi_val": roi_val,
                 "roi_str": f"{roi_val:+.1f}%" if roi_val is not None else "N/A",
                 "util_tariff_str": (
-                    f"{_safe_float(fin.get('utilization_pct'), 15.0):.1f}% · "
+                    f"{util_pct:.1f}% · "
                     f"${_safe_float(fin.get('retail_price_kwh'), 0.45):.2f}/"
                     f"${_safe_float(fin.get('utility_cost_kwh'), 0.15):.2f}"
                 ),
+                "svg_y": (idx - 1) * 28 + 4,
+                "svg_net_w": svg_net_w,
+                "svg_credit_w": svg_credit_w,
+                "svg_roi_w": svg_roi_w,
+                "svg_roi_color": svg_roi_color,
                 "best_suitability": bool(
                     site_key and site_key in flags.get("suitability_score", set())
                 ),
@@ -922,19 +1626,88 @@ def render_comparison_brief_html(
             }
         )
 
+    site_count = len(rows)
+    n_div = max(site_count, 1)
+    portfolio_5yr_profit = (5.0 * tot_noi) - tot_net
+    portfolio_payback_str = (
+        f"{(tot_net / tot_noi):.2f} yrs" if tot_noi > 0 and tot_net >= 0 else "Not viable"
+    )
+    portfolio_roi_str = (
+        f"{((portfolio_5yr_profit / tot_net) * 100.0):+.1f}%" if tot_net > 0 else "N/A"
+    )
+    credit_share_str = f"{((tot_credit / tot_gross) * 100.0):.1f}%" if tot_gross > 0 else "0.0%"
+
+    portfolio = {
+        "total_mw_str": f"{tot_mw:.2f}",
+        "hardware_cost_str": _fmt_currency(tot_hw),
+        "civil_cost_str": _fmt_currency(tot_civ),
+        "make_ready_cost_str": _fmt_currency(tot_mr),
+        "gross_capex_str": _fmt_currency(tot_gross),
+        "avg_gross_capex_str": _fmt_currency(tot_gross / n_div),
+        "credit_str": _fmt_currency(tot_credit),
+        "credit_share_str": credit_share_str,
+        "net_capex_str": _fmt_currency(tot_net),
+        "avg_net_capex_str": _fmt_currency(tot_net / n_div),
+        "annual_kwh_str": f"{round(tot_kwh):,}",
+        "annual_revenue_str": _fmt_currency(tot_rev),
+        "annual_opex_str": _fmt_currency(tot_opex),
+        "annual_noi_str": _fmt_currency(tot_noi),
+        "payback_str": portfolio_payback_str,
+        "five_year_profit_str": _fmt_currency(portfolio_5yr_profit),
+        "roi_str": portfolio_roi_str,
+        "avg_suitability_str": f"{(sum(finite_suit) / len(finite_suit)):.1f}"
+        if finite_suit
+        else "N/A",
+        "avg_dist_str": f"{(sum(dist_acc) / len(dist_acc)):.2f}" if dist_acc else "N/A",
+        "avg_trans_str": f"{(sum(trans_acc) / len(trans_acc)):.2f}" if trans_acc else "N/A",
+        "avg_stress_str": f"{(sum(stress_acc) / len(stress_acc)):.1f}" if stress_acc else "N/A",
+        "avg_mr_mult_str": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}" if mr_mult_acc else "1.00",
+        "avg_util_str": f"{(sum(util_acc) / len(util_acc)):.1f}" if util_acc else "15.0",
+        "credit_count": credit_count,
+    }
+
+    recommendation: dict[str, str] | None = None
+    if rows:
+        leader = max(
+            rows,
+            key=lambda r: (
+                r["suitability_num"] if math.isfinite(r["suitability_num"]) else -1.0,
+                r["roi_val"] if r["roi_val"] is not None else -1e9,
+            ),
+        )
+        recommendation = {
+            "headline": (
+                f"Prioritize {leader['site_title']} ({leader['rank_label']} · Suitability {leader['suitability_str']})"
+            ),
+            "rationale": (
+                f"{leader['site_title']} leads the {site_count}-site finalist set with a {leader['dist_str']}-mile "
+                f"EV charging gap, {leader['trans_str']}-mile transmission setback ({leader['mr_mult_str']}x make-ready), "
+                f"and {leader['net_capex_str']} Net CAPEX generating {leader['annual_noi_str']}/yr in modeled NOI "
+                f"({leader['payback_str']} simple payback; {leader['roi_str']} 5-year ROI). "
+                f"Across all {site_count} finalists, total deployment requires {portfolio['net_capex_str']} net capital "
+                f"after {portfolio['credit_str']} in modeled Section 30C credits."
+            ),
+        }
+
     config_summary = (
         f"{cfg.ports} x {cfg.power_kw} kW ({cfg.architecture}) · "
         f"30C {'On' if cfg.apply_30c else 'Off'} ({'PWA 30%' if cfg.pwa_met else 'Base 6%'}) · "
         f"O&M ${_safe_float(cfg.monthly_om_per_port, 250.0):.0f}/port/mo"
     )
     region_label = _clean_text(primary_iso_code, "National Portfolio").upper()
+    chart_height = max(54, site_count * 28 + 12)
 
     return _COMPARISON_BRIEF_TEMPLATE.render(
         common_css=_COMMON_CSS,
         region_label=region_label,
-        site_count=len(rows),
+        site_count=site_count,
+        viable_count=viable_count,
+        j40_eligible_count=j40_eligible_count,
         config_summary=config_summary,
         generated_at=_default_timestamp(generated_at),
         stress_warnings=stress_warnings,
+        recommendation=recommendation,
+        portfolio=portfolio,
+        chart_height=chart_height,
         rows=rows,
     )
