@@ -391,7 +391,7 @@ def test_comparison_brief_html_renders_all_sites_and_escapes_html():
     assert "<script>" not in html_doc
     assert "Hub &lt;script&gt;evil()&lt;/script&gt; &amp; Co" in html_doc
     assert "Metro Station B" in html_doc
-    assert "Side-by-Side Financial Summary" in html_doc
+    assert "Side-by-Side CAPEX &amp; 5-Year Pro-Forma Financial Matrix" in html_doc
     assert "Grid Stress Alerts" in html_doc
     assert "Heuristic Planning Disclaimer" in html_doc
 

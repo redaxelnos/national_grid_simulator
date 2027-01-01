@@ -509,6 +509,12 @@ class _DummyContext:
     def metric(self, *args, **kwargs):
         return None
 
+    def success(self, *args, **kwargs):
+        return None
+
+    def info(self, *args, **kwargs):
+        return None
+
 
 class _FakeSidebar:
     def header(self, *args, **kwargs):
@@ -589,6 +595,9 @@ class _FakeStreamlit:
         return [_DummyContext() for _ in range(count)]
 
     def container(self, *args, **kwargs):
+        return _DummyContext()
+
+    def empty(self, *args, **kwargs):
         return _DummyContext()
 
     def expander(self, *args, **kwargs):

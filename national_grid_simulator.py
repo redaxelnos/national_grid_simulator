@@ -1014,7 +1014,9 @@ def render_app() -> None:
     pre_map_selected_site, _pre_map_site_type = parse_map_selection(
         st.session_state.get("national_map")
     )
-    active_beacon_site = pre_map_selected_site or st.session_state.get("active_selected_site_record")
+    active_beacon_site = pre_map_selected_site or st.session_state.get(
+        "active_selected_site_record"
+    )
 
     layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
@@ -1275,7 +1277,9 @@ def render_app() -> None:
 
     if resolved_site is not None and resolved_site_type in {"candidate", "charger"}:
         st.session_state["active_selected_site_record"] = {
-            "site_title": resolved_site.get("site_title", resolved_site.get("site_name", "Selected Site")),
+            "site_title": resolved_site.get(
+                "site_title", resolved_site.get("site_name", "Selected Site")
+            ),
             "source_lat": resolved_site.get("source_lat", resolved_site.get("lat")),
             "source_lon": resolved_site.get("source_lon", resolved_site.get("lon")),
         }

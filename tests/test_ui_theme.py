@@ -151,7 +151,7 @@ def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> Non
     assert not re.search(r"fontSize[\"']\s*:\s*[\"']\d+(?:\.\d+)?px", src, re.IGNORECASE)
     assert "inject_accessible_theme" in src
     assert '["Dark Matter", "Voyager", "Positron"]' in src
-    assert "tooltip=False" in src
+    assert "tooltip=build_deck_tooltip(" in src
     assert 'tooltip={"html"' not in src
 
 
@@ -294,7 +294,11 @@ def test_basemap_overlays_arcs_boundaries_and_legends_meet_wcag_contrast() -> No
         assert min_rendered_alpha >= arc_min_alpha
 
         pinned_layer = next(layer for layer in layers if layer.id == "pinned_comparison_sites")
-        assert list(pinned_layer.get_line_color) == list(palette["pinned_ring_rgba"])
+        ring_line_rgba = list(pinned_layer.data[0]["ring_line_color"])
+        assert ring_line_rgba[:3] == list(palette["pinned_ring_rgba"])[:3]
+        assert ring_line_rgba[3] >= 200
+        ring_composited = _composite_rgba_over_hex(ring_line_rgba, map_surface)
+        assert _contrast_ratio(ring_composited, map_surface) >= 3.0, style_name
 
         # 6. Legend HTML renders basemap-aware background, text, border, and pinned ring swatch
         legend_html = build_map_legend_html(

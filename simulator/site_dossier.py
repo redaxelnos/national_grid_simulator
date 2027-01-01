@@ -442,10 +442,7 @@ def _compute_financial_best_flags(
     top_suitability: float | None = None
     min_net_capex: float | None = None
 
-    suit_vals = [
-        _safe_float(s.get("suitability_score"), math.nan)
-        for s in sites
-    ]
+    suit_vals = [_safe_float(s.get("suitability_score"), math.nan) for s in sites]
     finite_suit = [v for v in suit_vals if math.isfinite(v)]
     if finite_suit:
         top_suitability = max(finite_suit)
@@ -479,7 +476,9 @@ def _compute_financial_best_flags(
     if len(sites) >= 2:
         if net_pairs and min_net_capex is not None:
             fin_best["net_capex"] = {
-                k for k, v in net_pairs if math.isclose(v, min_net_capex, rel_tol=1e-9, abs_tol=1e-2)
+                k
+                for k, v in net_pairs
+                if math.isclose(v, min_net_capex, rel_tol=1e-9, abs_tol=1e-2)
             }
         if noi_pairs:
             max_noi = max(v for _, v in noi_pairs)
@@ -580,10 +579,22 @@ def _build_comparison_card_html(
         )
         rows.extend(
             [
-                ("Gross CAPEX (MR Mult.)", f"{_fmt_currency_compact(financials.get('gross_capex'))} ({mr_mult:.2f}x)", False),
-                ("Section 30C Credit", _fmt_currency_compact(financials.get("section_30c_credit")), False),
+                (
+                    "Gross CAPEX (MR Mult.)",
+                    f"{_fmt_currency_compact(financials.get('gross_capex'))} ({mr_mult:.2f}x)",
+                    False,
+                ),
+                (
+                    "Section 30C Credit",
+                    _fmt_currency_compact(financials.get("section_30c_credit")),
+                    False,
+                ),
                 ("Net CAPEX", net_str, site_key in fb.get("net_capex", set())),
-                ("Annual NOI", f"{_fmt_currency_compact(financials.get('annual_noi'))}/yr", site_key in fb.get("annual_noi", set())),
+                (
+                    "Annual NOI",
+                    f"{_fmt_currency_compact(financials.get('annual_noi'))}/yr",
+                    site_key in fb.get("annual_noi", set()),
+                ),
                 ("Simple Payback", pb_str, site_key in fb.get("simple_payback_years", set())),
                 ("5-Year ROI", roi_str, site_key in fb.get("five_year_roi_pct", set())),
             ]
@@ -656,7 +667,9 @@ def _build_comparative_analysis_dataframes(
     j40_cnt = 0
 
     for idx, (site, fin) in enumerate(zip(basket, fin_list, strict=True), start=1):
-        title = normalize_text_field(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
+        title = normalize_text_field(
+            site.get("site_title") or site.get("site_name"), f"Site #{idx}"
+        )
         rank_lbl = _format_rank_badge(site.get("rank"), idx)
 
         hw = _safe_float(fin.get("hardware_cost"), 0.0)
@@ -678,7 +691,9 @@ def _build_comparative_analysis_dataframes(
         raw_pb = fin.get("simple_payback_years")
         pb_str = (
             f"{float(raw_pb):.2f} yrs"
-            if fin.get("is_viable", True) and raw_pb is not None and math.isfinite(_safe_float(raw_pb, math.nan))
+            if fin.get("is_viable", True)
+            and raw_pb is not None
+            and math.isfinite(_safe_float(raw_pb, math.nan))
             else "Not viable"
         )
         raw_roi = fin.get("five_year_roi_pct")
@@ -747,7 +762,11 @@ def _build_comparative_analysis_dataframes(
 
         suit_delta = (
             "Leader"
-            if (top_suitability is not None and math.isfinite(suit_num) and abs(suit_num - top_suitability) < 0.05)
+            if (
+                top_suitability is not None
+                and math.isfinite(suit_num)
+                and abs(suit_num - top_suitability) < 0.05
+            )
             else (
                 f"{suit_num - top_suitability:+.1f}"
                 if (top_suitability is not None and math.isfinite(suit_num))
@@ -767,7 +786,9 @@ def _build_comparative_analysis_dataframes(
                 "Trans. Gap (mi)": f"{trans_num:.2f}" if math.isfinite(trans_num) else "N/A",
                 "Grid Stress": f"{stress_num:.1f}" if math.isfinite(stress_num) else "N/A",
                 "MR Mult.": f"{mr_mult:.2f}x",
-                "ISO": normalize_text_field(site.get("site_iso_code") or fin.get("iso_code"), "N/A"),
+                "ISO": normalize_text_field(
+                    site.get("site_iso_code") or fin.get("iso_code"), "N/A"
+                ),
                 "Regional Load": normalize_text_field(site.get("site_load_display"), "Baseline"),
                 "Justice40 DAC": normalize_text_field(site.get("j40_status"), "No"),
                 "IRS 30C": normalize_text_field(site.get("section_30c_status"), "Unverified"),
@@ -815,9 +836,15 @@ def _build_comparative_analysis_dataframes(
                 "Classification": "—",
                 "EV Desert (mi)": f"{(sum(dist_acc) / len(dist_acc)):.2f}" if dist_acc else "N/A",
                 "Nearest Active DCFC": "—",
-                "Trans. Gap (mi)": f"{(sum(trans_acc) / len(trans_acc)):.2f}" if trans_acc else "N/A",
-                "Grid Stress": f"{(sum(stress_acc) / len(stress_acc)):.1f}" if stress_acc else "N/A",
-                "MR Mult.": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}x" if mr_mult_acc else "1.00x",
+                "Trans. Gap (mi)": f"{(sum(trans_acc) / len(trans_acc)):.2f}"
+                if trans_acc
+                else "N/A",
+                "Grid Stress": f"{(sum(stress_acc) / len(stress_acc)):.1f}"
+                if stress_acc
+                else "N/A",
+                "MR Mult.": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}x"
+                if mr_mult_acc
+                else "1.00x",
                 "ISO": "—",
                 "Regional Load": "—",
                 "Justice40 DAC": f"{j40_cnt}/{len(basket)} DAC",
@@ -956,7 +983,9 @@ def _render_comparison_panel(
         basket,
         key=lambda s: _safe_float(s.get("suitability_score"), -1.0),
     )
-    lead_name = normalize_text_field(lead_site.get("site_title") or lead_site.get("site_name"), "Finalist #1")
+    lead_name = normalize_text_field(
+        lead_site.get("site_title") or lead_site.get("site_name"), "Finalist #1"
+    )
     lead_score = _format_metric_number(lead_site.get("suitability_score"), decimals=1)
 
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
@@ -987,7 +1016,7 @@ def _render_comparison_panel(
 
     if count == 1:
         st.caption(
-            "1 finalist pinned — pin at least 1 more site (2–5 finalists) to unlock side-by-side winner highlights and leader deltas."
+            "1 finalist pinned — pin at least 1 more site (2-5 finalists) to unlock side-by-side winner highlights and leader deltas."
         )
     else:
         st.caption(

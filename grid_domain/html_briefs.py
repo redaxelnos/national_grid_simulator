@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from jinja2 import BaseLoader, Environment, select_autoescape
@@ -1169,7 +1169,7 @@ def _stress_badge(stress_score: float) -> tuple[str, str]:
 def _default_timestamp(generated_at: str | None) -> str:
     if generated_at:
         return str(generated_at)
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def render_site_brief_html(
@@ -1518,7 +1518,9 @@ def render_comparison_brief_html(
             if roi_val is not None
             else 6.0
         )
-        svg_roi_color = "#0d9488" if (roi_val is not None and roi_val >= 0 and is_viable) else "#be123c"
+        svg_roi_color = (
+            "#0d9488" if (roi_val is not None and roi_val >= 0 and is_viable) else "#be123c"
+        )
 
         suitability_delta_str = ""
         if len(sites) >= 2 and top_suitability_val is not None and math.isfinite(suitability_num):
@@ -1529,7 +1531,9 @@ def render_comparison_brief_html(
         if len(sites) >= 2 and best_net_capex_val is not None and math.isfinite(net_capex):
             net_capex_delta_str = _fmt_signed_currency_delta(net_capex - best_net_capex_val)
 
-        iso_code = _clean_text(site.get("site_iso_code") or fin.get("iso_code"), primary_iso_code or "N/A")
+        iso_code = _clean_text(
+            site.get("site_iso_code") or fin.get("iso_code"), primary_iso_code or "N/A"
+        )
         iso_name = _clean_text(site.get("site_iso_name"), iso_code)
         stress_badge_cls, stress_tier_lbl = _stress_badge(
             stress_num if math.isfinite(stress_num) else 50.0
@@ -1661,7 +1665,9 @@ def render_comparison_brief_html(
         "avg_dist_str": f"{(sum(dist_acc) / len(dist_acc)):.2f}" if dist_acc else "N/A",
         "avg_trans_str": f"{(sum(trans_acc) / len(trans_acc)):.2f}" if trans_acc else "N/A",
         "avg_stress_str": f"{(sum(stress_acc) / len(stress_acc)):.1f}" if stress_acc else "N/A",
-        "avg_mr_mult_str": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}" if mr_mult_acc else "1.00",
+        "avg_mr_mult_str": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}"
+        if mr_mult_acc
+        else "1.00",
         "avg_util_str": f"{(sum(util_acc) / len(util_acc)):.1f}" if util_acc else "15.0",
         "credit_count": credit_count,
     }
