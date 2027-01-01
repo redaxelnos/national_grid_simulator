@@ -1,8 +1,416 @@
 {
-  "generated_at": "2027-01-01 06:07 UTC",
+  "generated_at": "2027-01-01 06:36 UTC",
   "source": "https://api.eia.gov/v2/electricity/retail-sales/data/",
   "sector": "COM",
   "frequency": "monthly",
-  "states": {},
-  "warning": "EIA refresh skipped: HTTP 403: <HTML><HEAD> <TITLE>Access Denied</TITLE> </HEAD><BODY> <H1>Access Denied</H1>   You don't have permission to access \"http&#58;&#47;&#47;api&#45;a&#46;eia&#46;gov&#47;v2&#47;electr"
+  "states": {
+    "AK": {
+      "state_abbr": "AK",
+      "state_name": "Alaska",
+      "period": "2026-10",
+      "price_cents_kwh": 23.61,
+      "price_usd_kwh": 0.2361,
+      "units": "cents per kilowatt-hour"
+    },
+    "AL": {
+      "state_abbr": "AL",
+      "state_name": "Alabama",
+      "period": "2026-10",
+      "price_cents_kwh": 16.24,
+      "price_usd_kwh": 0.1624,
+      "units": "cents per kilowatt-hour"
+    },
+    "AR": {
+      "state_abbr": "AR",
+      "state_name": "Arkansas",
+      "period": "2026-10",
+      "price_cents_kwh": 11.22,
+      "price_usd_kwh": 0.1122,
+      "units": "cents per kilowatt-hour"
+    },
+    "AZ": {
+      "state_abbr": "AZ",
+      "state_name": "Arizona",
+      "period": "2026-10",
+      "price_cents_kwh": 11.66,
+      "price_usd_kwh": 0.1166,
+      "units": "cents per kilowatt-hour"
+    },
+    "CA": {
+      "state_abbr": "CA",
+      "state_name": "California",
+      "period": "2026-10",
+      "price_cents_kwh": 27.6,
+      "price_usd_kwh": 0.276,
+      "units": "cents per kilowatt-hour"
+    },
+    "CO": {
+      "state_abbr": "CO",
+      "state_name": "Colorado",
+      "period": "2026-10",
+      "price_cents_kwh": 12.76,
+      "price_usd_kwh": 0.1276,
+      "units": "cents per kilowatt-hour"
+    },
+    "CT": {
+      "state_abbr": "CT",
+      "state_name": "Connecticut",
+      "period": "2026-10",
+      "price_cents_kwh": 19.91,
+      "price_usd_kwh": 0.1991,
+      "units": "cents per kilowatt-hour"
+    },
+    "DC": {
+      "state_abbr": "DC",
+      "state_name": "District of Columbia",
+      "period": "2026-10",
+      "price_cents_kwh": 24.28,
+      "price_usd_kwh": 0.2428,
+      "units": "cents per kilowatt-hour"
+    },
+    "DE": {
+      "state_abbr": "DE",
+      "state_name": "Delaware",
+      "period": "2026-10",
+      "price_cents_kwh": 13.62,
+      "price_usd_kwh": 0.1362,
+      "units": "cents per kilowatt-hour"
+    },
+    "FL": {
+      "state_abbr": "FL",
+      "state_name": "Florida",
+      "period": "2026-10",
+      "price_cents_kwh": 11.79,
+      "price_usd_kwh": 0.1179,
+      "units": "cents per kilowatt-hour"
+    },
+    "GA": {
+      "state_abbr": "GA",
+      "state_name": "Georgia",
+      "period": "2026-10",
+      "price_cents_kwh": 11.26,
+      "price_usd_kwh": 0.1126,
+      "units": "cents per kilowatt-hour"
+    },
+    "HI": {
+      "state_abbr": "HI",
+      "state_name": "Hawaii",
+      "period": "2026-10",
+      "price_cents_kwh": 45.92,
+      "price_usd_kwh": 0.4592,
+      "units": "cents per kilowatt-hour"
+    },
+    "IA": {
+      "state_abbr": "IA",
+      "state_name": "Iowa",
+      "period": "2026-10",
+      "price_cents_kwh": 10.72,
+      "price_usd_kwh": 0.1072,
+      "units": "cents per kilowatt-hour"
+    },
+    "ID": {
+      "state_abbr": "ID",
+      "state_name": "Idaho",
+      "period": "2026-10",
+      "price_cents_kwh": 9.55,
+      "price_usd_kwh": 0.0955,
+      "units": "cents per kilowatt-hour"
+    },
+    "IL": {
+      "state_abbr": "IL",
+      "state_name": "Illinois",
+      "period": "2026-10",
+      "price_cents_kwh": 14.76,
+      "price_usd_kwh": 0.1476,
+      "units": "cents per kilowatt-hour"
+    },
+    "IN": {
+      "state_abbr": "IN",
+      "state_name": "Indiana",
+      "period": "2026-10",
+      "price_cents_kwh": 13.73,
+      "price_usd_kwh": 0.1373,
+      "units": "cents per kilowatt-hour"
+    },
+    "KS": {
+      "state_abbr": "KS",
+      "state_name": "Kansas",
+      "period": "2026-10",
+      "price_cents_kwh": 11.42,
+      "price_usd_kwh": 0.1142,
+      "units": "cents per kilowatt-hour"
+    },
+    "KY": {
+      "state_abbr": "KY",
+      "state_name": "Kentucky",
+      "period": "2026-10",
+      "price_cents_kwh": 12.33,
+      "price_usd_kwh": 0.1233,
+      "units": "cents per kilowatt-hour"
+    },
+    "LA": {
+      "state_abbr": "LA",
+      "state_name": "Louisiana",
+      "period": "2026-10",
+      "price_cents_kwh": 11.72,
+      "price_usd_kwh": 0.1172,
+      "units": "cents per kilowatt-hour"
+    },
+    "MA": {
+      "state_abbr": "MA",
+      "state_name": "Massachusetts",
+      "period": "2026-10",
+      "price_cents_kwh": 23.66,
+      "price_usd_kwh": 0.2366,
+      "units": "cents per kilowatt-hour"
+    },
+    "MD": {
+      "state_abbr": "MD",
+      "state_name": "Maryland",
+      "period": "2026-10",
+      "price_cents_kwh": 16.71,
+      "price_usd_kwh": 0.1671,
+      "units": "cents per kilowatt-hour"
+    },
+    "ME": {
+      "state_abbr": "ME",
+      "state_name": "Maine",
+      "period": "2026-10",
+      "price_cents_kwh": 20.62,
+      "price_usd_kwh": 0.2062,
+      "units": "cents per kilowatt-hour"
+    },
+    "MI": {
+      "state_abbr": "MI",
+      "state_name": "Michigan",
+      "period": "2026-10",
+      "price_cents_kwh": 15.97,
+      "price_usd_kwh": 0.1597,
+      "units": "cents per kilowatt-hour"
+    },
+    "MN": {
+      "state_abbr": "MN",
+      "state_name": "Minnesota",
+      "period": "2026-10",
+      "price_cents_kwh": 11.25,
+      "price_usd_kwh": 0.1125,
+      "units": "cents per kilowatt-hour"
+    },
+    "MO": {
+      "state_abbr": "MO",
+      "state_name": "Missouri",
+      "period": "2026-10",
+      "price_cents_kwh": 10.13,
+      "price_usd_kwh": 0.1013,
+      "units": "cents per kilowatt-hour"
+    },
+    "MS": {
+      "state_abbr": "MS",
+      "state_name": "Mississippi",
+      "period": "2026-10",
+      "price_cents_kwh": 13.96,
+      "price_usd_kwh": 0.1396,
+      "units": "cents per kilowatt-hour"
+    },
+    "MT": {
+      "state_abbr": "MT",
+      "state_name": "Montana",
+      "period": "2026-10",
+      "price_cents_kwh": 13.59,
+      "price_usd_kwh": 0.1359,
+      "units": "cents per kilowatt-hour"
+    },
+    "NC": {
+      "state_abbr": "NC",
+      "state_name": "North Carolina",
+      "period": "2026-10",
+      "price_cents_kwh": 11.37,
+      "price_usd_kwh": 0.1137,
+      "units": "cents per kilowatt-hour"
+    },
+    "ND": {
+      "state_abbr": "ND",
+      "state_name": "North Dakota",
+      "period": "2026-10",
+      "price_cents_kwh": 7.41,
+      "price_usd_kwh": 0.0741,
+      "units": "cents per kilowatt-hour"
+    },
+    "NE": {
+      "state_abbr": "NE",
+      "state_name": "Nebraska",
+      "period": "2026-10",
+      "price_cents_kwh": 8.9,
+      "price_usd_kwh": 0.089,
+      "units": "cents per kilowatt-hour"
+    },
+    "NH": {
+      "state_abbr": "NH",
+      "state_name": "New Hampshire",
+      "period": "2026-10",
+      "price_cents_kwh": 20.95,
+      "price_usd_kwh": 0.2095,
+      "units": "cents per kilowatt-hour"
+    },
+    "NJ": {
+      "state_abbr": "NJ",
+      "state_name": "New Jersey",
+      "period": "2026-10",
+      "price_cents_kwh": 16.89,
+      "price_usd_kwh": 0.1689,
+      "units": "cents per kilowatt-hour"
+    },
+    "NM": {
+      "state_abbr": "NM",
+      "state_name": "New Mexico",
+      "period": "2026-10",
+      "price_cents_kwh": 10.94,
+      "price_usd_kwh": 0.1094,
+      "units": "cents per kilowatt-hour"
+    },
+    "NV": {
+      "state_abbr": "NV",
+      "state_name": "Nevada",
+      "period": "2026-10",
+      "price_cents_kwh": 9.05,
+      "price_usd_kwh": 0.0905,
+      "units": "cents per kilowatt-hour"
+    },
+    "NY": {
+      "state_abbr": "NY",
+      "state_name": "New York",
+      "period": "2026-10",
+      "price_cents_kwh": 22.02,
+      "price_usd_kwh": 0.2202,
+      "units": "cents per kilowatt-hour"
+    },
+    "OH": {
+      "state_abbr": "OH",
+      "state_name": "Ohio",
+      "period": "2026-10",
+      "price_cents_kwh": 12.95,
+      "price_usd_kwh": 0.1295,
+      "units": "cents per kilowatt-hour"
+    },
+    "OK": {
+      "state_abbr": "OK",
+      "state_name": "Oklahoma",
+      "period": "2026-10",
+      "price_cents_kwh": 9.2,
+      "price_usd_kwh": 0.092,
+      "units": "cents per kilowatt-hour"
+    },
+    "OR": {
+      "state_abbr": "OR",
+      "state_name": "Oregon",
+      "period": "2026-10",
+      "price_cents_kwh": 10.11,
+      "price_usd_kwh": 0.1011,
+      "units": "cents per kilowatt-hour"
+    },
+    "PA": {
+      "state_abbr": "PA",
+      "state_name": "Pennsylvania",
+      "period": "2026-10",
+      "price_cents_kwh": 14.12,
+      "price_usd_kwh": 0.1412,
+      "units": "cents per kilowatt-hour"
+    },
+    "RI": {
+      "state_abbr": "RI",
+      "state_name": "Rhode Island",
+      "period": "2026-10",
+      "price_cents_kwh": 24.64,
+      "price_usd_kwh": 0.2464,
+      "units": "cents per kilowatt-hour"
+    },
+    "SC": {
+      "state_abbr": "SC",
+      "state_name": "South Carolina",
+      "period": "2026-10",
+      "price_cents_kwh": 11.98,
+      "price_usd_kwh": 0.1198,
+      "units": "cents per kilowatt-hour"
+    },
+    "SD": {
+      "state_abbr": "SD",
+      "state_name": "South Dakota",
+      "period": "2026-10",
+      "price_cents_kwh": 11.48,
+      "price_usd_kwh": 0.1148,
+      "units": "cents per kilowatt-hour"
+    },
+    "TN": {
+      "state_abbr": "TN",
+      "state_name": "Tennessee",
+      "period": "2026-10",
+      "price_cents_kwh": 12.65,
+      "price_usd_kwh": 0.1265,
+      "units": "cents per kilowatt-hour"
+    },
+    "TX": {
+      "state_abbr": "TX",
+      "state_name": "Texas",
+      "period": "2026-10",
+      "price_cents_kwh": 9.2,
+      "price_usd_kwh": 0.092,
+      "units": "cents per kilowatt-hour"
+    },
+    "UT": {
+      "state_abbr": "UT",
+      "state_name": "Utah",
+      "period": "2026-10",
+      "price_cents_kwh": 11.34,
+      "price_usd_kwh": 0.1134,
+      "units": "cents per kilowatt-hour"
+    },
+    "VA": {
+      "state_abbr": "VA",
+      "state_name": "Virginia",
+      "period": "2026-10",
+      "price_cents_kwh": 11.85,
+      "price_usd_kwh": 0.1185,
+      "units": "cents per kilowatt-hour"
+    },
+    "VT": {
+      "state_abbr": "VT",
+      "state_name": "Vermont",
+      "period": "2026-10",
+      "price_cents_kwh": 22.02,
+      "price_usd_kwh": 0.2202,
+      "units": "cents per kilowatt-hour"
+    },
+    "WA": {
+      "state_abbr": "WA",
+      "state_name": "Washington",
+      "period": "2026-10",
+      "price_cents_kwh": 12.3,
+      "price_usd_kwh": 0.123,
+      "units": "cents per kilowatt-hour"
+    },
+    "WI": {
+      "state_abbr": "WI",
+      "state_name": "Wisconsin",
+      "period": "2026-10",
+      "price_cents_kwh": 13.06,
+      "price_usd_kwh": 0.1306,
+      "units": "cents per kilowatt-hour"
+    },
+    "WV": {
+      "state_abbr": "WV",
+      "state_name": "West Virginia",
+      "period": "2026-10",
+      "price_cents_kwh": 12.12,
+      "price_usd_kwh": 0.1212,
+      "units": "cents per kilowatt-hour"
+    },
+    "WY": {
+      "state_abbr": "WY",
+      "state_name": "Wyoming",
+      "period": "2026-10",
+      "price_cents_kwh": 9.79,
+      "price_usd_kwh": 0.0979,
+      "units": "cents per kilowatt-hour"
+    }
+  }
 }
