@@ -402,6 +402,9 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
     monkeypatch.setattr(refresh_data, "REPO_ROOT", tmp_path)
     monkeypatch.delenv("EIA_API_KEY", raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("NREL_API_KEY", raising=False)
+    monkeypatch.delenv("AFDC_API_KEY", raising=False)
+    monkeypatch.delenv("DATA_GOV_API_KEY", raising=False)
 
     carto_resp = MagicMock(status_code=200, ok=True)
     with patch("scripts.refresh_data.requests.head", return_value=carto_resp):
@@ -409,10 +412,17 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
 
     assert rc == 0
     manifest = json.loads((tmp_path / "data_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["sources_checked"] == 3
+    assert manifest["sources_checked"] == 6
     assert manifest["sources_healthy"] == 1
     by_source = {d["source"]: d for d in manifest["datasets"]}
     assert by_source["eia_930_hourly_grid_load"]["status"] == "skipped_missing_secret"
+    assert (
+        by_source["eia_commercial_retail_electricity_rates"]["status"] == "skipped_missing_secret"
+    )
+    assert by_source["nlr_afdc_alt_fuel_stations_v1"]["status"] == "skipped_missing_secret"
+    assert (
+        by_source["federal_county_cost_benchmarks_artifact"]["status"] == "skipped_missing_artifact"
+    )
     assert by_source["supabase_postgis_transmission_lines"]["status"] == "skipped_missing_secret"
 
     monkeypatch.setenv("EIA_API_KEY", "unit-test-eia-key")
@@ -420,7 +430,9 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
 
     eia_resp = MagicMock(status_code=200, ok=True)
     eia_resp.raise_for_status.return_value = None
-    eia_resp.json.return_value = {"response": {"data": [{"value": 1000, "type": "D"}]}}
+    eia_resp.json.return_value = {
+        "response": {"data": [{"value": 1000, "type": "D", "period": "2026-01"}]}
+    }
 
     fake_cur = MagicMock()
     fake_cur.fetchone.return_value = (42,)
@@ -438,7 +450,7 @@ def test_refresh_data_reports_fallback_without_secrets_and_healthy_with_secrets(
 
     assert rc_live == 0
     manifest_live = json.loads((tmp_path / "data_manifest.json").read_text(encoding="utf-8"))
-    assert manifest_live["sources_healthy"] == 3
+    assert manifest_live["sources_healthy"] == 4
     assert "unit-test-eia-key" not in json.dumps(manifest_live)
     assert "unit-test-host" not in json.dumps(manifest_live)
 

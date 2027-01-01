@@ -60,6 +60,11 @@ try:
 except ImportError:
     _a11y_controls = None
 
+try:
+    from grid_domain import federal_benchmarks as _federal_benchmarks
+except ImportError:
+    _federal_benchmarks = None
+
 
 @dataclass(frozen=True)
 class SiteIndex:
@@ -857,6 +862,119 @@ def _build_comparative_analysis_dataframes(
     return pd.DataFrame(fin_rows), pd.DataFrame(grid_rows)
 
 
+def _build_rfp_benchmark_dataframes(
+    basket: list[dict[str, Any]],
+    rfp_intel_by_key: Mapping[str, Any],
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Build Federal Cost/Competitive Matrix, Provenance Audit Table, and RFP highlights."""
+    rows: list[dict[str, Any]] = []
+    prov_rows: list[dict[str, str]] = []
+    seen_prov: set[tuple[str, str, str]] = set()
+    highlights: list[str] = []
+
+    for idx, site in enumerate(basket, start=1):
+        s_key = make_site_key(site)
+        intel = rfp_intel_by_key.get(s_key)
+        if intel is None:
+            continue
+        data = intel.to_dict() if hasattr(intel, "to_dict") else dict(intel)
+        title = normalize_text_field(
+            site.get("site_title") or site.get("site_name"), f"Site #{idx}"
+        )
+        cost = data.get("cost_index") or {}
+        tariff = data.get("tariff") or {}
+        comp = data.get("competition") or {}
+        demo = data.get("demographics") or {}
+        adj = data.get("adjusted_capex") or {}
+
+        wage_r = _safe_float(cost.get("electrical_wage_ratio"), math.nan)
+        e_rate = _safe_float(tariff.get("energy_rate_kwh"), math.nan)
+        d_rate = _safe_float(tariff.get("demand_charge_kw"), math.nan)
+        hhi_v = _safe_float(comp.get("network_hhi"), math.nan)
+        open_v = _safe_float(comp.get("open_network_port_share_pct"), math.nan)
+        mhi_v = _safe_float(demo.get("median_household_income"), math.nan)
+        mu_v = _safe_float(demo.get("multi_unit_10plus_share_pct"), math.nan)
+
+        tariff_str = (
+            f"${e_rate:.4f}/kWh" + (f" + ${d_rate:.2f}/kW" if math.isfinite(d_rate) else "")
+            if math.isfinite(e_rate)
+            else "ISO Preset"
+        )
+        rows.append(
+            {
+                "Site Name": title,
+                "County FIPS": str(data.get("county_fips") or "Unresolved"),
+                "QCEW Level": str(cost.get("resolution_level") or "unverified"),
+                "Elec. Wage Ratio": f"{wage_r:.2f}x" if math.isfinite(wage_r) else "Unverified",
+                "PPI-Adj. Gross CAPEX": _fmt_currency_compact(adj.get("adjusted_gross_capex"))
+                if adj.get("applied")
+                else "Unadjusted",
+                "PPI-Adj. Net CAPEX": _fmt_currency_compact(adj.get("adjusted_net_capex"))
+                if adj.get("applied")
+                else "Unadjusted",
+                "CAPEX Δ vs Base": f"{float(adj.get('capex_delta_pct', 0.0)):+.1f}%"
+                if adj.get("applied")
+                else "0.0%",
+                "Verified Tariff": tariff_str,
+                "Tariff Source": str(tariff.get("source") or "Unverified"),
+                "Active DCFC (5/15/25 mi)": (
+                    f"{int(comp.get('active_dcfc_ports_5mi', 0))} / "
+                    f"{int(comp.get('active_dcfc_ports_15mi', 0))} / "
+                    f"{int(comp.get('active_dcfc_ports_25mi', 0))} ports"
+                    if comp.get("status") == "VERIFIED"
+                    else "Click Fetch Live"
+                ),
+                "Planned Pipeline (15/25 mi)": (
+                    f"{int(comp.get('planned_stations_15mi', 0))} / {int(comp.get('planned_stations_25mi', 0))} stn"
+                    if comp.get("status") == "VERIFIED"
+                    else "Click Fetch Live"
+                ),
+                "Market HHI / Open-Net %": (
+                    f"{hhi_v:.0f} / {open_v:.0f}%"
+                    if (
+                        comp.get("status") == "VERIFIED"
+                        and math.isfinite(hhi_v)
+                        and math.isfinite(open_v)
+                    )
+                    else "N/A"
+                ),
+                "County MHI / 10+ Unit %": (
+                    f"${round(mhi_v):,} / {mu_v:.1f}%"
+                    if (
+                        demo.get("status") == "VERIFIED"
+                        and math.isfinite(mhi_v)
+                        and math.isfinite(mu_v)
+                    )
+                    else "Click Fetch Live"
+                ),
+            }
+        )
+        highlights.extend(
+            f"**{title}:** {b}" for b in list(data.get("justification_bullets") or [])[:3]
+        )
+        for p in data.get("provenance") or []:
+            if isinstance(p, Mapping):
+                sig = (
+                    str(p.get("domain", "")),
+                    str(p.get("identifier", "")),
+                    str(p.get("vintage", "")),
+                )
+                if sig not in seen_prov:
+                    seen_prov.add(sig)
+                    prov_rows.append(
+                        {
+                            "Domain": str(p.get("domain", "")),
+                            "Agency": str(p.get("agency", "")),
+                            "Dataset / Series": str(p.get("dataset", "")),
+                            "Identifier": str(p.get("identifier", "")),
+                            "Vintage": str(p.get("vintage", "")),
+                            "Status": str(p.get("status", "")),
+                        }
+                    )
+
+    return pd.DataFrame(rows), pd.DataFrame(prov_rows), highlights
+
+
 def _render_comparison_panel(
     basket: list[dict[str, Any]],
     primary_iso_code: str,
@@ -886,17 +1004,42 @@ def _render_comparison_panel(
         enriched = enrich_dataframe_with_financials(basket_df, assumptions=active_assumptions)
         return export_shortlist_geojson(enriched)
 
+    rfp_cache: dict[str, Any] = st.session_state.get("comparison_rfp_intel_cache") or {}
+    rfp_intel_by_key: dict[str, Any] = {}
+    if _federal_benchmarks is not None and basket:
+        for site, fin in zip(basket, fin_list, strict=True):
+            s_key = make_site_key(site)
+            if s_key in rfp_cache:
+                rfp_intel_by_key[s_key] = rfp_cache[s_key]
+            else:
+                # Zero-latency read from cached local federal artifacts (no live HTTP on passive reruns)
+                rfp_intel_by_key[s_key] = _federal_benchmarks.evaluate_site_federal_intelligence(
+                    site, financials=fin, allow_live_api=False
+                )
+
     def _build_cmp_html_brief_payload() -> bytes:
         if not basket:
             return b""
-        return render_comparison_brief_html(
-            basket,
-            financials_list=fin_list,
-            assumptions=active_assumptions,
-            primary_iso_code=primary_iso_code,
-            best_flags=best_flags,
-            site_key_fn=make_site_key,
-        ).encode("utf-8")
+        try:
+            html_out = render_comparison_brief_html(
+                basket,
+                financials_list=fin_list,
+                assumptions=active_assumptions,
+                primary_iso_code=primary_iso_code,
+                best_flags=best_flags,
+                site_key_fn=make_site_key,
+                rfp_intel_by_key=rfp_intel_by_key or None,
+            )
+        except TypeError:
+            html_out = render_comparison_brief_html(
+                basket,
+                financials_list=fin_list,
+                assumptions=active_assumptions,
+                primary_iso_code=primary_iso_code,
+                best_flags=best_flags,
+                site_key_fn=make_site_key,
+            )
+        return html_out.encode("utf-8")
 
     title_col, csv_col, geo_col, html_col, clear_col = st.columns([2.6, 1.15, 1.25, 1.35, 0.85])
     with title_col:
@@ -1112,16 +1255,66 @@ def _render_comparison_panel(
     )
     tabs_fn = getattr(st, "tabs", None)
     if callable(tabs_fn):
-        fin_tab, grid_tab = tabs_fn(
+        fin_tab, grid_tab, rfp_tab = tabs_fn(
             [
                 "💵 Full CAPEX & 5-Year Pro-Forma Matrix",
                 "⚡ Spatial, Grid Telemetry & Policy Matrix",
+                "🏛️ Federal Cost Index, Tariffs & Competitive RFP",
             ]
         )
         with fin_tab:
             st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
         with grid_tab:
             st.dataframe(grid_matrix_df, width="stretch", hide_index=True)
+        with rfp_tab:
+            if _federal_benchmarks is None:
+                st.info(
+                    "Upload `grid_domain/federal_benchmarks.py` and run `scripts/refresh_federal_benchmarks.py` "
+                    "to enable county BLS QCEW/PPI cost indices, live OpenEI/EIA tariffs, and NLR AFDC competitive analysis."
+                )
+            else:
+                fetch_col, info_col = st.columns([1.6, 3.4])
+                with fetch_col:
+                    if st.button(
+                        "Fetch Live Federal & Competitive Data",
+                        key="comparison_fetch_live_rfp_btn",
+                        width="stretch",
+                        help="Queries Census Geocoder, BLS QCEW/PPI, OpenEI URDB / EIA v2, NLR AFDC (Active + Planned DCFC), and Census ACS 5-Year for pinned finalists.",
+                    ):
+                        with st.spinner(
+                            "Fetching live federal cost indices, tariffs, and AFDC competitive landscape..."
+                        ):
+                            rfp_cache = st.session_state.setdefault(
+                                "comparison_rfp_intel_cache", {}
+                            )
+                            for site, fin in zip(basket, fin_list, strict=True):
+                                s_key = make_site_key(site)
+                                rfp_cache[s_key] = (
+                                    _federal_benchmarks.evaluate_site_federal_intelligence(
+                                        site, financials=fin, allow_live_api=True
+                                    )
+                                )
+                        st.rerun()
+                with info_col:
+                    st.caption(
+                        "County BLS QCEW & EIA state tables load instantly from `data/` artifacts when present. "
+                        "Click **Fetch Live Federal & Competitive Data** to pull live OpenEI URDB tariffs, NLR AFDC active/planned DCFC competitors, and Census ACS demographics—also included in the Executive HTML Brief export."
+                    )
+
+                rfp_df, prov_df, rfp_highlights = _build_rfp_benchmark_dataframes(
+                    basket, rfp_intel_by_key
+                )
+                if not rfp_df.empty:
+                    st.dataframe(rfp_df, width="stretch", hide_index=True)
+                if rfp_highlights:
+                    st.markdown("**Traceable RFP Justification Points**")
+                    for item in rfp_highlights:
+                        st.markdown(f"- {item}")
+                if not prov_df.empty:
+                    with st.expander(
+                        "Data Provenance & Audit Trail (Federal / State Sources)", expanded=False
+                    ):
+                        st.dataframe(prov_df, width="stretch", hide_index=True)
     else:
         st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
         st.dataframe(grid_matrix_df, width="stretch", hide_index=True)

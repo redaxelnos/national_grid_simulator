@@ -13,6 +13,11 @@ from typing import Any
 
 from grid_domain.capex import ARCHITECTURE_MODULAR, calculate_capex
 
+try:
+    from grid_domain import federal_benchmarks as _federal_benchmarks
+except ImportError:
+    _federal_benchmarks = None
+
 # Regional Commercial Electricity Rate Presets ($/kWh, blended heuristic defaults)
 ISO_COMMERCIAL_RATE_PRESETS: dict[str, float] = {
     "CISO": 0.26,
@@ -78,6 +83,10 @@ class FinancialAssumptions:
     utilization_pct: float | None = None
     retail_price_kwh: float | None = None
     utility_cost_kwh: float | None = None
+    demand_charge_kw_mo: float | None = None
+    peak_coincidence_pct: float | None = None
+    monthly_fixed_utility_charge: float = DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE
+    apply_county_cost_index: bool = False
 
     @classmethod
     def from_mapping(
@@ -110,6 +119,13 @@ class FinancialAssumptions:
         monthly_om = max(
             0.0, _safe_float(raw.get("monthly_om_per_port"), DEFAULT_MONTHLY_OM_PER_PORT)
         )
+        fixed_charge = max(
+            0.0,
+            _safe_float(
+                raw.get("monthly_fixed_utility_charge"), DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE
+            ),
+        )
+        apply_county_cost = bool(raw.get("apply_county_cost_index", False))
 
         def _opt_float(key: str) -> float | None:
             val = raw.get(key)
@@ -131,6 +147,10 @@ class FinancialAssumptions:
             utilization_pct=_opt_float("utilization_pct"),
             retail_price_kwh=_opt_float("retail_price_kwh"),
             utility_cost_kwh=_opt_float("utility_cost_kwh"),
+            demand_charge_kw_mo=_opt_float("demand_charge_kw_mo"),
+            peak_coincidence_pct=_opt_float("peak_coincidence_pct"),
+            monthly_fixed_utility_charge=fixed_charge,
+            apply_county_cost_index=apply_county_cost,
         )
 
 
@@ -214,18 +234,7 @@ def calculate_payback_metrics(
     peak_coincidence_pct: float = DEFAULT_PEAK_COINCIDENCE_PCT,
     monthly_fixed_utility_charge: float = DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
 ) -> dict[str, Any]:
-    """Calculate annual energy dispensed, revenue, utility/O&M costs, NOI, payback, and 5-year ROI.
-
-    Models volumetric energy cost, monthly peak demand charges (via billed monthly
-    peak kW derived from nameplate capacity and peak coincidence factor), optional
-    fixed monthly utility charges, and monthly per-port O&M.
-
-    Guards against negative, NaN, or infinite inputs and division by zero when
-    annual NOI is zero or negative (returning ``is_viable=False`` and
-    ``simple_payback_years=None``), when net CAPEX is zero or negative (returning
-    ``five_year_roi_pct=None``), or when annual energy dispensed is zero (returning
-    ``effective_utility_cost_kwh=None`` and ``load_factor_pct=0.0``).
-    """
+    """Calculate annual energy dispensed, revenue, utility/O&M costs, NOI, payback, and 5-year ROI."""
     ports_val = max(0, int(ports))
     power_val = max(0.0, _safe_float(power_kw, 0.0))
     net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
@@ -297,14 +306,65 @@ def calculate_payback_metrics(
     }
 
 
+def _extract_county_cost_multipliers(
+    site: Mapping[str, Any],
+    federal_intel: Any = None,
+) -> tuple[float, float, float, bool, str, str]:
+    """Return (hw_mult, civ_mult, mr_mult, applied, county_fips, formula_note) from cached federal indices."""
+    cost_obj = None
+    if federal_intel is not None:
+        if isinstance(federal_intel, Mapping):
+            cost_obj = federal_intel.get("cost_index")
+        else:
+            cost_obj = getattr(federal_intel, "cost_index", None)
+    elif _federal_benchmarks is not None:
+        tract = str(site.get("tract_geoid") or "").strip()
+        county_fips = "".join(ch for ch in tract if ch.isdigit())[:5]
+        if len(county_fips) == 5:
+            cost_obj = _federal_benchmarks.resolve_county_cost_index(
+                county_fips, allow_live_api=False
+            )
+
+    if cost_obj is None:
+        return 1.0, 1.0, 1.0, False, "", "Unadjusted national baseline"
+
+    def _get(field: str) -> Any:
+        return (
+            cost_obj.get(field) if isinstance(cost_obj, Mapping) else getattr(cost_obj, field, None)
+        )
+
+    hw_m = _get("hardware_multiplier")
+    civ_m = _get("civil_multiplier")
+    mr_m = _get("make_ready_multiplier")
+    fips = str(_get("county_fips") or "")
+    q_period = str(_get("qcew_period") or "")
+    res_lvl = str(_get("resolution_level") or "")
+
+    if hw_m is None and civ_m is None and mr_m is None:
+        return 1.0, 1.0, 1.0, False, fips, "No verified county/PPI multipliers available"
+
+    eff_hw = _safe_float(hw_m, 1.0)
+    eff_civ = _safe_float(civ_m, 1.0)
+    eff_mr = _safe_float(mr_m, 1.0)
+    note = (
+        f"BLS QCEW ({res_lvl or 'county'}, {q_period or 'cached'}) + BLS PPI "
+        f"[HW x{eff_hw:.3f}, Civil x{eff_civ:.3f}, MR x{eff_mr:.3f}]"
+    )
+    return eff_hw, eff_civ, eff_mr, True, fips, note
+
+
 def compute_site_financial_summary(
     site: Mapping[str, Any],
     assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
+    *,
+    federal_intel: Any = None,
 ) -> dict[str, Any]:
     """Compute unified CAPEX, Section 30C credit, NOI, payback, and 5-year ROI for a site.
 
     Matches the exact math rendered in ``grid_domain.dossier._render_candidate_dossier``
     so exported CSVs, GeoJSON properties, and HTML briefs stay consistent with the UI.
+    Preserves exact baseline behavior unless ``apply_county_cost_index=True``,
+    ``demand_charge_kw_mo``, or ``federal_intel`` is explicitly provided.
     """
     cfg = FinancialAssumptions.from_mapping(assumptions)
 
@@ -325,14 +385,36 @@ def compute_site_financial_summary(
         is_30c_eligible=bool(cfg.apply_30c and eligible_for_30c),
         tract_verified=True,
     )
+
+    hardware_cost = float(capex.hardware_cost)
+    civil_cost = float(capex.civil_cost)
+    make_ready_cost = float(capex.make_ready_cost)
+    gross_capex = float(capex.gross_capex)
+    county_cost_applied = False
+    county_fips = ""
+    county_cost_formula = "Unadjusted national baseline"
+
+    if cfg.apply_county_cost_index:
+        hw_m, civ_m, mr_m, applied, fips, formula_note = _extract_county_cost_multipliers(
+            site, federal_intel=federal_intel
+        )
+        county_fips = fips
+        county_cost_formula = formula_note
+        if applied:
+            hardware_cost = round(hardware_cost * hw_m, 2)
+            civil_cost = round(civil_cost * civ_m, 2)
+            make_ready_cost = round(make_ready_cost * mr_m, 2)
+            gross_capex = round(hardware_cost + civil_cost + make_ready_cost, 2)
+            county_cost_applied = True
+
     tax_credit = calculate_national_section_30c_credit(
-        gross_capex=capex.gross_capex,
+        gross_capex=gross_capex,
         ports=cfg.ports,
         pwa_met=cfg.pwa_met,
         is_j40_dac=eligible_for_30c,
         apply_credit=cfg.apply_30c,
     )
-    net_capex = max(0.0, capex.gross_capex - tax_credit)
+    net_capex = max(0.0, gross_capex - tax_credit)
 
     site_defaults = estimate_national_site_defaults(dist_miles=dist_miles, iso_code=iso_code)
     utilization_pct = (
@@ -350,6 +432,72 @@ def compute_site_financial_summary(
         if cfg.utility_cost_kwh is not None
         else float(site_defaults["utility_rate_kwh"])
     )
+    demand_charge_kw_mo = (
+        float(cfg.demand_charge_kw_mo) if cfg.demand_charge_kw_mo is not None else 0.0
+    )
+    peak_coincidence_pct = (
+        float(cfg.peak_coincidence_pct)
+        if cfg.peak_coincidence_pct is not None
+        else float(site_defaults["peak_coincidence_pct"])
+    )
+    monthly_fixed_utility = float(cfg.monthly_fixed_utility_charge)
+
+    tariff_source = "ISO Commercial Preset"
+    tariff_vintage = ""
+    if federal_intel is not None:
+        t_obj = (
+            federal_intel.get("tariff")
+            if isinstance(federal_intel, Mapping)
+            else getattr(federal_intel, "tariff", None)
+        )
+        if t_obj is not None:
+            t_status = (
+                t_obj.get("status") if isinstance(t_obj, Mapping) else getattr(t_obj, "status", "")
+            )
+            t_rate = (
+                t_obj.get("energy_rate_kwh")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "energy_rate_kwh", None)
+            )
+            t_dem = (
+                t_obj.get("demand_charge_kw")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "demand_charge_kw", None)
+            )
+            t_fix = (
+                t_obj.get("fixed_monthly_charge")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "fixed_monthly_charge", None)
+            )
+            if t_status == "VERIFIED":
+                tariff_source = str(
+                    t_obj.get("source")
+                    if isinstance(t_obj, Mapping)
+                    else getattr(t_obj, "source", "")
+                )
+                tariff_vintage = str(
+                    t_obj.get("vintage")
+                    if isinstance(t_obj, Mapping)
+                    else getattr(t_obj, "vintage", "")
+                )
+                if (
+                    cfg.utility_cost_kwh is None
+                    and t_rate is not None
+                    and math.isfinite(float(t_rate))
+                ):
+                    utility_cost_kwh = float(t_rate)
+                if (
+                    cfg.demand_charge_kw_mo is None
+                    and t_dem is not None
+                    and math.isfinite(float(t_dem))
+                ):
+                    demand_charge_kw_mo = float(t_dem)
+                if (
+                    monthly_fixed_utility == 0.0
+                    and t_fix is not None
+                    and math.isfinite(float(t_fix))
+                ):
+                    monthly_fixed_utility = max(0.0, float(t_fix))
 
     payback = calculate_payback_metrics(
         ports=cfg.ports,
@@ -359,6 +507,9 @@ def compute_site_financial_summary(
         retail_price_kwh=retail_price_kwh,
         utility_cost_kwh=utility_cost_kwh,
         monthly_om_per_port=cfg.monthly_om_per_port,
+        demand_charge_kw_mo=demand_charge_kw_mo,
+        peak_coincidence_pct=peak_coincidence_pct,
+        monthly_fixed_utility_charge=monthly_fixed_utility,
     )
 
     simple_payback = (
@@ -373,20 +524,29 @@ def compute_site_financial_summary(
     )
 
     return {
-        "gross_capex": round(float(capex.gross_capex), 2),
+        "gross_capex": round(gross_capex, 2),
         "section_30c_credit": round(float(tax_credit), 2),
         "net_capex": round(float(net_capex), 2),
         "annual_noi": round(float(payback["annual_noi"]), 2),
         "simple_payback_years": simple_payback,
         "five_year_roi_pct": five_year_roi,
         "total_mw": capex.total_mw,
-        "civil_cost": round(float(capex.civil_cost), 2),
-        "make_ready_cost": round(float(capex.make_ready_cost), 2),
+        "civil_cost": round(civil_cost, 2),
+        "make_ready_cost": round(make_ready_cost, 2),
         "make_ready_multiplier": capex.make_ready_multiplier,
-        "hardware_cost": round(float(capex.hardware_cost), 2),
+        "hardware_cost": round(hardware_cost, 2),
         "annual_kwh": round(float(payback["annual_kwh"]), 2),
         "annual_revenue": round(float(payback["annual_revenue"]), 2),
         "annual_energy_cost": round(float(payback["annual_energy_cost"]), 2),
+        "annual_demand_cost": round(float(payback["annual_demand_cost"]), 2),
+        "annual_fixed_utility_cost": round(float(payback["annual_fixed_utility_cost"]), 2),
+        "billed_peak_kw": round(float(payback["billed_peak_kw"]), 2),
+        "load_factor_pct": round(float(payback["load_factor_pct"]), 1),
+        "effective_utility_cost_kwh": (
+            round(float(payback["effective_utility_cost_kwh"]), 4)
+            if payback["effective_utility_cost_kwh"] is not None
+            else None
+        ),
         "annual_om_cost": round(float(payback["annual_om_cost"]), 2),
         "annual_operating_cost": round(float(payback["annual_operating_cost"]), 2),
         "five_year_net_profit": round(float(payback["five_year_net_profit"]), 2),
@@ -397,11 +557,19 @@ def compute_site_financial_summary(
         "utilization_pct": round(utilization_pct, 1),
         "default_utilization_pct": float(site_defaults["utilization_pct"]),
         "retail_price_kwh": round(retail_price_kwh, 2),
-        "utility_cost_kwh": round(utility_cost_kwh, 2),
+        "utility_cost_kwh": round(utility_cost_kwh, 4),
         "default_utility_rate_kwh": float(site_defaults["utility_rate_kwh"]),
+        "demand_charge_kw_mo": round(demand_charge_kw_mo, 2),
+        "peak_coincidence_pct": round(peak_coincidence_pct, 1),
+        "monthly_fixed_utility_charge": round(monthly_fixed_utility, 2),
         "monthly_om_per_port": round(cfg.monthly_om_per_port, 2),
         "pwa_met": cfg.pwa_met,
         "apply_30c": cfg.apply_30c,
         "eligible_for_30c": eligible_for_30c,
         "iso_code": site_defaults["iso_code"],
+        "county_cost_applied": county_cost_applied,
+        "county_fips": county_fips,
+        "county_cost_formula": county_cost_formula,
+        "tariff_source": tariff_source,
+        "tariff_vintage": tariff_vintage,
     }

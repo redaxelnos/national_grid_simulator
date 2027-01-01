@@ -6,7 +6,23 @@ from typing import Any
 
 from grid_domain import capex, copy, dossier, html_briefs, iso, legends, metrics, payback
 
-_SUBMODULES = (capex, copy, dossier, html_briefs, iso, legends, metrics, payback)
+try:
+    from grid_domain import federal_benchmarks
+
+    _SUBMODULES = (
+        capex,
+        copy,
+        dossier,
+        federal_benchmarks,
+        html_briefs,
+        iso,
+        legends,
+        metrics,
+        payback,
+    )
+except ImportError:
+    federal_benchmarks = None  # type: ignore[assignment]
+    _SUBMODULES = (capex, copy, dossier, html_briefs, iso, legends, metrics, payback)
 
 
 def __getattr__(name: str) -> Any:

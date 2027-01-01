@@ -746,6 +746,67 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         </svg>
       </section>
 
+      {% if site_rfp %}
+      <section class="section-card avoid-break">
+        <h2>
+          <span>4. Federal County Cost Index, Tariff &amp; Competitive Landscape</span>
+          <span class="section-tag">Source-Traceable RFP Intelligence</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark Category</th>
+                <th>Verified Value</th>
+                <th>Provenance / Vintage</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>County Electrical Labor (BLS QCEW)</td>
+                <td>{{ site_rfp.wage_ratio_str }} ({{ site_rfp.county_label }})</td>
+                <td>{{ site_rfp.resolution_level }} · {{ site_rfp.qcew_period }}</td>
+                <td>{{ site_rfp.cost_status }}</td>
+              </tr>
+              <tr>
+                <td>County &amp; PPI-Adjusted CAPEX</td>
+                <td>Gross {{ site_rfp.adj_gross_str }} ({{ site_rfp.capex_delta_str }}) · Net {{ site_rfp.adj_net_str }}</td>
+                <td>{{ site_rfp.formula_note }}</td>
+                <td>{{ site_rfp.cost_status }}</td>
+              </tr>
+              <tr>
+                <td>Commercial Utility Tariff</td>
+                <td>{{ site_rfp.tariff_rate_str }}</td>
+                <td>{{ site_rfp.tariff_source_detail }}</td>
+                <td>{{ site_rfp.tariff_status }}</td>
+              </tr>
+              <tr>
+                <td>Competitive DCFC &amp; Planned Pipeline</td>
+                <td>Active 5/15/25 mi: {{ site_rfp.active_ports_ring_str }} · Planned 15/25 mi: {{ site_rfp.planned_ring_str }}</td>
+                <td>HHI / Open-Net: {{ site_rfp.hhi_open_str }}</td>
+                <td>{{ site_rfp.comp_status }}</td>
+              </tr>
+              <tr>
+                <td>County Demand Profile (Census ACS)</td>
+                <td>{{ site_rfp.acs_summary_str }}</td>
+                <td>U.S. Census Bureau ACS 5-Year</td>
+                <td>{{ site_rfp.acs_status }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        {% if site_rfp.bullets %}
+        <div class="callout" role="note">
+          <strong>RFP Justification Summary:</strong>
+          {% for b in site_rfp.bullets %}
+          <div>&bull; {{ b }}</div>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </section>
+      {% endif %}
+
       <footer class="disclaimer">
         <strong>Heuristic Planning Disclaimer:</strong>
         Financial figures in this brief are editable heuristic planning estimates generated from
@@ -1067,6 +1128,92 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         </div>
       </section>
 
+      {% if rfp_rows %}
+      <section class="section-card">
+        <h2>
+          <span>4. County Cost Index, Live Tariff &amp; Competitive Market Analysis</span>
+          <span class="section-tag">Federal / State RFP Justification</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Site Name</th>
+                <th>County / FIPS</th>
+                <th class="num">QCEW 238210 Ratio</th>
+                <th class="num">PPI-Adj. Gross CAPEX</th>
+                <th class="num">PPI-Adj. Net CAPEX</th>
+                <th>Verified Tariff (Source)</th>
+                <th class="num">Active DCFC (5/15/25 mi)</th>
+                <th class="num">Planned (15/25 mi)</th>
+                <th class="num">HHI / Open-Net %</th>
+                <th>Census ACS Demand</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for r in rfp_rows %}
+              <tr>
+                <td><strong>{{ r.site_title }}</strong></td>
+                <td>{{ r.county_label }}<span class="delta-pill">{{ r.resolution_level }}</span></td>
+                <td class="num">{{ r.wage_ratio_str }}<span class="delta-pill">{{ r.qcew_period }}</span></td>
+                <td class="num">{{ r.adj_gross_str }}<span class="delta-pill">{{ r.capex_delta_str }}</span></td>
+                <td class="num">{{ r.adj_net_str }}</td>
+                <td>{{ r.tariff_rate_str }}<span class="delta-pill">{{ r.tariff_source_detail }}</span></td>
+                <td class="num">{{ r.active_ports_ring_str }}</td>
+                <td class="num">{{ r.planned_ring_str }}</td>
+                <td class="num">{{ r.hhi_open_str }}</td>
+                <td>{{ r.acs_summary_str }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if rfp_justifications %}
+        <div class="callout" role="note">
+          <strong>Traceable RFP Justification Highlights:</strong>
+          {% for item in rfp_justifications %}
+          <div>&bull; <strong>{{ item.site_title }}:</strong> {{ item.bullet }}</div>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if provenance_rows %}
+      <section class="section-card avoid-break">
+        <h2>
+          <span>5. Federal &amp; State Data Provenance Audit Trail</span>
+          <span class="section-tag">Source Verification Registry</span>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Analytical Domain</th>
+                <th>Source Agency</th>
+                <th>Dataset / API Series</th>
+                <th>Identifier</th>
+                <th>Vintage / Period</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for p in provenance_rows %}
+              <tr>
+                <td><strong>{{ p.domain }}</strong></td>
+                <td>{{ p.agency }}</td>
+                <td>{{ p.dataset }}</td>
+                <td>{{ p.identifier }}</td>
+                <td>{{ p.vintage }}</td>
+                <td>{{ p.status }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {% endif %}
+
       <footer class="disclaimer">
         <strong>Heuristic Planning Disclaimer:</strong>
         All CAPEX, IRS Section 30C, annual NOI, simple payback, and 5-year ROI figures are editable
@@ -1172,11 +1319,136 @@ def _default_timestamp(generated_at: str | None) -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _rfp_to_dict(intel: Any) -> dict[str, Any]:
+    if intel is None:
+        return {}
+    if isinstance(intel, Mapping):
+        return dict(intel)
+    to_dict_fn = getattr(intel, "to_dict", None)
+    if callable(to_dict_fn):
+        return dict(to_dict_fn())
+    return {}
+
+
+def _format_rfp_intel_row(
+    site_title: str, intel: Any
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    data = _rfp_to_dict(intel)
+    if not data:
+        return None, []
+    cost = data.get("cost_index") or {}
+    tariff = data.get("tariff") or {}
+    comp = data.get("competition") or {}
+    demo = data.get("demographics") or {}
+    adj = data.get("adjusted_capex") or {}
+
+    fips = _clean_text(data.get("county_fips") or cost.get("county_fips"), "N/A")
+    c_name = _clean_text(cost.get("county_name"), f"FIPS {fips}" if fips != "N/A" else "Unresolved")
+    wage_r = _safe_float(cost.get("electrical_wage_ratio"), math.nan)
+    wage_ratio_str = f"{wage_r:.2f}x" if math.isfinite(wage_r) else "Unverified"
+
+    adj_applied = bool(adj.get("applied"))
+    adj_gross_str = _fmt_currency(adj.get("adjusted_gross_capex")) if adj_applied else "Unadjusted"
+    adj_net_str = _fmt_currency(adj.get("adjusted_net_capex")) if adj_applied else "Unadjusted"
+    delta_pct = _safe_float(adj.get("capex_delta_pct"), math.nan)
+    capex_delta_str = (
+        f"{delta_pct:+.1f}% vs base" if (adj_applied and math.isfinite(delta_pct)) else "Baseline"
+    )
+
+    e_rate = _safe_float(tariff.get("energy_rate_kwh"), math.nan)
+    d_rate = _safe_float(tariff.get("demand_charge_kw"), math.nan)
+    if math.isfinite(e_rate):
+        tariff_rate_str = (
+            f"${e_rate:.4f}/kWh + ${d_rate:.2f}/kW"
+            if math.isfinite(d_rate)
+            else f"${e_rate:.4f}/kWh"
+        )
+    else:
+        tariff_rate_str = "ISO Preset"
+    t_src = _clean_text(tariff.get("source"), "Unverified")
+    t_vint = _clean_text(tariff.get("vintage"), "")
+    t_util = _clean_text(tariff.get("utility_name"), "")
+    tariff_source_detail = " · ".join(p for p in (t_src, t_util, t_vint) if p)
+
+    if comp.get("status") == "VERIFIED":
+        active_ports_ring_str = (
+            f"{int(comp.get('active_dcfc_ports_5mi', 0))} / "
+            f"{int(comp.get('active_dcfc_ports_15mi', 0))} / "
+            f"{int(comp.get('active_dcfc_ports_25mi', 0))} ports"
+        )
+        planned_ring_str = (
+            f"{int(comp.get('planned_stations_15mi', 0))} stn / "
+            f"{int(comp.get('planned_stations_25mi', 0))} stn"
+        )
+        hhi_val = _safe_float(comp.get("network_hhi"), math.nan)
+        open_val = _safe_float(comp.get("open_network_port_share_pct"), math.nan)
+        hhi_str = f"HHI {hhi_val:.0f}" if math.isfinite(hhi_val) else "No active"
+        open_str = f"{open_val:.0f}% open" if math.isfinite(open_val) else "N/A"
+        hhi_open_str = f"{hhi_str} · {open_str}"
+    else:
+        active_ports_ring_str = "Unverified"
+        planned_ring_str = "Unverified"
+        hhi_open_str = "Unverified"
+
+    if demo.get("status") == "VERIFIED":
+        pop_val = demo.get("population")
+        mhi_val = _safe_float(demo.get("median_household_income"), math.nan)
+        mu_val = _safe_float(demo.get("multi_unit_10plus_share_pct"), math.nan)
+        acs_parts = []
+        if pop_val:
+            acs_parts.append(f"Pop {int(pop_val):,}")
+        if math.isfinite(mhi_val):
+            acs_parts.append(f"MHI ${round(mhi_val):,}")
+        if math.isfinite(mu_val):
+            acs_parts.append(f"{mu_val:.1f}% 10+ unit")
+        acs_summary_str = " · ".join(acs_parts) or "Verified"
+    else:
+        acs_summary_str = "Unverified"
+
+    row = {
+        "site_title": site_title,
+        "county_label": f"{c_name} ({fips})" if fips != "N/A" else c_name,
+        "resolution_level": _clean_text(cost.get("resolution_level"), "unverified"),
+        "qcew_period": _clean_text(cost.get("qcew_period"), "N/A"),
+        "wage_ratio_str": wage_ratio_str,
+        "adj_gross_str": adj_gross_str,
+        "adj_net_str": adj_net_str,
+        "capex_delta_str": capex_delta_str,
+        "formula_note": _clean_text(adj.get("formula_note"), "Baseline CAPEX"),
+        "tariff_rate_str": tariff_rate_str,
+        "tariff_source_detail": tariff_source_detail,
+        "active_ports_ring_str": active_ports_ring_str,
+        "planned_ring_str": planned_ring_str,
+        "hhi_open_str": hhi_open_str,
+        "acs_summary_str": acs_summary_str,
+        "cost_status": _clean_text(cost.get("status"), "UNAVAILABLE"),
+        "tariff_status": _clean_text(tariff.get("status"), "UNAVAILABLE"),
+        "comp_status": _clean_text(comp.get("status"), "UNAVAILABLE"),
+        "acs_status": _clean_text(demo.get("status"), "UNAVAILABLE"),
+        "bullets": list(data.get("justification_bullets") or []),
+    }
+
+    prov_list: list[dict[str, str]] = [
+        {
+            "domain": _clean_text(p.get("domain"), ""),
+            "agency": _clean_text(p.get("agency"), ""),
+            "dataset": _clean_text(p.get("dataset"), ""),
+            "identifier": _clean_text(p.get("identifier"), ""),
+            "vintage": _clean_text(p.get("vintage"), ""),
+            "status": _clean_text(p.get("status"), ""),
+        }
+        for p in data.get("provenance") or []
+        if isinstance(p, Mapping)
+    ]
+    return row, prov_list
+
+
 def render_site_brief_html(
     site: Mapping[str, Any],
     financials: Mapping[str, Any] | None = None,
     *,
     assumptions: FinancialAssumptions | Mapping[str, Any] | None = None,
+    rfp_intel: Any = None,
     generated_at: str | None = None,
 ) -> str:
     """Render a standalone, print-ready Site Due Diligence & Financial Brief HTML document."""
@@ -1319,6 +1591,7 @@ def render_site_brief_html(
         annual_opex_str=_fmt_currency(fin.get("annual_operating_cost")),
         is_viable=bool(fin.get("is_viable", True)),
         capex_bars=capex_bars,
+        site_rfp=_format_rfp_intel_row(site_title, rfp_intel)[0] if rfp_intel is not None else None,
     )
 
 
@@ -1330,6 +1603,7 @@ def render_comparison_brief_html(
     primary_iso_code: str = "",
     best_flags: Mapping[str, set[str]] | None = None,
     site_key_fn: Any = None,
+    rfp_intel_by_key: Mapping[str, Any] | None = None,
     generated_at: str | None = None,
 ) -> str:
     """Render a standalone, print-ready Executive Multi-Site Comparison Brief HTML document."""
@@ -1703,6 +1977,29 @@ def render_comparison_brief_html(
     region_label = _clean_text(primary_iso_code, "National Portfolio").upper()
     chart_height = max(54, site_count * 28 + 12)
 
+    rfp_rows: list[dict[str, Any]] = []
+    rfp_justifications: list[dict[str, str]] = []
+    provenance_rows: list[dict[str, str]] = []
+    seen_prov: set[tuple[str, str, str]] = set()
+    if rfp_intel_by_key:
+        for idx, site in enumerate(sites, start=1):
+            s_key = site_key_fn(site) if callable(site_key_fn) else str(site.get("site_key", ""))
+            intel = rfp_intel_by_key.get(s_key)
+            if intel is None:
+                continue
+            s_title = _clean_text(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
+            rfp_row, prov_items = _format_rfp_intel_row(s_title, intel)
+            if rfp_row is not None:
+                rfp_rows.append(rfp_row)
+                rfp_justifications.extend(
+                    {"site_title": s_title, "bullet": b} for b in rfp_row["bullets"][:3]
+                )
+            for p_item in prov_items:
+                sig = (p_item["domain"], p_item["identifier"], p_item["vintage"])
+                if sig not in seen_prov:
+                    seen_prov.add(sig)
+                    provenance_rows.append(p_item)
+
     return _COMPARISON_BRIEF_TEMPLATE.render(
         common_css=_COMMON_CSS,
         region_label=region_label,
@@ -1716,4 +2013,7 @@ def render_comparison_brief_html(
         portfolio=portfolio,
         chart_height=chart_height,
         rows=rows,
+        rfp_rows=rfp_rows,
+        rfp_justifications=rfp_justifications,
+        provenance_rows=provenance_rows,
     )

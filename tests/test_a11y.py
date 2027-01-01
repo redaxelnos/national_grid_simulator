@@ -394,6 +394,9 @@ def test_capex_recalculation_announces_and_deduplicates_on_capex_channel():
         def markdown(self, *args, **kwargs):
             return None
 
+        def metric(self, *args, **kwargs):
+            return None
+
     fake_state: dict[str, object] = {}
     ports_value = [4]
 

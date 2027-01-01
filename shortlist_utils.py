@@ -16,6 +16,7 @@ from ev_grid_shared import shortlist as _impl
 from grid_domain.metrics import STRESS_CRITICAL_THRESHOLD, STRESS_MODERATE_THRESHOLD
 from grid_domain.payback import (
     DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+    DEFAULT_PEAK_COINCIDENCE_PCT,
     DEFAULT_RETAIL_PRICE_KWH,
     HOURS_PER_YEAR,
     ISO_COMMERCIAL_RATE_PRESETS,
@@ -23,6 +24,11 @@ from grid_domain.payback import (
     MIN_UTILIZATION_PCT,
     FinancialAssumptions,
 )
+
+try:
+    from grid_domain import federal_benchmarks as _federal_benchmarks
+except ImportError:
+    _federal_benchmarks = None
 
 INTERNAL_RENDER_COLUMNS = _impl.INTERNAL_RENDER_COLUMNS
 MAX_COMPARISON_SITES = 5
@@ -148,7 +154,60 @@ def enrich_dataframe_with_financials(
         1.85,
         np.where(stress_arr >= STRESS_MODERATE_THRESHOLD, 1.35, 1.0),
     )
-    gross_capex = np.round(hardware_cost + (mr_base * mr_mult) + civil_cost, 2)
+    hw_arr = np.full(n, hardware_cost, dtype=np.float64)
+    civ_arr = np.full(n, civil_cost, dtype=np.float64)
+    mr_arr = mr_base * mr_mult
+
+    if (
+        cfg.apply_county_cost_index
+        and _federal_benchmarks is not None
+        and "tract_geoid" in df.columns
+    ):
+        county_map, _, meta = _federal_benchmarks.load_local_federal_artifacts()
+        if county_map:
+            ppi_meta = meta.get("bls_ppi", {}) if isinstance(meta, dict) else {}
+            sw_r = float(
+                (ppi_meta.get(_federal_benchmarks.BLS_PPI_SWITCHGEAR_SERIES) or {}).get("ratio")
+                or 1.0
+            )
+            civ_r = float(
+                (ppi_meta.get(_federal_benchmarks.BLS_PPI_CONSTRUCTION_INPUTS_SERIES) or {}).get(
+                    "ratio"
+                )
+                or 1.0
+            )
+            fips_series = (
+                df["tract_geoid"].fillna("").astype(str).str.replace(r"\D+", "", regex=True).str[:5]
+            )
+            wage_lookup: dict[str, float] = {}
+            area_lookup: dict[str, float] = {}
+            for fips_k, rec in county_map.items():
+                try:
+                    wr = float(rec.get("electrical_wage_ratio") or 1.0)
+                    if not math.isfinite(wr) or wr <= 0:
+                        wr = 1.0
+                except (TypeError, ValueError):
+                    wr = 1.0
+                wage_lookup[fips_k] = wr
+                try:
+                    acf = float(rec["dod_acf"]) if rec.get("dod_acf") not in (None, "") else wr
+                    if not math.isfinite(acf) or acf <= 0:
+                        acf = wr
+                except (TypeError, ValueError):
+                    acf = wr
+                area_lookup[fips_k] = acf
+
+            matched_mask = fips_series.isin(wage_lookup).to_numpy(dtype=bool)
+            if matched_mask.any():
+                wage_vec = fips_series.map(wage_lookup).fillna(1.0).to_numpy(dtype=np.float64)
+                area_vec = fips_series.map(area_lookup).fillna(1.0).to_numpy(dtype=np.float64)
+                hw_arr = np.where(matched_mask, hw_arr * sw_r, hw_arr)
+                civ_arr = np.where(matched_mask, civ_arr * area_vec * civ_r, civ_arr)
+                mr_arr = np.where(
+                    matched_mask, mr_arr * ((0.55 * wage_vec) + (0.45 * sw_r)), mr_arr
+                )
+
+    gross_capex = np.round(hw_arr + mr_arr + civ_arr, 2)
 
     is_j40 = _bool_series_or_false(df, "is_j40_dac")
     is_30c = (
@@ -196,9 +255,27 @@ def enrich_dataframe_with_financials(
     else:
         retail_price = np.round(np.maximum(DEFAULT_RETAIL_PRICE_KWH, utility_rate + 0.25), 2)
 
-    annual_kwh = ports * float(power_kw) * HOURS_PER_YEAR * (util_pct / 100.0)
+    nameplate_kw = ports * float(power_kw)
+    annual_kwh = nameplate_kw * HOURS_PER_YEAR * (util_pct / 100.0)
+    demand_rate = (
+        max(0.0, float(cfg.demand_charge_kw_mo)) if cfg.demand_charge_kw_mo is not None else 0.0
+    )
+    coincidence_pct = (
+        max(0.0, min(100.0, float(cfg.peak_coincidence_pct)))
+        if cfg.peak_coincidence_pct is not None
+        else DEFAULT_PEAK_COINCIDENCE_PCT
+    )
+    billed_peak_kw = np.where(util_pct > 0.0, nameplate_kw * (coincidence_pct / 100.0), 0.0)
+    annual_demand_cost = billed_peak_kw * demand_rate * 12.0
+    annual_fixed_utility = max(0.0, float(cfg.monthly_fixed_utility_charge)) * 12.0
     annual_om_cost = ports * cfg.monthly_om_per_port * 12.0
-    annual_noi = np.round((annual_kwh * (retail_price - utility_rate)) - annual_om_cost, 2)
+    annual_noi = np.round(
+        (annual_kwh * (retail_price - utility_rate))
+        - annual_demand_cost
+        - annual_fixed_utility
+        - annual_om_cost,
+        2,
+    )
 
     with np.errstate(divide="ignore", invalid="ignore"):
         payback_years = np.where(

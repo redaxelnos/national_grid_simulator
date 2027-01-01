@@ -235,7 +235,7 @@ st.session_state["verify_calls"] = calls
     assert "Justice40 DAC Status: Yes (CEJST v1.0 DAC)" in all_md
     assert "IRS Section 30C Status: Yes (Eligible 30C Tract)" in all_md
     assert "Local Grid Oversight" in all_md
-    assert "Dynamic CAPEX & Payback Calculator" in html.unescape(all_md)
+    assert "Dynamic CAPEX, Payback & Federal RFP Model" in html.unescape(all_md)
     assert "Section 30C Credit (Planning Estimate):" in all_md
     assert "Arc target sanity check:" not in all_captions
     assert "Arc target sanity check:" not in all_md
@@ -256,7 +256,7 @@ st.session_state["verify_calls"] = calls
         <= coincidence_input.value
         <= payback.MAX_PEAK_COINCIDENCE_PCT
     )
-    assert "regional heuristic" in all_captions.lower()
+    assert "tariff basis: iso preset (ciso)" in all_captions.lower()
     assert "Effective Blended Utility Cost:" in all_md
     assert "Blended Utility:" in all_md
 
@@ -658,7 +658,7 @@ def test_simulator_keyboard_navigation_synced_selector_and_tract_lookup():
         assert "06019001407" in all_md
         assert "Yes (CEJST v1.0 DAC)" in all_md
         assert "Yes (Eligible 30C Tract)" in all_md
-        assert "Dynamic CAPEX & Payback Calculator" in html.unescape(all_md)
+        assert "Dynamic CAPEX, Payback & Federal RFP Model" in html.unescape(all_md)
         assert "Arc target sanity check:" not in all_captions
 
         # Now select active hub via synced keyboard selector
@@ -765,7 +765,7 @@ def test_simulator_charger_core_map_click_hydrates_full_hub_telemetry_and_parity
         assert "CAISO Test Fuel Station" in cand_md
         assert "Suitability Score:" in cand_md
         assert "(#1)" in cand_md
-        assert "Dynamic CAPEX & Payback Calculator" in html.unescape(cand_md)
+        assert "Dynamic CAPEX, Payback & Federal RFP Model" in html.unescape(cand_md)
 
     # Verify map click telemetry matches keyboard selection telemetry identically
     st.cache_data.clear()
