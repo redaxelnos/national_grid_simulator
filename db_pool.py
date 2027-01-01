@@ -112,7 +112,8 @@ def _execute_read_query(pool: ThreadedConnectionPool, query: str, params=None):
             with db_connection(pool) as conn:
                 with conn.cursor() as cur:
                     cur.execute(query, params)
-                    columns = [desc[0] for desc in cur.description] if cur.description else []
+                    desc = getattr(cur, "description", None)
+                    columns = [col[0] for col in desc] if desc else []
                     rows = cur.fetchall()
             return columns, rows
         except _CONNECTION_ERRORS:
@@ -260,11 +261,18 @@ def execute_regional_queries(
             else None
         )
 
-        df, tract_table_available = candidates_future.result()
-        chargers_df = chargers_future.result()
-        trans_df = (
-            transmission_future.result() if transmission_future is not None else pd.DataFrame()
-        )
+        try:
+            df, tract_table_available = candidates_future.result()
+            chargers_df = chargers_future.result()
+            trans_df = (
+                transmission_future.result() if transmission_future is not None else pd.DataFrame()
+            )
+        except BaseException:
+            candidates_future.cancel()
+            chargers_future.cancel()
+            if transmission_future is not None:
+                transmission_future.cancel()
+            raise
 
     if query_metadata is not None:
         query_metadata["tract_table_available"] = tract_table_available

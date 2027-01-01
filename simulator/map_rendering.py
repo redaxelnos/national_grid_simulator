@@ -550,7 +550,9 @@ def _ensure_priority_candidates_included(
 
     priority_rows = candidates_df.loc[match_mask]
     if cand_render is None or cand_render.empty:
-        return priority_rows.drop_duplicates(subset=["source_lat", "source_lon"], keep="first").copy()
+        return priority_rows.drop_duplicates(
+            subset=["source_lat", "source_lon"], keep="first"
+        ).copy()
     return (
         pd.concat([priority_rows, cand_render], ignore_index=True)
         .drop_duplicates(subset=["source_lat", "source_lon"], keep="first")

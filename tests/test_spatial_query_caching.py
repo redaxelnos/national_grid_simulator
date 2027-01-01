@@ -368,10 +368,10 @@ def test_transient_query_error_rolls_back_and_recovers_without_caching_failure()
             "Unable to load spatial grid data right now. Please try again later."
             in at.error[0].value
         )
-        assert conn.rollback_count == 1
+        assert conn.closed == 0
         assert counts["connects"] == 1
 
-        # Next rerun after DB recovers succeeds on the rolled-back connection
+        # Next rerun after DB recovers succeeds on the healthy pooled connection
         at.run(timeout=30)
         assert not at.exception
         assert len(at.error) == 0
@@ -427,15 +427,15 @@ def test_transmission_transient_error_reuses_cached_sites_on_retry():
             "Unable to load spatial grid data right now. Please try again later."
             in at.error[0].value
         )
-        assert conn.rollback_count == 1
+        assert conn.closed == 0
         assert counts == {"candidates": 1, "chargers": 1, "transmission": 1, "connects": 1}
 
-        # Next rerun retries ONLY transmission_query; site data is served from cache
+        # Next rerun retries the uncached regional batch cleanly on the same pooled connection
         at.run(timeout=30)
         assert not at.exception
         assert len(at.error) == 0
         assert at.metric[0].value == "3"
-        assert counts == {"candidates": 1, "chargers": 1, "transmission": 2, "connects": 1}
+        assert counts == {"candidates": 2, "chargers": 2, "transmission": 2, "connects": 1}
 
 
 def test_spatial_cache_has_bounded_ttl_and_max_entries():

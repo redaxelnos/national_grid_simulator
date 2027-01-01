@@ -493,12 +493,11 @@ def test_eia_debug_gates_uncached_probe_and_does_not_block_postgis_loading() -> 
         return (
             _sample_candidates_df(),
             _sample_chargers_df(),
+            pd.DataFrame(),
             False,
             [],
+            [],
         )
-
-    def _fast_transmission(*_args, **_kwargs):
-        return (pd.DataFrame(), [])
 
     def _run_app_entrypoint() -> None:
         import national_grid_simulator as app_mod
@@ -509,8 +508,7 @@ def test_eia_debug_gates_uncached_probe_and_does_not_block_postgis_loading() -> 
         patch("simulator.data_access.probe_eia_endpoint", side_effect=_mock_probe),
         patch.object(ngs, "probe_eia_endpoint", side_effect=_mock_probe),
         patch.object(ngs, "fetch_real_time_grid_load", side_effect=_slow_primary_load),
-        patch.object(ngs, "fetch_iso_full_dataset", side_effect=_fast_postgis),
-        patch.object(ngs, "fetch_transmission_lines", side_effect=_fast_transmission),
+        patch.object(ngs, "fetch_regional_dataset", side_effect=_fast_postgis),
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=None),
     ):
