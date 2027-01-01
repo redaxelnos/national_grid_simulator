@@ -44,14 +44,14 @@ print('requirements.txt format verified (LF + exact == or commit-SHA VCS pins)')
 ```
 ## Local Verification Commands
 
-Run these commands from the repository root before opening a pull request. They match the checks executed in `.github/workflows/ci.yml`.
+Run these commands from the repository root before opening a pull request. They match the consolidated `verify` and `verify-lockfile` jobs executed in `.github/workflows/ci.yml`.
 
 ### 1. Install Python Dependencies (Python 3.11)
 
 ```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-pip install ruff==0.17.6
+pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 ```
 
 ### 2. Lint and Format Check (Ruff)
@@ -64,6 +64,7 @@ ruff format --check .
 ### 3. Syntax Compilation Check
 
 ```bash
+python -m compileall -q .
 python -m py_compile national_grid_simulator.py
 ```
 
@@ -90,10 +91,9 @@ print('All national_grid_simulator dependencies imported successfully')
 
 ### 5. Unit Test Suite
 
-Install the exact-pinned `pytest` version used in CI and run the full offline unit and AppTest suite via `python -m pytest` (ensuring the repository root is on `sys.path`). Tests that require live network APIs or a live PostGIS database are tagged with `@pytest.mark.live` or `@pytest.mark.postgis` (enforced with `--strict-markers` in `pyproject.toml`) and excluded from default offline CI runs:
+Run the full offline unit and AppTest suite inside the same environment via `python -m pytest` (ensuring the repository root is on `sys.path`). Tests that require live network APIs or a live PostGIS database are tagged with `@pytest.mark.live` or `@pytest.mark.postgis` (enforced with `--strict-markers` in `pyproject.toml`) and excluded from offline CI and scheduled tract-refresh runs using the shared marker filter:
 
 ```bash
-pip install pytest==9.2.0
 python -m pytest -v -m "not live and not postgis"
 ```
 

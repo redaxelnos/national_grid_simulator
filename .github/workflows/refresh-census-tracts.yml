@@ -35,16 +35,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.11"
           cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install runtime and ETL dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt geopandas pyarrow pytest
+          pip install -r requirements.txt
+          pip install -c requirements.txt geopandas==1.2.1 pytest==9.2.0
 
       - name: Refresh and validate national CEJST & IRS 30C tracts
         shell: bash
@@ -79,7 +81,7 @@ jobs:
           fi
 
       - name: Run tract eligibility test suite
-        run: pytest -v tests/
+        run: python -m pytest -v -m "not live and not postgis" tests/
 
       - name: Check for updated vintage metadata
         id: check-metadata
