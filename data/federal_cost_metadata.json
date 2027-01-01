@@ -1,5 +1,5 @@
 {
-  "generated_at": "2027-01-01 06:16 UTC",
+  "generated_at": "2027-01-01 06:36 UTC",
   "qcew_period": "2026 Q2",
   "qcew_naics_code": "23821",
   "qcew_national_23821_weekly_wage": 1740.0,
@@ -34,10 +34,11 @@
       "ratio": 1.0909
     }
   },
-  "eia_state_count": 0,
+  "eia_state_count": 51,
   "sources": {
     "bls_qcew": "https://data.bls.gov/cew/data/api/",
     "bls_ppi": "https://api.bls.gov/publicAPI/v2/timeseries/data/",
     "eia_retail_sales": "https://api.eia.gov/v2/electricity/retail-sales/data/"
-  }
+  },
+  "eia_period": "2026-10"
 }

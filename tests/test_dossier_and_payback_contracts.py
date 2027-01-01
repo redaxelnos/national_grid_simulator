@@ -256,7 +256,11 @@ st.session_state["verify_calls"] = calls
         <= coincidence_input.value
         <= payback.MAX_PEAK_COINCIDENCE_PCT
     )
-    assert "tariff basis: iso preset (ciso)" in all_captions.lower()
+    assert "tariff basis:" in all_captions.lower()
+    assert (
+        "tariff basis: eia" in all_captions.lower()
+        or "tariff basis: iso preset (ciso)" in all_captions.lower()
+    )
     assert "Effective Blended Utility Cost:" in all_md
     assert "Blended Utility:" in all_md
 
