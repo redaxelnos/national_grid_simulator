@@ -415,12 +415,17 @@ def get_sqlalchemy_engine() -> Engine:
 
 def _is_connection_error(exc: BaseException) -> bool:
     seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
         seen.add(id(current))
         if isinstance(current, (psycopg2.OperationalError, psycopg2.InterfaceError)):
             return True
-        current = current.__cause__ or current.__context__
+        for nxt in (current.__cause__, current.__context__, getattr(current, "orig", None)):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
     return False
 
 
@@ -513,7 +518,7 @@ def get_ev_chargers_columns(_conn=None) -> set[str]:
 
 
 def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
-    """Execute a read-only SQL query and return a DataFrame without triggering pandas cursor.close bugs."""
+    """Execute a read-only SQL query and return a DataFrame across psycopg2 and SQLAlchemy 2.x connections."""
     if pd.read_sql is not _ORIG_PD_READ_SQL:
         return pd.read_sql(sql, conn, params=params)
     if (
@@ -522,11 +527,33 @@ def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
     ):
         pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
         return _db_pool_mod.fetch_dataframe(pool, sql, params=params)
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-        cols = [desc[0] for desc in (cur.description or [])]
-    return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "cursor"):
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in (cur.description or [])]
+        return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "exec_driver_sql"):
+        result = (
+            conn.exec_driver_sql(sql, params)
+            if params is not None
+            else conn.exec_driver_sql(sql)
+        )
+        try:
+            rows = [tuple(row) for row in result.fetchall()]
+            cols = list(result.keys())
+        finally:
+            close_fn = getattr(result, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return pd.DataFrame(rows, columns=cols)
+    if hasattr(conn, "connection") and hasattr(conn.connection, "cursor"):
+        with conn.connection.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in (cur.description or [])]
+        return pd.DataFrame(rows, columns=cols)
+    raise TypeError(f"Unsupported database connection object: {type(conn).__name__}")
 
 
 # ---------------------------------------------------------
@@ -806,7 +833,9 @@ def _run_with_db_reconnect(query_label: str, operation: Callable[[], T]) -> T:
     for attempt in range(2):
         try:
             return operation()
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+        except Exception as exc:
+            if not _is_connection_error(exc):
+                raise
             last_exc = exc
             logger.warning(
                 "PostGIS %s query connection error on attempt %s; reconnecting.",
