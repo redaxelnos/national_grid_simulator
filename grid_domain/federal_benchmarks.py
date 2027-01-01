@@ -860,25 +860,46 @@ def fetch_site_tariff(
                 notes=f"Monthly statewide commercial retail electricity price ({period}) from cached EIA API v2 table.",
             )
 
-    # Tier 2B: Live EIA API v2 Electricity Retail Sales (monthly commercial sector)
+    # Tier 2B: Live EIA API v2 Electricity Retail Sales (monthly commercial sector via X-Params header)
     eia_key = eia_api_key if eia_api_key is not None else _get_api_key("EIA_API_KEY")
     if allow_live_api and eia_key and st_code:
         try:
+            x_params = json.dumps(
+                {
+                    "frequency": "monthly",
+                    "data": ["price"],
+                    "facets": {"sectorid": ["COM"], "stateid": [st_code]},
+                    "sort": [{"column": "period", "direction": "desc"}],
+                    "length": 6,
+                },
+                separators=(",", ":"),
+            )
             resp = http.get(
                 EIA_RETAIL_SALES_URL,
-                params=[
-                    ("api_key", eia_key),
-                    ("frequency", "monthly"),
-                    ("data[0]", "price"),
-                    ("facets[sectorid][]", "COM"),
-                    ("facets[stateid][]", st_code),
-                    ("sort[0][column]", "period"),
-                    ("sort[0][direction]", "desc"),
-                    ("length", "6"),
-                ],
-                headers=DEFAULT_HTTP_HEADERS,
+                params={"api_key": eia_key},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                    "Accept": "application/json",
+                    "X-Params": x_params,
+                },
                 timeout=timeout,
             )
+            if resp.status_code in (400, 403):
+                resp = http.get(
+                    EIA_RETAIL_SALES_URL,
+                    params=[
+                        ("api_key", eia_key),
+                        ("frequency", "monthly"),
+                        ("data[0]", "price"),
+                        ("facets[sectorid][]", "COM"),
+                        ("facets[stateid][]", st_code),
+                        ("sort[0][column]", "period"),
+                        ("sort[0][direction]", "desc"),
+                        ("length", "6"),
+                    ],
+                    headers=DEFAULT_HTTP_HEADERS,
+                    timeout=timeout,
+                )
             resp.raise_for_status()
             rows = resp.json().get("response", {}).get("data", [])
             for row in rows:
