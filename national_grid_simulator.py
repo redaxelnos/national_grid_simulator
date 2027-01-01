@@ -553,9 +553,7 @@ def _build_pydeck_widget_key(
     mount_nonce: int,
 ) -> str:
     """Force st.pydeck_chart to remount cleanly on structural toggles or camera jumps."""
-    focus_sig = (
-        f"{focus_point[0]:.4f},{focus_point[1]:.4f}" if focus_point is not None else "iso"
-    )
+    focus_sig = f"{focus_point[0]:.4f},{focus_point[1]:.4f}" if focus_point is not None else "iso"
     raw = (
         f"{mount_nonce}|{scope_signature}|{render_mode}|"
         f"{int(uncapped_all_points)}|{int(force_arcs)}|{int(show_arcs)}|"
@@ -1501,7 +1499,11 @@ def render_app() -> None:
     )
     st.markdown('<div id="site-due-diligence-dossier"></div>', unsafe_allow_html=True)
     selected_site, site_type = parse_map_selection(map_selection)
-    if selected_site is None and map_remounted:
+    if (
+        selected_site is None
+        and map_remounted
+        and st.session_state.get("national_site_source") != "selector"
+    ):
         saved_site = st.session_state.get("active_selected_site_record")
         saved_type = st.session_state.get("active_selected_site_type")
         if saved_site is not None and saved_type in {"candidate", "charger"}:

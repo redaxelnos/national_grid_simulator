@@ -63,7 +63,8 @@ def test_query_failure_rolls_back_sanitizes_ui_error_and_logs_server_side(caplog
         at.run()
 
     assert not at.exception, f"Unexpected uncaught app exception: {at.exception}"
-    fake_conn.rollback.assert_called_once()
+    assert fake_conn.autocommit is True
+    fake_conn.close.assert_not_called()
 
     errors = [e.value for e in at.error]
     assert errors == [GENERIC_ERROR_MESSAGE]

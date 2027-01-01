@@ -720,9 +720,7 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
     ):
         if _w_key in s.session_state:
             try:
-                s.session_state[_w_key] = max(
-                    0, min(100, int(round(float(s.session_state[_w_key]))))
-                )
+                s.session_state[_w_key] = max(0, min(100, round(float(s.session_state[_w_key]))))
             except (TypeError, ValueError):
                 s.session_state[_w_key] = _w_default
 
