@@ -718,3 +718,76 @@ def test_render_app_loads_without_name_error_across_basemaps_and_transmission_to
                 if layer.id == "transmission_lines_layer"
             )
             assert list(trans_layer.data[0]["color"]) == list(palette["voltage_high_rgba"])
+
+
+def test_data_access_import_and_default_basemap_palette_resolution() -> None:
+    import simulator.data_access as data_access
+    from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
+
+    assert data_access.DEFAULT_BASEMAP_STYLE == DEFAULT_BASEMAP_STYLE
+    assert data_access.get_basemap_palette is get_basemap_palette
+    for unused_symbol in ("ARC_TARGET_RGBA", "HUB_CORE_RGBA", "HUB_HALO_RGBA"):
+        assert not hasattr(data_access, unused_symbol)
+
+    default_palette = get_basemap_palette(DEFAULT_BASEMAP_STYLE)
+    unknown_style = "NonExistent Basemap"
+
+    # Default and unknown basemap resolution in get_voltage_color
+    assert data_access.get_voltage_color(500) == list(default_palette["voltage_high_rgba"])
+    assert data_access.get_voltage_color(230) == list(default_palette["voltage_mid_rgba"])
+    assert data_access.get_voltage_color(115) == list(default_palette["voltage_low_rgba"])
+    assert data_access.get_voltage_color(500, unknown_style) == list(
+        default_palette["voltage_high_rgba"]
+    )
+    assert data_access.get_voltage_color(230, unknown_style) == list(
+        default_palette["voltage_mid_rgba"]
+    )
+    assert data_access.get_voltage_color(115, unknown_style) == list(
+        default_palette["voltage_low_rgba"]
+    )
+
+    def _stub_load_fetcher(_iso_code: str) -> tuple[float, bool, str]:
+        return (72.0, False, "Baseline Fallback")
+
+    # Default and unknown basemap resolution in enrich_candidate_sites (stress & distance modes)
+    for is_stress_mode in (True, False):
+        default_enriched, iso_loads, _, _, _ = data_access.enrich_candidate_sites(
+            _sample_candidates_df(),
+            is_stress_mode=is_stress_mode,
+            load_fetcher=_stub_load_fetcher,
+        )
+        fallback_enriched, _, _, _, _ = data_access.enrich_candidate_sites(
+            _sample_candidates_df(),
+            is_stress_mode=is_stress_mode,
+            load_fetcher=_stub_load_fetcher,
+            basemap_style=unknown_style,
+        )
+
+        assert list(default_enriched.iloc[0]["arc_target_color"]) == list(
+            default_palette["arc_target_rgba"]
+        )
+        assert list(fallback_enriched.iloc[0]["arc_target_color"]) == list(
+            default_palette["arc_target_rgba"]
+        )
+        assert list(fallback_enriched.iloc[0]["pillar_color"]) == list(
+            default_enriched.iloc[0]["pillar_color"]
+        )
+        assert list(fallback_enriched.iloc[0]["arc_color"]) == list(
+            default_enriched.iloc[0]["arc_color"]
+        )
+
+    # Default and unknown basemap resolution in enrich_active_chargers
+    default_chargers = data_access.enrich_active_chargers(
+        _sample_chargers_df(),
+        dict(iso_loads),
+        load_fetcher=_stub_load_fetcher,
+    )
+    fallback_chargers = data_access.enrich_active_chargers(
+        _sample_chargers_df(),
+        dict(iso_loads),
+        load_fetcher=_stub_load_fetcher,
+        basemap_style=unknown_style,
+    )
+    for df in (default_chargers, fallback_chargers):
+        assert list(df.iloc[0]["color_core"]) == list(default_palette["hub_rgba"])
+        assert list(df.iloc[0]["color_halo"]) == list(default_palette["hub_halo_rgba"])
