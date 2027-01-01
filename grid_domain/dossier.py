@@ -1206,6 +1206,117 @@ def _render_candidate_dossier(
             help="Download a self-contained, print-ready HTML financial, telemetry & federal RFP brief (Print to PDF in any browser).",
         )
 
+def _render_eia_rates_cache_tool() -> None:
+    """Render 1-click 51-state EIA commercial electricity rate exporter for data/ artifacts."""
+    if _federal_benchmarks is None:
+        return
+    fetch_all_fn = getattr(_federal_benchmarks, "fetch_all_state_commercial_rates", None)
+    if not callable(fetch_all_fn):
+        return
+
+    import json as _json
+
+    _, cached_rates, _meta = _federal_benchmarks.load_local_federal_artifacts()
+    session_payload = st.session_state.get("eia_51_state_export_payload")
+    if isinstance(session_payload, dict) and session_payload.get("states"):
+        active_states = session_payload["states"]
+    else:
+        active_states = cached_rates
+
+    state_count = len(active_states) if isinstance(active_states, dict) else 0
+    badge_txt = f"{state_count}/51 states cached"
+
+    with st.expander(
+        f"⚡ Federal Benchmark Cache Tools — 51-State EIA Commercial Rates ({badge_txt})",
+        expanded=False,
+    ):
+        st.caption(
+            "Pulls latest monthly commercial electricity prices for all 50 U.S. states + DC "
+            "directly from EIA (Form EIA-826/861M), activates them immediately in this session, "
+            "and generates upload-ready JSON files for `data/` on GitHub."
+        )
+        btn_col, status_col = st.columns([1.8, 2.2])
+        with btn_col:
+            if st.button(
+                "⚡ Fetch 51-State EIA Rates Now",
+                key="dossier_fetch_all_51_eia_btn",
+                width="stretch",
+                type="primary",
+            ):
+                with st.spinner("Fetching latest monthly EIA commercial electricity prices for 51 states..."):
+                    payload, err_msg = fetch_all_fn()
+                if payload.get("states"):
+                    st.session_state["eia_51_state_export_payload"] = payload
+                    st.session_state["eia_51_state_export_error"] = ""
+                    inject_fn = getattr(_federal_benchmarks, "inject_runtime_state_rates", None)
+                    if callable(inject_fn):
+                        inject_fn(payload)
+                    st.rerun()
+                else:
+                    st.session_state["eia_51_state_export_error"] = (
+                        err_msg or "Unable to fetch 51-state EIA commercial rates from this server."
+                    )
+
+        err_notice = st.session_state.get("eia_51_state_export_error")
+        with status_col:
+            if err_notice:
+                st.warning(f"⚠️ {err_notice}")
+            elif state_count >= 45:
+                sample_period = next(
+                    (str(v.get("period", "")) for v in active_states.values() if isinstance(v, dict) and v.get("period")),
+                    "Latest",
+                )
+                st.success(f"✅ {state_count} states loaded (period: `{sample_period}`).")
+            else:
+                st.info("Click **Fetch 51-State EIA Rates Now** to build `data/state_commercial_rates.json`.")
+
+        if isinstance(session_payload, dict) and session_payload.get("states"):
+            rates_bytes = (_json.dumps(session_payload, indent=2) + "\n").encode("utf-8")
+            build_meta_fn = getattr(_federal_benchmarks, "build_updated_metadata_payload", None)
+            meta_obj = (
+                build_meta_fn(session_payload)
+                if callable(build_meta_fn)
+                else {"eia_state_count": len(session_payload["states"])}
+            )
+            meta_bytes = (_json.dumps(meta_obj, indent=2) + "\n").encode("utf-8")
+
+            dl1, dl2 = st.columns(2)
+            with dl1:
+                st.download_button(
+                    f"⬇️ Download state_commercial_rates.json ({len(session_payload['states'])} states)",
+                    data=rates_bytes,
+                    file_name="state_commercial_rates.json",
+                    mime="application/json",
+                    on_click="ignore",
+                    width="stretch",
+                    key="dossier_download_51_eia_rates_json",
+                )
+            with dl2:
+                st.download_button(
+                    "⬇️ Download federal_cost_metadata.json",
+                    data=meta_bytes,
+                    file_name="federal_cost_metadata.json",
+                    mime="application/json",
+                    on_click="ignore",
+                    width="stretch",
+                    key="dossier_download_updated_meta_json",
+                )
+
+            preview_rows = [
+                {
+                    "State": v.get("state_abbr", k),
+                    "Name": v.get("state_name", k),
+                    "Period": v.get("period", ""),
+                    "Cents/kWh": v.get("price_cents_kwh"),
+                    "$/kWh": v.get("price_usd_kwh"),
+                }
+                for k, v in sorted(session_payload["states"].items())
+                if isinstance(v, dict)
+            ]
+            if preview_rows:
+                st.dataframe(pd.DataFrame(preview_rows), width="stretch", hide_index=True, height=220)
+
+
 def render_site_dossier(
     selected_site: dict[str, Any] | None,
     site_type: str | None,
@@ -1229,6 +1340,7 @@ def render_site_dossier(
             "👆 Click a map marker, hexagon bin, shortlist row, or choose a site from the "
             "keyboard selector above to load the full Site Due Diligence Dossier."
         )
+        _render_eia_rates_cache_tool()
         return
 
     if site_type == "hexagon":
@@ -1263,3 +1375,5 @@ def render_site_dossier(
             on_zoom_to_point=on_zoom_to_point,
             on_reset_view=on_reset_view,
         )
+
+    _render_eia_rates_cache_tool()

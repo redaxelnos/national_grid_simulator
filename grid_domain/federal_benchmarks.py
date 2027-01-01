@@ -935,6 +935,305 @@ def fetch_site_tariff(
     )
 
 
+EIA_EPM_TABLE_56A_URL = "https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a"
+
+_STATE_NAME_TO_ABBR: dict[str, str] = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
+    "colorado": "CO", "connecticut": "CT", "delaware": "DE", "district of columbia": "DC",
+    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID", "illinois": "IL",
+    "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+    "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
+    "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
+    "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC", "south dakota": "SD",
+    "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA",
+    "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+}
+
+_MONTH_NAME_TO_NUM: dict[str, str] = {
+    "january": "01", "february": "02", "march": "03", "april": "04",
+    "may": "05", "june": "06", "july": "07", "august": "08",
+    "september": "09", "october": "10", "november": "11", "december": "12",
+}
+
+
+def _parse_eia_epm_table_56a_html(html_text: str) -> tuple[dict[str, dict[str, Any]], str]:
+    """Parse EIA Electric Power Monthly Table 5.6.A HTML for latest commercial state rates."""
+    import re
+    from html.parser import HTMLParser
+
+    class _TableExtractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_row = False
+            self.in_cell = False
+            self.current_row: list[str] = []
+            self.current_cell: list[str] = []
+            self.rows: list[list[str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t == "tr":
+                self.in_row = True
+                self.current_row = []
+            elif t in ("td", "th") and self.in_row:
+                self.in_cell = True
+                self.current_cell = []
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in ("td", "th") and self.in_cell:
+                self.in_cell = False
+                cell_text = " ".join("".join(self.current_cell).split())
+                self.current_row.append(cell_text)
+            elif t == "tr" and self.in_row:
+                self.in_row = False
+                if self.current_row:
+                    self.rows.append(self.current_row)
+
+        def handle_data(self, data: str) -> None:
+            if self.in_cell:
+                self.current_cell.append(data)
+
+    period = ""
+    m = re.search(
+        r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})",
+        html_text,
+        re.IGNORECASE,
+    )
+    if m:
+        mo_num = _MONTH_NAME_TO_NUM.get(m.group(1).lower(), "")
+        if mo_num:
+            period = f"{m.group(2)}-{mo_num}"
+
+    parser = _TableExtractor()
+    parser.feed(html_text)
+
+    states_out: dict[str, dict[str, Any]] = {}
+    for row in parser.rows:
+        if len(row) < 4:
+            continue
+        state_key = re.sub(r"[^a-z\s]", "", row[0].lower()).strip()
+        state_key = " ".join(state_key.split())
+        st_abbr = _STATE_NAME_TO_ABBR.get(state_key)
+        if not st_abbr or st_abbr in states_out:
+            continue
+        cents = _safe_float(row[3].replace(",", ""), None)
+        if cents is None or cents <= 0:
+            continue
+        states_out[st_abbr] = {
+            "state_abbr": st_abbr,
+            "state_name": row[0].strip(),
+            "period": period or "Latest EPM 5.6.A",
+            "price_cents_kwh": round(cents, 2),
+            "price_usd_kwh": round(cents / 100.0, 4),
+            "units": "cents per kilowatt-hour",
+        }
+    return states_out, period
+
+
+def fetch_all_state_commercial_rates(
+    *,
+    eia_api_key: str | None = None,
+    session: requests.Session | None = None,
+    timeout: float = 20.0,
+) -> tuple[dict[str, Any], str]:
+    """Fetch latest monthly commercial electricity rates for all 50 states + DC from EIA.
+
+    Returns ``(payload_dict, error_message)`` where ``error_message`` is empty on success.
+    Tries EIA API v2 via ``X-Params`` header, ``X-Api-Key`` header, standard query params,
+    and finally EIA's official Form EIA-861M Electric Power Monthly Table 5.6.A HTML.
+    """
+    http = session or requests
+    raw_key = eia_api_key if eia_api_key is not None else _get_api_key("EIA_API_KEY")
+    clean_key = str(raw_key or "").strip().strip('"').strip("'").strip()
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    last_err = "EIA_API_KEY not configured."
+    resp: Any = None
+
+    if clean_key:
+        x_params_json = json.dumps(
+            {
+                "frequency": "monthly",
+                "data": ["price"],
+                "facets": {"sectorid": ["COM"]},
+                "sort": [{"column": "period", "direction": "desc"}],
+                "length": 600,
+            },
+            separators=(",", ":"),
+        )
+        bracket_params = [
+            ("api_key", clean_key),
+            ("frequency", "monthly"),
+            ("data[0]", "price"),
+            ("facets[sectorid][]", "COM"),
+            ("sort[0][column]", "period"),
+            ("sort[0][direction]", "desc"),
+            ("length", "600"),
+        ]
+        attempts = [
+            (
+                "X-Params header",
+                [("api_key", clean_key)],
+                {**browser_headers, "Accept": "application/json", "X-Params": x_params_json},
+            ),
+            (
+                "X-Api-Key + X-Params headers",
+                None,
+                {
+                    **browser_headers,
+                    "Accept": "application/json",
+                    "X-Api-Key": clean_key,
+                    "X-Params": x_params_json,
+                },
+            ),
+            (
+                "query params",
+                bracket_params,
+                {**browser_headers, "Accept": "application/json"},
+            ),
+        ]
+        for label, params, headers in attempts:
+            try:
+                candidate = http.get(
+                    EIA_RETAIL_SALES_URL,
+                    params=params,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                if getattr(candidate, "ok", False) or getattr(candidate, "status_code", 500) == 200:
+                    resp = candidate
+                    break
+                last_err = f"EIA API v2 ({label}) returned HTTP {getattr(candidate, 'status_code', 'ERR')}"
+            except Exception as exc:
+                last_err = f"EIA API v2 ({label}) failed ({type(exc).__name__})"
+                break
+
+    if resp is not None:
+        try:
+            rows = resp.json().get("response", {}).get("data", [])
+            valid_states = set(STATE_FIPS_TO_ABBR.values())
+            states_out: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                st_id = str(row.get("stateid") or "").strip().upper()
+                if st_id not in valid_states or st_id in states_out:
+                    continue
+                cents = _safe_float(row.get("price"), None)
+                if cents is None or cents <= 0:
+                    continue
+                states_out[st_id] = {
+                    "state_abbr": st_id,
+                    "state_name": str(row.get("stateDescription") or st_id),
+                    "period": str(row.get("period") or ""),
+                    "price_cents_kwh": round(cents, 2),
+                    "price_usd_kwh": round(cents / 100.0, 4),
+                    "units": str(row.get("price-units") or "cents per kilowatt-hour"),
+                }
+            if states_out:
+                return (
+                    {
+                        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                        "source": EIA_RETAIL_SALES_URL,
+                        "sector": "COM",
+                        "frequency": "monthly",
+                        "states": dict(sorted(states_out.items())),
+                    },
+                    "",
+                )
+            last_err = "EIA API v2 returned 0 valid state commercial rate rows."
+        except Exception as exc:
+            last_err = f"Failed parsing EIA API v2 JSON ({type(exc).__name__})"
+
+    # Fallback: official EIA Electric Power Monthly Table 5.6.A HTML
+    try:
+        epm_resp = http.get(
+            EIA_EPM_TABLE_56A_URL,
+            headers={**browser_headers, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+            timeout=timeout,
+        )
+        if getattr(epm_resp, "ok", False) or getattr(epm_resp, "status_code", 500) == 200:
+            states_out, _period = _parse_eia_epm_table_56a_html(epm_resp.text)
+            if len(states_out) >= 45:
+                return (
+                    {
+                        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                        "source": EIA_EPM_TABLE_56A_URL,
+                        "sector": "COM",
+                        "frequency": "monthly",
+                        "states": dict(sorted(states_out.items())),
+                    },
+                    "",
+                )
+            last_err = f"EIA EPM Table 5.6.A parsed only {len(states_out)} states."
+        else:
+            last_err = f"{last_err}; EIA EPM Table 5.6.A returned HTTP {getattr(epm_resp, 'status_code', 'ERR')}"
+    except Exception as exc:
+        last_err = f"{last_err}; EIA EPM Table 5.6.A failed ({type(exc).__name__})"
+
+    return (
+        {
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "source": EIA_RETAIL_SALES_URL,
+            "sector": "COM",
+            "frequency": "monthly",
+            "states": {},
+        },
+        last_err,
+    )
+
+
+def inject_runtime_state_rates(
+    state_rates_payload: Mapping[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+) -> int:
+    """Update the in-memory federal artifact cache with newly fetched 51-state EIA rates."""
+    base_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+    county_map, existing_rates, metadata = load_local_federal_artifacts(data_dir=base_dir)
+    raw_states = state_rates_payload.get("states", {})
+    if not isinstance(raw_states, Mapping) or not raw_states:
+        return len(existing_rates)
+
+    updated_rates = {str(k).upper(): dict(v) for k, v in raw_states.items() if isinstance(v, Mapping)}
+    updated_meta = dict(metadata)
+    updated_meta["eia_state_count"] = len(updated_rates)
+    updated_meta["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    sources = dict(updated_meta.get("sources") or {})
+    sources["eia_retail_sales"] = str(state_rates_payload.get("source") or EIA_RETAIL_SALES_URL)
+    updated_meta["sources"] = sources
+
+    cache_key = str(base_dir.resolve())
+    with _ARTIFACT_LOCK:
+        _ARTIFACT_CACHE[cache_key] = (county_map, updated_rates, updated_meta)
+    return len(updated_rates)
+
+
+def build_updated_metadata_payload(
+    state_rates_payload: Mapping[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return an updated copy of data/federal_cost_metadata.json reflecting the fetched EIA state count."""
+    _, _, metadata = load_local_federal_artifacts(data_dir=data_dir)
+    updated = dict(metadata)
+    raw_states = state_rates_payload.get("states", {})
+    state_count = len(raw_states) if isinstance(raw_states, Mapping) else 0
+    updated["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    updated["eia_state_count"] = state_count
+    sources = dict(updated.get("sources") or {})
+    sources["eia_retail_sales"] = str(state_rates_payload.get("source") or EIA_RETAIL_SALES_URL)
+    updated["sources"] = sources
+    return updated
+
+
 # ------------------------------------------------------------------------------
 # 4. Competitive Landscape & Planned Pipeline (NLR / NREL AFDC API v1)
 # ------------------------------------------------------------------------------
