@@ -997,6 +997,11 @@ def render_app() -> None:
         focus_render_mode=st.session_state.get("lod_focus_render_mode"),
     )
 
+    pre_map_selected_site, _pre_map_site_type = parse_map_selection(
+        st.session_state.get("national_map")
+    )
+    active_beacon_site = pre_map_selected_site or st.session_state.get("active_selected_site_record")
+
     layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
         candidates_df=ranked_df,
@@ -1016,6 +1021,7 @@ def render_app() -> None:
         focus_point=focus_point,
         pinned_sites=comparison_basket,
         basemap_style=sidebar_state.basemap_style,
+        selected_site=active_beacon_site,
     )
 
     guard_bits: list[str] = []
@@ -1069,7 +1075,7 @@ def render_app() -> None:
         map_style=PDK_STYLE_MAP.get(sidebar_state.basemap_style, "dark"),
         layers=layers,
         initial_view_state=view_state,
-        tooltip=False,
+        tooltip=build_deck_tooltip(effective_render_mode),
     )
 
     st.markdown(
@@ -1094,6 +1100,7 @@ def render_app() -> None:
         selection_mode="single-object",
         key="national_map",
     )
+    selection_feedback_slot = st.empty()
 
     _safe_render_viz_summary(
         "3D National Grid Telemetry Map Summary",
@@ -1218,6 +1225,7 @@ def render_app() -> None:
         ranked_df,
         chargers_df,
     )
+    st.markdown('<div id="site-due-diligence-dossier"></div>', unsafe_allow_html=True)
     selected_site, site_type = parse_map_selection(map_selection)
     resolved_site, resolved_site_type = render_dossier_section(
         selected_site=selected_site,
@@ -1236,6 +1244,37 @@ def render_app() -> None:
         site_index=site_index,
         st_mod=st,
     )
+
+    if resolved_site is not None and resolved_site_type in {"candidate", "charger"}:
+        st.session_state["active_selected_site_record"] = {
+            "site_title": resolved_site.get("site_title", resolved_site.get("site_name", "Selected Site")),
+            "source_lat": resolved_site.get("source_lat", resolved_site.get("lat")),
+            "source_lon": resolved_site.get("source_lon", resolved_site.get("lon")),
+        }
+        st.session_state["active_selected_site_type"] = resolved_site_type
+        resolved_key = make_site_key(resolved_site)
+        resolved_title = str(
+            resolved_site.get("site_title", resolved_site.get("site_name", "Selected Site"))
+        )
+        type_badge = "Candidate Site" if resolved_site_type == "candidate" else "Active EV Hub"
+        dist_txt = format_distance(resolved_site.get("dist_miles"))
+        stress_txt = str(resolved_site.get("stress_display", "N/A"))
+        iso_txt = str(resolved_site.get("site_iso_code", primary_iso_code))
+        selection_feedback_slot.success(
+            f"🎯 **Selected ({type_badge}):** {resolved_title} · "
+            f"**Gap:** {dist_txt} mi · **Stress:** {stress_txt} · **ISO:** {iso_txt} — "
+            "[Jump to Site Due Diligence Dossier ↓](#site-due-diligence-dossier)"
+        )
+        if st.session_state.get("last_toasted_site_key") != resolved_key:
+            st.session_state["last_toasted_site_key"] = resolved_key
+            if callable(getattr(st, "toast", None)):
+                st.toast(f"Selected {resolved_title} — Dossier loaded below", icon="🎯")
+    elif selected_site is not None and site_type == "hexagon":
+        h_count = len(selected_site.get("points") or [])
+        selection_feedback_slot.info(
+            f"⬡ **Selected Hexagon Bin:** {h_count:,} aggregated sites — "
+            "[Jump to Bin Summary & Zoom to Bin ↓](#site-due-diligence-dossier)"
+        )
 
     # ---------------------------------------------------------
     # Stateless URL Query Parameter Sync & Copy Shareable Link
