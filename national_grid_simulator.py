@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import logging
 import sys
 import time
@@ -538,6 +539,39 @@ def _safe_render_viz_summary(title: str, summary_text: str) -> None:
     render_viz_summary(title, summary_text)
 
 
+def _build_pydeck_widget_key(
+    *,
+    scope_signature: str,
+    render_mode: str,
+    uncapped_all_points: bool,
+    force_arcs: bool,
+    show_arcs: bool,
+    show_transmission: bool,
+    j40_filter: bool,
+    basemap_style: str,
+    layer_focus: str,
+    is_stress_mode: bool,
+    nav_lat: float,
+    nav_lon: float,
+    nav_zoom: float,
+    focus_point: tuple[float, float] | None,
+    mount_nonce: int,
+) -> str:
+    """Force st.pydeck_chart to remount cleanly on structural toggles or camera jumps."""
+    focus_sig = (
+        f"{focus_point[0]:.4f},{focus_point[1]:.4f}" if focus_point is not None else "iso"
+    )
+    raw = (
+        f"{mount_nonce}|{scope_signature}|{render_mode}|"
+        f"{int(uncapped_all_points)}|{int(force_arcs)}|{int(show_arcs)}|"
+        f"{int(show_transmission)}|{int(j40_filter)}|{basemap_style}|"
+        f"{layer_focus}|{int(is_stress_mode)}|"
+        f"{nav_lat:.4f},{nav_lon:.4f},{nav_zoom:.2f}|{focus_sig}"
+    )
+    digest = hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
+    return f"national_map_{digest}"
+
+
 def render_app() -> None:
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
@@ -879,6 +913,11 @@ def render_app() -> None:
     )
     for warning_msg in tract_warnings:
         st.warning(f"⚠️ **Census-Tract Verification Warning:** {warning_msg}")
+    if sidebar_state.j40_filter and not tract_table_available and not tract_warnings:
+        st.info(
+            "Justice40 bulk tract lookup is unavailable for this dataset; showing all candidates "
+            "and verifying individual tracts on-demand when selected."
+        )
 
     normalized_weights = normalize_ranking_weights_key(sidebar_state.shortlist_weights)
     ranked_df = (
@@ -1009,14 +1048,46 @@ def render_app() -> None:
         nav_lat, nav_lon, nav_zoom = default_view_lat, default_view_lon, default_view_zoom
 
     effective_zoom = nav_zoom
+    effective_focus_point = focus_point
+    if effective_zoom >= 8.5 and (
+        effective_focus_point is None
+        or abs(nav_lat - effective_focus_point[0]) > 0.25
+        or abs(nav_lon - effective_focus_point[1]) > 0.25
+    ):
+        effective_focus_point = (float(nav_lat), float(nav_lon))
+
     effective_render_mode = resolve_effective_render_mode(
         render_mode=sidebar_state.render_mode,
-        focus_point=focus_point,
+        focus_point=effective_focus_point,
         focus_render_mode=st.session_state.get("lod_focus_render_mode"),
     )
 
+    mount_nonce = int(st.session_state.get("national_map_mount_nonce", 0))
+    map_widget_key = _build_pydeck_widget_key(
+        scope_signature=scope_signature,
+        render_mode=effective_render_mode,
+        uncapped_all_points=sidebar_state.uncapped_all_points,
+        force_arcs=sidebar_state.force_arcs,
+        show_arcs=sidebar_state.show_arcs,
+        show_transmission=sidebar_state.show_transmission,
+        j40_filter=sidebar_state.j40_filter,
+        basemap_style=sidebar_state.basemap_style,
+        layer_focus=sidebar_state.layer_focus,
+        is_stress_mode=is_stress_mode,
+        nav_lat=nav_lat,
+        nav_lon=nav_lon,
+        nav_zoom=effective_zoom,
+        focus_point=effective_focus_point,
+        mount_nonce=mount_nonce,
+    )
+    prev_map_widget_key = st.session_state.get("_active_map_widget_key", "national_map")
+    map_remounted = map_widget_key != prev_map_widget_key
+    st.session_state["_active_map_widget_key"] = map_widget_key
+
     pre_map_selected_site, _pre_map_site_type = parse_map_selection(
-        st.session_state.get("national_map")
+        st.session_state.get(map_widget_key)
+        or st.session_state.get(prev_map_widget_key)
+        or st.session_state.get("national_map")
     )
     active_beacon_site = pre_map_selected_site or st.session_state.get(
         "active_selected_site_record"
@@ -1038,7 +1109,7 @@ def render_app() -> None:
         top_n_arcs=sidebar_state.top_n_arcs,
         uncapped_all_points=sidebar_state.uncapped_all_points,
         force_arcs=sidebar_state.force_arcs,
-        focus_point=focus_point,
+        focus_point=effective_focus_point,
         pinned_sites=comparison_basket,
         basemap_style=sidebar_state.basemap_style,
         selected_site=active_beacon_site,
@@ -1069,19 +1140,23 @@ def render_app() -> None:
             f"{lod_notes['chargers_rendered']:,} hubs{guard_suffix}."
         )
 
-    if focus_point:
-        caption_col, reset_col = st.columns([5, 1])
-        with caption_col:
-            st.caption(map_status_caption)
-        with reset_col:
-            if st.button("Reset ISO View", key="reset_iso_view_map_btn", width="stretch"):
-                clear_focus_state(st.session_state)
-                st.session_state["national_map_view_lat"] = float(centroid.y)
-                st.session_state["national_map_view_lon"] = float(centroid.x)
-                st.session_state["national_map_view_zoom"] = float(dynamic_zoom)
-                st.rerun()
-    else:
+    caption_col, reset_col, reload_col = st.columns([4.2, 1.0, 1.0])
+    with caption_col:
         st.caption(map_status_caption)
+    with reset_col:
+        if (focus_point or effective_focus_point) and st.button(
+            "Reset ISO View", key="reset_iso_view_map_btn", width="stretch"
+        ):
+            clear_focus_state(st.session_state)
+            st.session_state["national_map_view_lat"] = float(centroid.y)
+            st.session_state["national_map_view_lon"] = float(centroid.x)
+            st.session_state["national_map_view_zoom"] = float(dynamic_zoom)
+            st.session_state["national_map_mount_nonce"] = mount_nonce + 1
+            st.rerun()
+    with reload_col:
+        if st.button("Reload Map", key="reload_map_canvas_btn", width="stretch"):
+            st.session_state["national_map_mount_nonce"] = mount_nonce + 1
+            st.rerun()
 
     view_state = pdk.ViewState(
         latitude=nav_lat,
@@ -1118,7 +1193,7 @@ def render_app() -> None:
         height=600,
         on_select="rerun",
         selection_mode="single-object",
-        key="national_map",
+        key=map_widget_key,
     )
     selection_feedback_slot = st.empty()
 
@@ -1259,6 +1334,11 @@ def render_app() -> None:
     )
     st.markdown('<div id="site-due-diligence-dossier"></div>', unsafe_allow_html=True)
     selected_site, site_type = parse_map_selection(map_selection)
+    if selected_site is None and map_remounted:
+        saved_site = st.session_state.get("active_selected_site_record")
+        saved_type = st.session_state.get("active_selected_site_type")
+        if saved_site is not None and saved_type in {"candidate", "charger"}:
+            selected_site, site_type = saved_site, saved_type
     resolved_site, resolved_site_type = render_dossier_section(
         selected_site=selected_site,
         site_type=site_type,
