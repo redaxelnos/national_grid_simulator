@@ -396,6 +396,63 @@ def test_comparison_brief_html_renders_all_sites_and_escapes_html():
     assert "Heuristic Planning Disclaimer" in html_doc
 
 
+def test_html_briefs_include_responsive_reflow_and_semantic_primitives():
+    import re
+
+    ranked = compute_suitability_scores(_sample_candidates_df(), DEFAULT_WEIGHTS)
+    sites = ranked.to_dict(orient="records")
+    best_flags = compute_comparison_best_flags(sites)
+
+    site_html = render_site_brief_html(sites[0], generated_at="2026-12-30 20:00 UTC")
+    comp_html = render_comparison_brief_html(
+        sites,
+        primary_iso_code="PJM",
+        best_flags=best_flags,
+        site_key_fn=make_site_key,
+        generated_at="2026-12-30 20:00 UTC",
+    )
+
+    for label, doc, min_tables in (
+        ("site", site_html, 3),
+        ("comparison", comp_html, 2),
+    ):
+        assert "@media (max-width: 720px)" in doc, label
+        assert "@media (max-width: 480px)" in doc, label
+        assert "@media print" in doc, label
+        assert ".sr-only" in doc, label
+        assert ".table-scroll" in doc, label
+        assert "<div>&bull;" not in doc, f"{label} brief must not use div bullets"
+
+        table_count = len(re.findall(r"<table\b", doc))
+        caption_count = len(re.findall(r"<caption\b", doc))
+        scroll_regions = re.findall(
+            r'<div class="table-scroll" tabindex="0" role="region" aria-label="[^"]+">',
+            doc,
+        )
+        assert table_count >= min_tables, label
+        assert caption_count == table_count, f"{label}: every table needs a <caption>"
+        assert len(scroll_regions) == table_count, f"{label}: every table needs .table-scroll"
+
+        th_tags = re.findall(r"<th\b[^>]*>", doc)
+        assert th_tags, label
+        for th_tag in th_tags:
+            assert 'scope="col"' in th_tag, f"{label}: missing scope='col' on {th_tag}"
+
+    # Comparison brief semantic alert list and text best-cell indicators
+    assert '<ul class="alert-list">' in comp_html
+    assert "<li><strong>Corridor Hub A</strong>" in comp_html
+    assert "<li><strong>Metro Station B</strong>" in comp_html
+    assert ".best-badge" in comp_html
+    assert "background: #ecfdf5;" in comp_html
+    assert "color: #065f46;" in comp_html
+    assert '<span class="best-badge" aria-hidden="true">Best</span>' in comp_html
+    assert '<span class="sr-only"> (Best in column)</span>' in comp_html
+    best_cell_count = len(re.findall(r'class="[^"]*\bbest-cell\b[^"]*"', comp_html))
+    best_sr_count = comp_html.count('<span class="sr-only"> (Best in column)</span>')
+    assert best_cell_count > 0
+    assert best_sr_count == best_cell_count
+
+
 # ---------------------------------------------------------
 # 4. Streamlit AppTest UI Contract Tests
 # ---------------------------------------------------------

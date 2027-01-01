@@ -1056,16 +1056,24 @@ def build_viewport_deck_layers(
 
     if show_chargers and charger_render is not None and not charger_render.empty:
         lod_notes["chargers_rendered"] = len(charger_render)
+        palette = get_basemap_palette(basemap_style)
+        default_core_rgba = [int(v) for v in palette["hub_rgba"]]
+        default_halo_rgba = [int(v) for v in palette["hub_halo_rgba"]]
+
+        def _resolve_rgba(color: Any, fallback_rgba: list[int]) -> list[int]:
+            if isinstance(color, (list, tuple, np.ndarray)) and len(color) >= 4:
+                return [int(color[0]), int(color[1]), int(color[2]), int(color[3])]
+            if isinstance(color, (list, tuple, np.ndarray)) and len(color) == 3:
+                return [int(color[0]), int(color[1]), int(color[2]), fallback_rgba[3]]
+            return list(fallback_rgba)
+
         core_df = _project_layer_df(
             charger_render,
             CHARGER_CORE_LAYER_COLUMNS,
             required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
             layer_id="charger_core",
         )
-        core_df["color_core"] = [
-            [c[0], c[1], c[2], 220] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-            for c in core_df["color_core"]
-        ]
+        core_df["color_core"] = [_resolve_rgba(c, default_core_rgba) for c in core_df["color_core"]]
 
         if len(core_df) <= MAX_HALO_CHARGERS:
             halo_df = _project_layer_df(
@@ -1075,8 +1083,7 @@ def build_viewport_deck_layers(
                 layer_id="charger_halo",
             )
             halo_df["color_halo"] = [
-                [c[0], c[1], c[2], 140] if isinstance(c, (list, tuple)) and len(c) >= 3 else c
-                for c in halo_df["color_halo"]
+                _resolve_rgba(c, default_halo_rgba) for c in halo_df["color_halo"]
             ]
             layers.append(
                 pdk.Layer(

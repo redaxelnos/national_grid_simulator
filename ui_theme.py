@@ -454,6 +454,26 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         border-color: var(--grid-border);
         margin: 0.5rem 0;
     }}
+
+    /* WCAG 2.2 SC 1.4.3: Primary buttons use dark text (#0d1117) on accent_primary (#58a6ff) = 7.49:1 */
+    button[kind="primary"],
+    [data-testid="stBaseButton-primary"] {{
+        background-color: var(--grid-accent-primary);
+        border-color: var(--grid-accent-primary);
+        color: var(--grid-bg-primary);
+    }}
+
+    button[kind="primary"] *,
+    [data-testid="stBaseButton-primary"] * {{
+        color: var(--grid-bg-primary);
+    }}
+
+    button[kind="primary"]:hover,
+    [data-testid="stBaseButton-primary"]:hover {{
+        background-color: var(--grid-accent-soft);
+        border-color: var(--grid-accent-soft);
+        color: var(--grid-bg-primary);
+    }}
 {badge_css}
     /* WCAG 2.2 SC 2.4.7 & SC 1.4.11 Focus Visible (Techniques C45 + C40 two-color ring, prevents F78) */
     button:focus-visible,

@@ -48,10 +48,11 @@ def test_streamlit_config_preserves_server_and_declares_dark_theme() -> None:
     assert theme.get("backgroundColor") == "#0d1117"
     assert theme.get("secondaryBackgroundColor") == "#161b22"
     assert theme.get("textColor") == "#c9d1d9"
-    assert theme.get("primaryColor") == "#1f6feb"
-    assert _contrast_ratio(theme["primaryColor"], "#ffffff") >= 3.0
-    assert _contrast_ratio(theme["primaryColor"], theme["backgroundColor"]) >= 3.0
-    assert _contrast_ratio(theme["primaryColor"], theme["secondaryBackgroundColor"]) >= 3.0
+    assert theme.get("primaryColor") == "#58a6ff"
+    assert theme.get("primaryColor") == THEME_TOKENS["accent_primary"]
+    assert _contrast_ratio(theme["primaryColor"], theme["backgroundColor"]) >= 4.5
+    assert _contrast_ratio(theme["primaryColor"], theme["secondaryBackgroundColor"]) >= 4.5
+    assert _contrast_ratio(THEME_TOKENS["bg_primary"], theme["primaryColor"]) >= 4.5
 
 
 def test_theme_tokens_meet_wcag_aa_contrast() -> None:
@@ -137,6 +138,12 @@ def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
     assert "--grid-focus-ring" in css
     assert "--grid-focus-offset" in css
     assert "--grid-focus-ring-light" in css
+    assert 'button[kind="primary"]' in css
+    assert '[data-testid="stBaseButton-primary"]' in css
+    assert "color: var(--grid-bg-primary);" in css
+    assert "background-color: var(--grid-accent-primary);" in css
+    assert _contrast_ratio(THEME_TOKENS["bg_primary"], THEME_TOKENS["accent_primary"]) >= 4.5
+    assert _contrast_ratio(THEME_TOKENS["bg_primary"], THEME_TOKENS["accent_soft"]) >= 4.5
 
 
 def test_national_grid_simulator_has_no_stapp_override_or_px_font_sizes() -> None:
@@ -319,3 +326,86 @@ def test_basemap_overlays_arcs_boundaries_and_legends_meet_wcag_contrast() -> No
         f"background:{BASEMAP_PALETTES[DEFAULT_BASEMAP_STYLE]['legend_bg_hex']}" in default_legend
     )
     assert str(BASEMAP_PALETTES[DEFAULT_BASEMAP_STYLE]["pinned_ring_hex"]) in default_legend
+
+
+def test_charger_halo_and_core_preserve_palette_alpha_and_meet_wcag_contrast() -> None:
+    import pandas as pd
+
+    from simulator.map_rendering import build_viewport_deck_layers
+
+    expected_halo_alphas = {
+        "Dark Matter": 180,
+        "Voyager": 200,
+        "Positron": 200,
+    }
+
+    for style_name, palette in BASEMAP_PALETTES.items():
+        map_surface = str(palette["surface_hex"])
+        hub_rgba = list(palette["hub_rgba"])
+        hub_halo_rgba = list(palette["hub_halo_rgba"])
+        assert hub_rgba[3] == 255
+        assert hub_halo_rgba[3] == expected_halo_alphas[style_name]
+
+        chargers_df = pd.DataFrame(
+            [
+                {
+                    "lon": -79.99,
+                    "lat": 40.44,
+                    "site_title": "Hub With RGBA",
+                    "ev_network": "TestNet",
+                    "site_iso_name": "PJM Interconnection",
+                    "site_iso_code": "PJM",
+                    "site_load_display": "74.2% (Live EIA)",
+                    "color_core": list(hub_rgba),
+                    "color_halo": list(hub_halo_rgba),
+                },
+                {
+                    "lon": -79.98,
+                    "lat": 40.45,
+                    "site_title": "Hub Without Alpha",
+                    "ev_network": "TestNet",
+                    "site_iso_name": "PJM Interconnection",
+                    "site_iso_code": "PJM",
+                    "site_load_display": "74.2% (Live EIA)",
+                    "color_core": list(hub_rgba[:3]),
+                    "color_halo": list(hub_halo_rgba[:3]),
+                },
+            ]
+        )
+
+        layers, _ = build_viewport_deck_layers(
+            trans_df=pd.DataFrame(),
+            candidates_df=pd.DataFrame(),
+            chargers_df=chargers_df,
+            show_transmission=False,
+            show_arcs=False,
+            show_candidates=False,
+            show_chargers=True,
+            zoom=10.0,
+            render_mode="Bucketed LOD Columns (Fastest)",
+            is_stress_mode=False,
+            basemap_style=style_name,
+        )
+
+        halo_layer = next(layer for layer in layers if layer.id == "charger_halo")
+        core_layer = next(layer for layer in layers if layer.id == "charger_core")
+
+        for row in halo_layer.data:
+            rgba = list(row["color_halo"])
+            assert rgba[3] == hub_halo_rgba[3], f"{style_name} halo alpha mismatch: {rgba}"
+            composited = _composite_rgba_over_hex(rgba, map_surface)
+            ratio = _contrast_ratio(composited, map_surface)
+            assert ratio >= 3.0, (
+                f"{style_name} charger_halo {rgba} composites to {composited} "
+                f"({ratio:.2f}:1 < 3.0:1 on {map_surface})"
+            )
+
+        for row in core_layer.data:
+            rgba = list(row["color_core"])
+            assert rgba[3] == hub_rgba[3], f"{style_name} core alpha mismatch: {rgba}"
+            composited = _composite_rgba_over_hex(rgba, map_surface)
+            ratio = _contrast_ratio(composited, map_surface)
+            assert ratio >= 3.0, (
+                f"{style_name} charger_core {rgba} composites to {composited} "
+                f"({ratio:.2f}:1 < 3.0:1 on {map_surface})"
+            )

@@ -286,10 +286,30 @@ h2 {
 }
 .section-card {
   margin-bottom: 16px;
+  min-width: 0;
 }
 .avoid-break {
   break-inside: avoid;
   page-break-inside: avoid;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.alert-list {
+  margin: 6px 0 0 0;
+  padding-left: 18px;
+  list-style-type: disc;
+}
+.alert-list li {
+  margin: 3px 0;
 }
 .chart-grid {
   display: grid;
@@ -304,6 +324,7 @@ h2 {
   border-radius: 8px;
   padding: 13px 15px;
   background: #ffffff;
+  min-width: 0;
 }
 .chart-title {
   font-size: 12px;
@@ -332,9 +353,18 @@ h2 {
   margin-right: 4px;
   vertical-align: middle;
 }
-.table-wrap {
+.table-wrap,
+.table-scroll {
+  position: relative;
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.table-scroll:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 table {
   width: 100%;
@@ -389,6 +419,20 @@ td.num, th.num {
   color: #065f46 !important;
   font-weight: 700;
 }
+.best-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #065f46;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+}
 .neg-cell {
   color: #be123c !important;
   font-weight: 700;
@@ -411,6 +455,7 @@ td.num, th.num {
   background: #ffffff;
   break-inside: avoid;
   page-break-inside: avoid;
+  min-width: 0;
 }
 .tear-card-header {
   display: flex;
@@ -483,6 +528,62 @@ td.num, th.num {
   border-top: 1px solid #e2e8f0;
   margin-top: 14px;
   padding-top: 8px;
+}
+@media (max-width: 720px) {
+  .exec-banner-top,
+  .report-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .meta-right {
+    text-align: left;
+    white-space: normal;
+  }
+  .kpi-grid,
+  .kpi-grid-5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .two-col,
+  .chart-grid,
+  .tear-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  h2,
+  .tear-card-header,
+  .report-footer-bar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
+@media (max-width: 480px) {
+  body {
+    padding: 8px;
+  }
+  .exec-banner,
+  .report-body {
+    padding: 14px 12px;
+  }
+  .exec-banner h1 {
+    font-size: 20px;
+  }
+  .kpi-grid,
+  .kpi-grid-5,
+  .tear-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  h1,
+  h2,
+  h3,
+  .exec-subtitle,
+  .meta-right,
+  .kpi-value,
+  .tear-meta,
+  .tear-note,
+  .disclaimer,
+  .report-footer-bar {
+    overflow-wrap: anywhere;
+  }
 }
 @media print {
   body {
@@ -584,14 +685,15 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>1. Spatial Telemetry &amp; Federal Eligibility</span>
           <span class="section-tag">Corridor &amp; Grid Profile</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="1. Spatial Telemetry &amp; Federal Eligibility">
           <table>
+            <caption class="sr-only">Spatial Telemetry &amp; Federal Eligibility</caption>
             <thead>
               <tr>
-                <th>Telemetry Metric</th>
-                <th>Observed Value</th>
-                <th>Grid &amp; Policy Context</th>
-                <th>Status</th>
+                <th scope="col">Telemetry Metric</th>
+                <th scope="col">Observed Value</th>
+                <th scope="col">Grid &amp; Policy Context</th>
+                <th scope="col">Status</th>
               </tr>
             </thead>
             <tbody>
@@ -633,94 +735,100 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
       <div class="two-col avoid-break">
         <section class="section-card">
           <h2><span>2. CAPEX &amp; Section 30C Breakdown</span></h2>
-          <table>
-            <thead>
-              <tr>
-                <th>Line Item</th>
-                <th class="num">Estimate</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Configuration</td>
-                <td class="num">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</td>
-              </tr>
-              <tr>
-                <td>Architecture</td>
-                <td class="num">{{ architecture }}</td>
-              </tr>
-              <tr>
-                <td>Civil &amp; Trenching</td>
-                <td class="num">{{ civil_cost_str }}</td>
-              </tr>
-              <tr>
-                <td>Utility Make-Ready ({{ make_ready_mult_str }}x)</td>
-                <td class="num">{{ make_ready_cost_str }}</td>
-              </tr>
-              <tr>
-                <td>DC Fast-Charging Hardware</td>
-                <td class="num">{{ hardware_cost_str }}</td>
-              </tr>
-              <tr class="row-highlight">
-                <td>Gross Project CAPEX</td>
-                <td class="num">{{ gross_capex_str }}</td>
-              </tr>
-              <tr>
-                <td>IRS Section 30C Credit ({{ credit_note }})</td>
-                <td class="num">- {{ credit_str }}</td>
-              </tr>
-              <tr class="row-highlight">
-                <td>Net Project CAPEX (Est.)</td>
-                <td class="num">{{ net_capex_str }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="2. CAPEX &amp; Section 30C Breakdown">
+            <table>
+              <caption class="sr-only">CAPEX &amp; Section 30C Breakdown</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Line Item</th>
+                  <th scope="col" class="num">Estimate</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Configuration</td>
+                  <td class="num">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</td>
+                </tr>
+                <tr>
+                  <td>Architecture</td>
+                  <td class="num">{{ architecture }}</td>
+                </tr>
+                <tr>
+                  <td>Civil &amp; Trenching</td>
+                  <td class="num">{{ civil_cost_str }}</td>
+                </tr>
+                <tr>
+                  <td>Utility Make-Ready ({{ make_ready_mult_str }}x)</td>
+                  <td class="num">{{ make_ready_cost_str }}</td>
+                </tr>
+                <tr>
+                  <td>DC Fast-Charging Hardware</td>
+                  <td class="num">{{ hardware_cost_str }}</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>Gross Project CAPEX</td>
+                  <td class="num">{{ gross_capex_str }}</td>
+                </tr>
+                <tr>
+                  <td>IRS Section 30C Credit ({{ credit_note }})</td>
+                  <td class="num">- {{ credit_str }}</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>Net Project CAPEX (Est.)</td>
+                  <td class="num">{{ net_capex_str }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section class="section-card">
           <h2><span>3. 5-Year Payback &amp; Operating Pro Forma</span></h2>
-          <table>
-            <thead>
-              <tr>
-                <th>Operating Metric</th>
-                <th class="num">Annual / 5-Year</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Port Utilization Assumption</td>
-                <td class="num">{{ util_pct_str }}%</td>
-              </tr>
-              <tr>
-                <td>Retail Charging Price / Utility Cost</td>
-                <td class="num">${{ retail_price_str }} / ${{ utility_cost_str }} per kWh</td>
-              </tr>
-              <tr>
-                <td>Monthly O&amp;M per Port</td>
-                <td class="num">{{ monthly_om_str }}/mo</td>
-              </tr>
-              <tr>
-                <td>Annual Energy Dispensed</td>
-                <td class="num">{{ annual_kwh_str }} kWh/yr</td>
-              </tr>
-              <tr>
-                <td>Gross Annual Revenue</td>
-                <td class="num">{{ annual_revenue_str }}/yr</td>
-              </tr>
-              <tr>
-                <td>Annual Energy + O&amp;M Costs</td>
-                <td class="num">{{ annual_opex_str }}/yr</td>
-              </tr>
-              <tr class="row-highlight">
-                <td>Annual Net Operating Income (NOI)</td>
-                <td class="num">{{ annual_noi_str }}/yr</td>
-              </tr>
-              <tr class="row-highlight">
-                <td>Simple Payback / 5-Year Cumulative ROI</td>
-                <td class="num">{{ payback_str }} · {{ roi_str }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="3. 5-Year Payback &amp; Operating Pro Forma">
+            <table>
+              <caption class="sr-only">5-Year Payback &amp; Operating Pro Forma</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Operating Metric</th>
+                  <th scope="col" class="num">Annual / 5-Year</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Port Utilization Assumption</td>
+                  <td class="num">{{ util_pct_str }}%</td>
+                </tr>
+                <tr>
+                  <td>Retail Charging Price / Utility Cost</td>
+                  <td class="num">${{ retail_price_str }} / ${{ utility_cost_str }} per kWh</td>
+                </tr>
+                <tr>
+                  <td>Monthly O&amp;M per Port</td>
+                  <td class="num">{{ monthly_om_str }}/mo</td>
+                </tr>
+                <tr>
+                  <td>Annual Energy Dispensed</td>
+                  <td class="num">{{ annual_kwh_str }} kWh/yr</td>
+                </tr>
+                <tr>
+                  <td>Gross Annual Revenue</td>
+                  <td class="num">{{ annual_revenue_str }}/yr</td>
+                </tr>
+                <tr>
+                  <td>Annual Energy + O&amp;M Costs</td>
+                  <td class="num">{{ annual_opex_str }}/yr</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>Annual Net Operating Income (NOI)</td>
+                  <td class="num">{{ annual_noi_str }}/yr</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>Simple Payback / 5-Year Cumulative ROI</td>
+                  <td class="num">{{ payback_str }} · {{ roi_str }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           {% if not is_viable %}
           <div class="callout callout-critical" role="alert">
             <strong>Viability Warning:</strong> Modeled annual NOI ({{ annual_noi_str }}/yr) is zero or negative under current tariff and O&amp;M assumptions.
@@ -752,14 +860,15 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>4. Federal County Cost Index, Tariff &amp; Competitive Landscape</span>
           <span class="section-tag">Source-Traceable RFP Intelligence</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="4. Federal County Cost Index, Tariff &amp; Competitive Landscape">
           <table>
+            <caption class="sr-only">Federal County Cost Index, Tariff &amp; Competitive Landscape</caption>
             <thead>
               <tr>
-                <th>Benchmark Category</th>
-                <th>Verified Value</th>
-                <th>Provenance / Vintage</th>
-                <th>Status</th>
+                <th scope="col">Benchmark Category</th>
+                <th scope="col">Verified Value</th>
+                <th scope="col">Provenance / Vintage</th>
+                <th scope="col">Status</th>
               </tr>
             </thead>
             <tbody>
@@ -799,9 +908,11 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         {% if site_rfp.bullets %}
         <div class="callout" role="note">
           <strong>RFP Justification Summary:</strong>
-          {% for b in site_rfp.bullets %}
-          <div>&bull; {{ b }}</div>
-          {% endfor %}
+          <ul class="alert-list">
+            {% for b in site_rfp.bullets %}
+            <li>{{ b }}</li>
+            {% endfor %}
+          </ul>
         </div>
         {% endif %}
       </section>
@@ -864,6 +975,9 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
     </header>
 
     <div class="report-body">
+      {% macro metric_cell(value, is_best=False, is_num=True, is_neg=False, delta="") -%}
+      <td class="{% if is_num %}num {% endif %}{% if is_best %}best-cell{% elif is_neg %}neg-cell{% endif %}">{{ value }}{% if is_best %} <span class="best-badge" aria-hidden="true">Best</span><span class="sr-only"> (Best in column)</span>{% endif %}{% if delta %}<span class="delta-pill">{{ delta }}</span>{% endif %}</td>
+      {%- endmacro %}
       {% if recommendation %}
       <section class="exec-summary-box" role="region" aria-label="Executive Recommendation">
         <div class="exec-summary-title">Executive Recommendation · Lead Candidate</div>
@@ -903,9 +1017,11 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
       {% if stress_warnings %}
       <div class="callout callout-moderate" role="note">
         <strong>Grid Stress Alerts:</strong>
-        {% for item in stress_warnings %}
-        <div>&bull; <strong>{{ item.site_title }}</strong> ({{ item.stress_display }}): {{ item.message }}</div>
-        {% endfor %}
+        <ul class="alert-list">
+          {% for item in stress_warnings %}
+          <li><strong>{{ item.site_title }}</strong> ({{ item.stress_display }}): {{ item.message }}</li>
+          {% endfor %}
+        </ul>
       </div>
       {% endif %}
 
@@ -953,22 +1069,23 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>1. Side-by-Side Spatial, Grid &amp; Policy Telemetry</span>
           <span class="section-tag">Corridor Access &amp; Federal Eligibility</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="1. Side-by-Side Spatial, Grid &amp; Policy Telemetry">
           <table>
+            <caption class="sr-only">Side-by-Side Spatial, Grid &amp; Policy Telemetry</caption>
             <thead>
               <tr>
-                <th>Rank</th>
-                <th>Site Name</th>
-                <th class="num">Suitability</th>
-                <th>Classification</th>
-                <th>ISO / Load</th>
-                <th class="num">EV Desert (mi)</th>
-                <th>Nearest Active Hub</th>
-                <th class="num">Trans. Gap (mi)</th>
-                <th class="num">Grid Stress</th>
-                <th class="num">MR Mult.</th>
-                <th>Justice40 DAC</th>
-                <th>30C / Tract</th>
+                <th scope="col">Rank</th>
+                <th scope="col">Site Name</th>
+                <th scope="col" class="num">Suitability</th>
+                <th scope="col">Classification</th>
+                <th scope="col">ISO / Load</th>
+                <th scope="col" class="num">EV Desert (mi)</th>
+                <th scope="col">Nearest Active Hub</th>
+                <th scope="col" class="num">Trans. Gap (mi)</th>
+                <th scope="col" class="num">Grid Stress</th>
+                <th scope="col" class="num">MR Mult.</th>
+                <th scope="col">Justice40 DAC</th>
+                <th scope="col">30C / Tract</th>
               </tr>
             </thead>
             <tbody>
@@ -979,21 +1096,18 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                   <strong>{{ row.site_title }}</strong>
                   <span class="delta-pill">{{ row.coords_label }}</span>
                 </td>
-                <td class="num {% if row.best_suitability %}best-cell{% endif %}">
-                  {{ row.suitability_str }}
-                  {% if row.suitability_delta_str %}<span class="delta-pill">{{ row.suitability_delta_str }}</span>{% endif %}
-                </td>
+                {{ metric_cell(row.suitability_str, is_best=row.best_suitability, is_num=True, delta=row.suitability_delta_str) }}
                 <td>{{ row.status_label }}</td>
                 <td>
                   {{ row.iso_code }}
                   <span class="delta-pill">{{ row.load_display }}</span>
                 </td>
-                <td class="num {% if row.best_dist %}best-cell{% endif %}">{{ row.dist_str }}</td>
+                {{ metric_cell(row.dist_str, is_best=row.best_dist, is_num=True) }}
                 <td>{{ row.nearest_charger }}</td>
-                <td class="num {% if row.best_trans %}best-cell{% endif %}">{{ row.trans_str }}</td>
-                <td class="num {% if row.best_stress %}best-cell{% endif %}">{{ row.stress_str }}</td>
+                {{ metric_cell(row.trans_str, is_best=row.best_trans, is_num=True) }}
+                {{ metric_cell(row.stress_str, is_best=row.best_stress, is_num=True) }}
                 <td class="num">{{ row.mr_mult_str }}x</td>
-                <td class="{% if row.best_j40 %}best-cell{% endif %}">{{ row.j40_status }}</td>
+                {{ metric_cell(row.j40_status, is_best=row.best_j40, is_num=False) }}
                 <td>
                   {{ row.section_30c_status }}
                   <span class="delta-pill">{{ row.tract_geoid }}</span>
@@ -1023,25 +1137,26 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>2. Side-by-Side CAPEX &amp; 5-Year Pro-Forma Financial Matrix</span>
           <span class="section-tag">Capital Stack &amp; Operating Economics</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="2. Side-by-Side CAPEX &amp; 5-Year Pro-Forma Financial Matrix">
           <table>
+            <caption class="sr-only">Side-by-Side CAPEX &amp; 5-Year Pro-Forma Financial Matrix</caption>
             <thead>
               <tr>
-                <th>Site Name</th>
-                <th class="num">Hardware</th>
-                <th class="num">Civil</th>
-                <th class="num">Make-Ready</th>
-                <th class="num">Gross CAPEX</th>
-                <th class="num">Section 30C Credit</th>
-                <th class="num">Net CAPEX</th>
-                <th class="num">Annual kWh</th>
-                <th class="num">Annual Rev.</th>
-                <th class="num">Annual OpEx</th>
-                <th class="num">Annual NOI</th>
-                <th class="num">Simple Payback</th>
-                <th class="num">5-Year Net Profit</th>
-                <th class="num">5-Year ROI</th>
-                <th class="num">Util. / Tariff</th>
+                <th scope="col">Site Name</th>
+                <th scope="col" class="num">Hardware</th>
+                <th scope="col" class="num">Civil</th>
+                <th scope="col" class="num">Make-Ready</th>
+                <th scope="col" class="num">Gross CAPEX</th>
+                <th scope="col" class="num">Section 30C Credit</th>
+                <th scope="col" class="num">Net CAPEX</th>
+                <th scope="col" class="num">Annual kWh</th>
+                <th scope="col" class="num">Annual Rev.</th>
+                <th scope="col" class="num">Annual OpEx</th>
+                <th scope="col" class="num">Annual NOI</th>
+                <th scope="col" class="num">Simple Payback</th>
+                <th scope="col" class="num">5-Year Net Profit</th>
+                <th scope="col" class="num">5-Year ROI</th>
+                <th scope="col" class="num">Util. / Tariff</th>
               </tr>
             </thead>
             <tbody>
@@ -1053,17 +1168,14 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                 <td class="num">{{ row.make_ready_cost_str }}</td>
                 <td class="num">{{ row.gross_capex_str }}</td>
                 <td class="num">{{ row.credit_str }}</td>
-                <td class="num {% if row.best_net_capex %}best-cell{% endif %}">
-                  {{ row.net_capex_str }}
-                  {% if row.net_capex_delta_str %}<span class="delta-pill">{{ row.net_capex_delta_str }}</span>{% endif %}
-                </td>
+                {{ metric_cell(row.net_capex_str, is_best=row.best_net_capex, is_num=True, delta=row.net_capex_delta_str) }}
                 <td class="num">{{ row.annual_kwh_str }}</td>
                 <td class="num">{{ row.annual_revenue_str }}</td>
                 <td class="num">{{ row.annual_opex_str }}</td>
-                <td class="num {% if row.best_noi %}best-cell{% elif not row.is_viable %}neg-cell{% endif %}">{{ row.annual_noi_str }}</td>
-                <td class="num {% if row.best_payback %}best-cell{% elif not row.is_viable %}neg-cell{% endif %}">{{ row.payback_str }}</td>
+                {{ metric_cell(row.annual_noi_str, is_best=row.best_noi, is_num=True, is_neg=not row.is_viable) }}
+                {{ metric_cell(row.payback_str, is_best=row.best_payback, is_num=True, is_neg=not row.is_viable) }}
                 <td class="num {% if row.five_year_profit_neg %}neg-cell{% endif %}">{{ row.five_year_profit_str }}</td>
-                <td class="num {% if row.best_roi %}best-cell{% elif row.five_year_profit_neg %}neg-cell{% endif %}">{{ row.roi_str }}</td>
+                {{ metric_cell(row.roi_str, is_best=row.best_roi, is_num=True, is_neg=row.five_year_profit_neg) }}
                 <td class="num">{{ row.util_tariff_str }}</td>
               </tr>
               {% endfor %}
@@ -1134,20 +1246,21 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>4. County Cost Index, Live Tariff &amp; Competitive Market Analysis</span>
           <span class="section-tag">Federal / State RFP Justification</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="4. County Cost Index, Live Tariff &amp; Competitive Market Analysis">
           <table>
+            <caption class="sr-only">County Cost Index, Live Tariff &amp; Competitive Market Analysis</caption>
             <thead>
               <tr>
-                <th>Site Name</th>
-                <th>County / FIPS</th>
-                <th class="num">QCEW 238210 Ratio</th>
-                <th class="num">PPI-Adj. Gross CAPEX</th>
-                <th class="num">PPI-Adj. Net CAPEX</th>
-                <th>Verified Tariff (Source)</th>
-                <th class="num">Active DCFC (5/15/25 mi)</th>
-                <th class="num">Planned (15/25 mi)</th>
-                <th class="num">HHI / Open-Net %</th>
-                <th>Census ACS Demand</th>
+                <th scope="col">Site Name</th>
+                <th scope="col">County / FIPS</th>
+                <th scope="col" class="num">QCEW 238210 Ratio</th>
+                <th scope="col" class="num">PPI-Adj. Gross CAPEX</th>
+                <th scope="col" class="num">PPI-Adj. Net CAPEX</th>
+                <th scope="col">Verified Tariff (Source)</th>
+                <th scope="col" class="num">Active DCFC (5/15/25 mi)</th>
+                <th scope="col" class="num">Planned (15/25 mi)</th>
+                <th scope="col" class="num">HHI / Open-Net %</th>
+                <th scope="col">Census ACS Demand</th>
               </tr>
             </thead>
             <tbody>
@@ -1171,9 +1284,11 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         {% if rfp_justifications %}
         <div class="callout" role="note">
           <strong>Traceable RFP Justification Highlights:</strong>
-          {% for item in rfp_justifications %}
-          <div>&bull; <strong>{{ item.site_title }}:</strong> {{ item.bullet }}</div>
-          {% endfor %}
+          <ul class="alert-list">
+            {% for item in rfp_justifications %}
+            <li><strong>{{ item.site_title }}:</strong> {{ item.bullet }}</li>
+            {% endfor %}
+          </ul>
         </div>
         {% endif %}
       </section>
@@ -1185,16 +1300,17 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <span>5. Federal &amp; State Data Provenance Audit Trail</span>
           <span class="section-tag">Source Verification Registry</span>
         </h2>
-        <div class="table-wrap">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="5. Federal &amp; State Data Provenance Audit Trail">
           <table>
+            <caption class="sr-only">Federal &amp; State Data Provenance Audit Trail</caption>
             <thead>
               <tr>
-                <th>Analytical Domain</th>
-                <th>Source Agency</th>
-                <th>Dataset / API Series</th>
-                <th>Identifier</th>
-                <th>Vintage / Period</th>
-                <th>Status</th>
+                <th scope="col">Analytical Domain</th>
+                <th scope="col">Source Agency</th>
+                <th scope="col">Dataset / API Series</th>
+                <th scope="col">Identifier</th>
+                <th scope="col">Vintage / Period</th>
+                <th scope="col">Status</th>
               </tr>
             </thead>
             <tbody>
