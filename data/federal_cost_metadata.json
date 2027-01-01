@@ -1,0 +1,43 @@
+{
+  "generated_at": "2027-01-01 06:16 UTC",
+  "qcew_period": "2026 Q2",
+  "qcew_naics_code": "23821",
+  "qcew_national_23821_weekly_wage": 1740.0,
+  "county_count": 3115,
+  "county_23821_direct_count": 1504,
+  "county_238_fallback_count": 1237,
+  "state_23821_fallback_count": 374,
+  "ppi_base_year": 2024,
+  "bls_ppi": {
+    "PCU335313335313": {
+      "series_id": "PCU335313335313",
+      "latest_value": 414.894,
+      "latest_period": "2026-11",
+      "base_year": 2024,
+      "base_average": 322.648,
+      "ratio": 1.2859
+    },
+    "WPUSI012011": {
+      "series_id": "WPUSI012011",
+      "latest_value": 382.338,
+      "latest_period": "2026-11",
+      "base_year": 2024,
+      "base_average": 328.522,
+      "ratio": 1.1638
+    },
+    "WPUFD432": {
+      "series_id": "WPUFD432",
+      "latest_value": 184.177,
+      "latest_period": "2026-11",
+      "base_year": 2024,
+      "base_average": 168.832,
+      "ratio": 1.0909
+    }
+  },
+  "eia_state_count": 0,
+  "sources": {
+    "bls_qcew": "https://data.bls.gov/cew/data/api/",
+    "bls_ppi": "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+    "eia_retail_sales": "https://api.eia.gov/v2/electricity/retail-sales/data/"
+  }
+}
