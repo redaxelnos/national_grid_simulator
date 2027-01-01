@@ -407,6 +407,77 @@ def _project_layer_df(
     return df[selected].copy()
 
 
+def _ensure_arc_target_chargers_included(
+    charger_render: pd.DataFrame | None,
+    chargers_df: pd.DataFrame | None,
+    layers: Sequence[pdk.Layer],
+) -> pd.DataFrame | None:
+    """Restore any arc target EV hubs dropped during LOD bucketing so arcs land on clickable hubs."""
+    if chargers_df is None or chargers_df.empty or not {"lon", "lat"}.issubset(chargers_df.columns):
+        return charger_render
+
+    arc_layer = next(
+        (
+            layer
+            for layer in reversed(layers)
+            if getattr(layer, "id", None) == "charger_distance_arcs"
+        ),
+        None,
+    )
+    if arc_layer is None:
+        return charger_render
+
+    arc_data = getattr(arc_layer, "data", None)
+    if not isinstance(arc_data, pd.DataFrame) or arc_data.empty:
+        return charger_render
+    if not {"target_lon", "target_lat"}.issubset(arc_data.columns):
+        return charger_render
+
+    target_coords = set(
+        zip(
+            pd.to_numeric(arc_data["target_lon"], errors="coerce").round(5),
+            pd.to_numeric(arc_data["target_lat"], errors="coerce").round(5),
+            strict=True,
+        )
+    )
+    if not target_coords:
+        return charger_render
+
+    existing_coords: set[tuple[float, float]] = set()
+    if charger_render is not None and not charger_render.empty:
+        existing_coords = set(
+            zip(
+                pd.to_numeric(charger_render["lon"], errors="coerce").round(5),
+                pd.to_numeric(charger_render["lat"], errors="coerce").round(5),
+                strict=True,
+            )
+        )
+
+    missing_coords = target_coords - existing_coords
+    if not missing_coords:
+        return charger_render
+
+    all_coords = list(
+        zip(
+            pd.to_numeric(chargers_df["lon"], errors="coerce").round(5),
+            pd.to_numeric(chargers_df["lat"], errors="coerce").round(5),
+            strict=True,
+        )
+    )
+    match_mask = [coord in missing_coords for coord in all_coords]
+    if not any(match_mask):
+        return charger_render
+
+    restored = chargers_df.loc[match_mask]
+    if charger_render is None or charger_render.empty:
+        return restored.drop_duplicates(subset=["lon", "lat"], keep="first").copy()
+    return (
+        pd.concat([charger_render, restored], ignore_index=True)
+        .drop_duplicates(subset=["lon", "lat"], keep="first")
+        .copy()
+    )
+
+
 def _append_guarded_arc_layer(
     layers: list[pdk.Layer],
     candidates_df: pd.DataFrame,
@@ -724,6 +795,13 @@ def build_viewport_deck_layers(
         is_stress_mode=is_stress_mode,
         basemap_style=basemap_style,
     )
+
+    if show_chargers and lod_notes["bucketed"]:
+        charger_render = _ensure_arc_target_chargers_included(
+            charger_render=charger_render,
+            chargers_df=chargers_df,
+            layers=layers,
+        )
 
     if show_candidates and cand_render is not None and not cand_render.empty:
         lod_notes["candidates_rendered"] = len(cand_render)
