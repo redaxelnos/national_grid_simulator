@@ -32,7 +32,7 @@ import threading
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -59,9 +59,7 @@ AFDC_NEAREST_URLS: tuple[str, ...] = (
     "https://developer.nlr.gov/api/alt-fuel-stations/v1/nearest.json",
     "https://developer.nrel.gov/api/alt-fuel-stations/v1/nearest.json",
 )
-CENSUS_GEOCODER_COORDS_URL = (
-    "https://geocoding.geo.census.gov/geocoder/geographies/coordinates"
-)
+CENSUS_GEOCODER_COORDS_URL = "https://geocoding.geo.census.gov/geocoder/geographies/coordinates"
 CENSUS_ACS5_URL = "https://api.census.gov/data/{year}/acs/acs5"
 SAM_WAGE_DETERMINATIONS_URL = "https://sam.gov/wage-determinations"
 
@@ -72,16 +70,56 @@ DEFAULT_HTTP_HEADERS = {
 
 # Standard FIPS -> 2-letter USPS state abbreviation mapping
 STATE_FIPS_TO_ABBR: dict[str, str] = {
-    "01": "AL", "02": "AK", "04": "AZ", "05": "AR", "06": "CA",
-    "08": "CO", "09": "CT", "10": "DE", "11": "DC", "12": "FL",
-    "13": "GA", "15": "HI", "16": "ID", "17": "IL", "18": "IN",
-    "19": "IA", "20": "KS", "21": "KY", "22": "LA", "23": "ME",
-    "24": "MD", "25": "MA", "26": "MI", "27": "MN", "28": "MS",
-    "29": "MO", "30": "MT", "31": "NE", "32": "NV", "33": "NH",
-    "34": "NJ", "35": "NM", "36": "NY", "37": "NC", "38": "ND",
-    "39": "OH", "40": "OK", "41": "OR", "42": "PA", "44": "RI",
-    "45": "SC", "46": "SD", "47": "TN", "48": "TX", "49": "UT",
-    "50": "VT", "51": "VA", "53": "WA", "54": "WV", "55": "WI",
+    "01": "AL",
+    "02": "AK",
+    "04": "AZ",
+    "05": "AR",
+    "06": "CA",
+    "08": "CO",
+    "09": "CT",
+    "10": "DE",
+    "11": "DC",
+    "12": "FL",
+    "13": "GA",
+    "15": "HI",
+    "16": "ID",
+    "17": "IL",
+    "18": "IN",
+    "19": "IA",
+    "20": "KS",
+    "21": "KY",
+    "22": "LA",
+    "23": "ME",
+    "24": "MD",
+    "25": "MA",
+    "26": "MI",
+    "27": "MN",
+    "28": "MS",
+    "29": "MO",
+    "30": "MT",
+    "31": "NE",
+    "32": "NV",
+    "33": "NH",
+    "34": "NJ",
+    "35": "NM",
+    "36": "NY",
+    "37": "NC",
+    "38": "ND",
+    "39": "OH",
+    "40": "OK",
+    "41": "OR",
+    "42": "PA",
+    "44": "RI",
+    "45": "SC",
+    "46": "SD",
+    "47": "TN",
+    "48": "TX",
+    "49": "UT",
+    "50": "VT",
+    "51": "VA",
+    "53": "WA",
+    "54": "WV",
+    "55": "WI",
     "56": "WY",
 }
 
@@ -120,7 +158,9 @@ class CountyCostIndex:
     county_fips: str
     state_abbr: str
     county_name: str
-    resolution_level: str  # "county_23821" | "county_238212" | "county_238" | "state_23821" | "unverified"
+    resolution_level: (
+        str  # "county_23821" | "county_238212" | "county_238" | "state_23821" | "unverified"
+    )
     qcew_period: str
     electrical_avg_weekly_wage: float | None
     national_avg_weekly_wage: float | None
@@ -258,8 +298,8 @@ def _get_api_key(*env_or_secret_names: str) -> str | None:
                     val = st.secrets[name]
                     if val is not None and str(val).strip():
                         return str(val).strip()
-            except Exception:
-                pass
+            except (OSError, KeyError, AttributeError, RuntimeError) as exc:
+                logger.debug("Streamlit secret lookup skipped for %s: %s", name, exc)
     except ImportError:
         pass
     for name in env_or_secret_names:
@@ -281,7 +321,7 @@ def _safe_float(value: Any, default: float | None = None) -> float | None:
 
 def _safe_int(value: Any, default: int = 0) -> int:
     num = _safe_float(value, None)
-    return int(round(num)) if num is not None else default
+    return round(num) if num is not None else default
 
 
 def _extract_county_fips_from_tract(tract_geoid: Any) -> str:
@@ -322,7 +362,7 @@ def load_local_federal_artifacts(
                     fips = str(row.get("county_fips", "")).strip().zfill(5)
                     if fips and fips.isdigit():
                         county_map[fips] = dict(row)
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
             logger.warning("Failed reading %s: %s", cost_path, exc)
 
     rates_path = base_dir / STATE_RATES_FILENAME
@@ -332,8 +372,12 @@ def load_local_federal_artifacts(
             if isinstance(raw_rates, dict):
                 states_obj = raw_rates.get("states", raw_rates)
                 if isinstance(states_obj, dict):
-                    state_rates = {str(k).upper(): dict(v) for k, v in states_obj.items() if isinstance(v, dict)}
-        except Exception as exc:
+                    state_rates = {
+                        str(k).upper(): dict(v)
+                        for k, v in states_obj.items()
+                        if isinstance(v, dict)
+                    }
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Failed reading %s: %s", rates_path, exc)
 
     meta_path = base_dir / METADATA_FILENAME
@@ -342,7 +386,7 @@ def load_local_federal_artifacts(
             raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if isinstance(raw_meta, dict):
                 metadata = raw_meta
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Failed reading %s: %s", meta_path, exc)
 
     result = (county_map, state_rates, metadata)
@@ -381,7 +425,9 @@ def resolve_county_fips_from_coords(
         )
         resp.raise_for_status()
         payload = resp.json()
-        geogs = payload.get("result", {}).get("geographies", {}) if isinstance(payload, dict) else {}
+        geogs = (
+            payload.get("result", {}).get("geographies", {}) if isinstance(payload, dict) else {}
+        )
 
         county_fips = ""
         county_name = ""
@@ -402,7 +448,7 @@ def resolve_county_fips_from_coords(
 
         state_abbr = STATE_FIPS_TO_ABBR.get(county_fips[:2], "") if len(county_fips) == 5 else ""
         return county_fips, state_abbr, county_name, tract_geoid
-    except Exception as exc:
+    except (requests.RequestException, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         logger.debug("Census Geocoder county lookup failed for (%.5f, %.5f): %s", lat, lon, exc)
         return "", "", "", ""
 
@@ -416,7 +462,7 @@ _QCEW_ELECTRICAL_PRIORITY: tuple[str, ...] = ("23821", "238212", "238210", "2382
 
 def _candidate_qcew_periods(now: datetime | None = None) -> list[tuple[int, int]]:
     """Return recent (year, qtr) pairs ordered newest-first accounting for ~6mo BLS QCEW lag."""
-    ref = now or datetime.now(timezone.utc)
+    ref = now or datetime.now(UTC)
     # QCEW has an ~6 month publication lag; start from 2 quarters prior and walk back 8 quarters
     total_q = (ref.year * 4) + ((ref.month - 1) // 3) - 2
     periods: list[tuple[int, int]] = []
@@ -456,7 +502,10 @@ def _fetch_live_qcew_area_wage(
             for row in reader:
                 if str(row.get("own_code", "")).strip() != "5":  # Private sector
                     continue
-                if str(row.get("size_code", "0")).strip() not in ("", "0"):  # All establishment sizes
+                if str(row.get("size_code", "0")).strip() not in (
+                    "",
+                    "0",
+                ):  # All establishment sizes
                     continue
                 if str(row.get("disclosure_code", "")).strip().upper() == "N":
                     continue
@@ -469,7 +518,14 @@ def _fetch_live_qcew_area_wage(
             for ind in preferred_industries:
                 if ind in wages_by_ind:
                     return wages_by_ind[ind], f"{yr} Q{qtr}", ind
-        except Exception as exc:
+        except (
+            requests.RequestException,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            csv.Error,
+        ) as exc:
             logger.debug("BLS QCEW area fetch failed for %s (%s Q%s): %s", area_fips, yr, qtr, exc)
             continue
     return None, "", ""
@@ -489,7 +545,7 @@ def fetch_bls_ppi_series(
 ) -> dict[str, dict[str, Any]]:
     """Fetch latest & base-year average values from BLS Public Data API (v2 with key, v1 fallback)."""
     key = bls_api_key if bls_api_key is not None else _get_api_key("BLS_API_KEY")
-    now_year = datetime.now(timezone.utc).year
+    now_year = datetime.now(UTC).year
     start_year = min(base_year, now_year - 2)
     payload: dict[str, Any] = {
         "seriesid": list(series_ids),
@@ -531,7 +587,7 @@ def fetch_bls_ppi_series(
             if not valid_pts:
                 continue
             valid_pts.sort(key=lambda x: (x[0], x[1]))
-            latest_yr, latest_mo, latest_val, latest_period = valid_pts[-1]
+            _latest_yr, _latest_mo, latest_val, latest_period = valid_pts[-1]
             # If base_year had no points, use earliest available year average
             if not base_vals:
                 earliest_yr = valid_pts[0][0]
@@ -549,7 +605,7 @@ def fetch_bls_ppi_series(
                 "base_average": round(base_avg, 3),
                 "ratio": ratio,
             }
-    except Exception as exc:
+    except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
         logger.debug("BLS PPI API fetch failed: %s", exc)
     return out
 
@@ -575,7 +631,9 @@ def resolve_county_cost_index(
     # Extract macro PPI scalars from local metadata if present
     ppi_meta = metadata.get("bls_ppi", {}) if isinstance(metadata, dict) else {}
     sw_info = ppi_meta.get(BLS_PPI_SWITCHGEAR_SERIES, {}) if isinstance(ppi_meta, dict) else {}
-    civ_info = ppi_meta.get(BLS_PPI_CONSTRUCTION_INPUTS_SERIES, {}) if isinstance(ppi_meta, dict) else {}
+    civ_info = (
+        ppi_meta.get(BLS_PPI_CONSTRUCTION_INPUTS_SERIES, {}) if isinstance(ppi_meta, dict) else {}
+    )
 
     sw_latest = _safe_float(sw_info.get("latest_value"), None)
     sw_base = _safe_float(sw_info.get("base_average"), None)
@@ -600,11 +658,13 @@ def resolve_county_cost_index(
         area_factor = dod_acf if dod_acf is not None else eff_labor
 
         hw_mult = round(eff_sw_ratio, 4) if sw_ratio is not None else None
-        civ_mult = round(area_factor * eff_civ_ratio, 4) if (wage_ratio is not None or dod_acf is not None) else None
-        mr_mult = (
-            round((0.55 * eff_labor) + (0.45 * eff_sw_ratio), 4)
-            if wage_ratio is not None
+        civ_mult = (
+            round(area_factor * eff_civ_ratio, 4)
+            if (wage_ratio is not None or dod_acf is not None)
             else None
+        )
+        mr_mult = (
+            round((0.55 * eff_labor) + (0.45 * eff_sw_ratio), 4) if wage_ratio is not None else None
         )
         status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
         return CountyCostIndex(
@@ -650,15 +710,19 @@ def resolve_county_cost_index(
         res_level = f"county_{ind_used}" if county_wage is not None else "unverified"
 
         if county_wage is None and len(fips) == 5:
-            state_wage, sq_period, s_ind = _fetch_live_qcew_area_wage(f"{fips[:2]}000", session=session)
+            state_wage, sq_period, s_ind = _fetch_live_qcew_area_wage(
+                f"{fips[:2]}000", session=session
+            )
             if state_wage is not None:
                 county_wage = state_wage
                 q_period = sq_period
                 ind_used = s_ind
                 res_level = f"state_{s_ind}"
 
-        nat_pref = (ind_used,) + _QCEW_ELECTRICAL_PRIORITY if ind_used else _QCEW_ELECTRICAL_PRIORITY
-        nat_wage, _, _ = _fetch_live_qcew_area_wage("US000", preferred_industries=nat_pref, session=session)
+        nat_pref = (ind_used, *_QCEW_ELECTRICAL_PRIORITY) if ind_used else _QCEW_ELECTRICAL_PRIORITY
+        nat_wage, _, _ = _fetch_live_qcew_area_wage(
+            "US000", preferred_industries=nat_pref, session=session
+        )
         wage_ratio = (
             round(county_wage / nat_wage, 4)
             if (county_wage is not None and nat_wage is not None and nat_wage > 0)
@@ -671,7 +735,9 @@ def resolve_county_cost_index(
             eff_labor = wage_ratio if wage_ratio is not None else 1.0
             hw_mult = round(eff_sw, 4) if sw_ratio is not None else None
             civ_mult = round(eff_labor * eff_civ, 4) if wage_ratio is not None else None
-            mr_mult = round((0.55 * eff_labor) + (0.45 * eff_sw), 4) if wage_ratio is not None else None
+            mr_mult = (
+                round((0.55 * eff_labor) + (0.45 * eff_sw), 4) if wage_ratio is not None else None
+            )
             status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
             return CountyCostIndex(
                 county_fips=fips,
@@ -725,7 +791,9 @@ def resolve_county_cost_index(
 # ------------------------------------------------------------------------------
 # 3. Real Commercial Electricity Tariffs (OpenEI URDB v8 -> EIA API v2)
 # ------------------------------------------------------------------------------
-def _extract_urdb_blended_rates(item: Mapping[str, Any]) -> tuple[float | None, float | None, float | None]:
+def _extract_urdb_blended_rates(
+    item: Mapping[str, Any],
+) -> tuple[float | None, float | None, float | None]:
     """Parse mean tiered energy rate ($/kWh), peak demand charge ($/kW), and fixed fee ($/mo)."""
     energy_rates: list[float] = []
     raw_ers = item.get("energyratestructure")
@@ -778,7 +846,11 @@ def fetch_site_tariff(
 ) -> TariffBenchmark:
     """Fetch commercial tariff from OpenEI URDB v8, falling back to EIA v2 monthly state commercial rate."""
     http = session or requests
-    urdb_key = openei_api_key if openei_api_key is not None else _get_api_key("OPENEI_API_KEY", "NREL_API_KEY")
+    urdb_key = (
+        openei_api_key
+        if openei_api_key is not None
+        else _get_api_key("OPENEI_API_KEY", "NREL_API_KEY")
+    )
 
     # Tier 1: OpenEI Utility Rate Database (URDB) REST API v8
     if allow_live_api and urdb_key and math.isfinite(lat) and math.isfinite(lon):
@@ -820,7 +892,7 @@ def fetch_site_tariff(
                     if e_rate is not None or d_rate is not None:
                         sdate = _safe_float(candidate.get("startdate"), None)
                         vintage = (
-                            datetime.fromtimestamp(sdate, tz=timezone.utc).strftime("%Y-%m-%d")
+                            datetime.fromtimestamp(sdate, tz=UTC).strftime("%Y-%m-%d")
                             if sdate and sdate > 0
                             else "Current Approved"
                         )
@@ -836,7 +908,7 @@ def fetch_site_tariff(
                             status="VERIFIED",
                             notes="Approved commercial rate schedule retrieved by site coordinates from DOE/OpenEI URDB v8.",
                         )
-        except Exception as exc:
+        except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("OpenEI URDB v8 lookup failed: %s", exc)
 
     # Tier 2A: Cached monthly EIA v2 commercial retail price artifact
@@ -918,7 +990,7 @@ def fetch_site_tariff(
                         status="VERIFIED",
                         notes=f"Live monthly commercial electricity price ({cents:.2f} cents/kWh, period {period}) from EIA API v2.",
                     )
-        except Exception as exc:
+        except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("EIA API v2 retail-sales lookup failed for %s: %s", st_code, exc)
 
     return TariffBenchmark(
@@ -938,23 +1010,72 @@ def fetch_site_tariff(
 EIA_EPM_TABLE_56A_URL = "https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a"
 
 _STATE_NAME_TO_ABBR: dict[str, str] = {
-    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
-    "colorado": "CO", "connecticut": "CT", "delaware": "DE", "district of columbia": "DC",
-    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID", "illinois": "IL",
-    "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
-    "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
-    "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
-    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
-    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
-    "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC", "south dakota": "SD",
-    "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA",
-    "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+    "alabama": "AL",
+    "alaska": "AK",
+    "arizona": "AZ",
+    "arkansas": "AR",
+    "california": "CA",
+    "colorado": "CO",
+    "connecticut": "CT",
+    "delaware": "DE",
+    "district of columbia": "DC",
+    "florida": "FL",
+    "georgia": "GA",
+    "hawaii": "HI",
+    "idaho": "ID",
+    "illinois": "IL",
+    "indiana": "IN",
+    "iowa": "IA",
+    "kansas": "KS",
+    "kentucky": "KY",
+    "louisiana": "LA",
+    "maine": "ME",
+    "maryland": "MD",
+    "massachusetts": "MA",
+    "michigan": "MI",
+    "minnesota": "MN",
+    "mississippi": "MS",
+    "missouri": "MO",
+    "montana": "MT",
+    "nebraska": "NE",
+    "nevada": "NV",
+    "new hampshire": "NH",
+    "new jersey": "NJ",
+    "new mexico": "NM",
+    "new york": "NY",
+    "north carolina": "NC",
+    "north dakota": "ND",
+    "ohio": "OH",
+    "oklahoma": "OK",
+    "oregon": "OR",
+    "pennsylvania": "PA",
+    "rhode island": "RI",
+    "south carolina": "SC",
+    "south dakota": "SD",
+    "tennessee": "TN",
+    "texas": "TX",
+    "utah": "UT",
+    "vermont": "VT",
+    "virginia": "VA",
+    "washington": "WA",
+    "west virginia": "WV",
+    "wisconsin": "WI",
+    "wyoming": "WY",
 }
 
 _MONTH_NAME_TO_NUM: dict[str, str] = {
-    "january": "01", "february": "02", "march": "03", "april": "04",
-    "may": "05", "june": "06", "july": "07", "august": "08",
-    "september": "09", "october": "10", "november": "11", "december": "12",
+    "january": "01",
+    "february": "02",
+    "march": "03",
+    "april": "04",
+    "may": "05",
+    "june": "06",
+    "july": "07",
+    "august": "08",
+    "september": "09",
+    "october": "10",
+    "november": "11",
+    "december": "12",
 }
 
 
@@ -1112,8 +1233,10 @@ def fetch_all_state_commercial_rates(
                 if getattr(candidate, "ok", False) or getattr(candidate, "status_code", 500) == 200:
                     resp = candidate
                     break
-                last_err = f"EIA API v2 ({label}) returned HTTP {getattr(candidate, 'status_code', 'ERR')}"
-            except Exception as exc:
+                last_err = (
+                    f"EIA API v2 ({label}) returned HTTP {getattr(candidate, 'status_code', 'ERR')}"
+                )
+            except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
                 last_err = f"EIA API v2 ({label}) failed ({type(exc).__name__})"
                 break
 
@@ -1140,7 +1263,7 @@ def fetch_all_state_commercial_rates(
             if states_out:
                 return (
                     {
-                        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
                         "source": EIA_RETAIL_SALES_URL,
                         "sector": "COM",
                         "frequency": "monthly",
@@ -1149,7 +1272,7 @@ def fetch_all_state_commercial_rates(
                     "",
                 )
             last_err = "EIA API v2 returned 0 valid state commercial rate rows."
-        except Exception as exc:
+        except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
             last_err = f"Failed parsing EIA API v2 JSON ({type(exc).__name__})"
 
     # Fallback: official EIA Electric Power Monthly Table 5.6.A HTML
@@ -1164,7 +1287,7 @@ def fetch_all_state_commercial_rates(
             if len(states_out) >= 45:
                 return (
                     {
-                        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
                         "source": EIA_EPM_TABLE_56A_URL,
                         "sector": "COM",
                         "frequency": "monthly",
@@ -1175,12 +1298,12 @@ def fetch_all_state_commercial_rates(
             last_err = f"EIA EPM Table 5.6.A parsed only {len(states_out)} states."
         else:
             last_err = f"{last_err}; EIA EPM Table 5.6.A returned HTTP {getattr(epm_resp, 'status_code', 'ERR')}"
-    except Exception as exc:
+    except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
         last_err = f"{last_err}; EIA EPM Table 5.6.A failed ({type(exc).__name__})"
 
     return (
         {
-            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
             "source": EIA_RETAIL_SALES_URL,
             "sector": "COM",
             "frequency": "monthly",
@@ -1202,10 +1325,12 @@ def inject_runtime_state_rates(
     if not isinstance(raw_states, Mapping) or not raw_states:
         return len(existing_rates)
 
-    updated_rates = {str(k).upper(): dict(v) for k, v in raw_states.items() if isinstance(v, Mapping)}
+    updated_rates = {
+        str(k).upper(): dict(v) for k, v in raw_states.items() if isinstance(v, Mapping)
+    }
     updated_meta = dict(metadata)
     updated_meta["eia_state_count"] = len(updated_rates)
-    updated_meta["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    updated_meta["generated_at"] = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     sources = dict(updated_meta.get("sources") or {})
     sources["eia_retail_sales"] = str(state_rates_payload.get("source") or EIA_RETAIL_SALES_URL)
     updated_meta["sources"] = sources
@@ -1226,7 +1351,7 @@ def build_updated_metadata_payload(
     updated = dict(metadata)
     raw_states = state_rates_payload.get("states", {})
     state_count = len(raw_states) if isinstance(raw_states, Mapping) else 0
-    updated["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    updated["generated_at"] = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     updated["eia_state_count"] = state_count
     sources = dict(updated.get("sources") or {})
     sources["eia_retail_sales"] = str(state_rates_payload.get("source") or EIA_RETAIL_SALES_URL)
@@ -1309,7 +1434,7 @@ def fetch_competitive_landscape(
             if isinstance(body, dict) and "fuel_stations" in body:
                 payload = body
                 break
-        except Exception as exc:
+        except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
             last_err = str(exc)
             continue
 
@@ -1342,7 +1467,9 @@ def fetch_competitive_landscape(
             continue
         ports = max(0, _safe_int(stn.get("ev_dc_fast_num"), 0))
         if ports == 0 and status_code == "P":
-            ports = 4  # Planned stations without published port counts still represent a pipeline site
+            ports = (
+                4  # Planned stations without published port counts still represent a pipeline site
+            )
         net_name = str(stn.get("ev_network") or "Non-Networked").strip() or "Non-Networked"
         stn_name = str(stn.get("station_name") or "Unnamed Station").strip()
         upd = str(stn.get("updated_at") or "").strip()
@@ -1394,7 +1521,7 @@ def fetch_competitive_landscape(
         top_net_share = round((top_cnt / total_active_ports) * 100.0, 1)
         open_share = round((open_ports / total_active_ports) * 100.0, 1)
 
-    vintage_str = latest_updated[:10] if latest_updated else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    vintage_str = latest_updated[:10] if latest_updated else datetime.now(UTC).strftime("%Y-%m-%d")
     return CompetitiveLandscape(
         radius_miles=radius_miles,
         active_stations_5mi=a5_s,
@@ -1510,7 +1637,14 @@ def fetch_county_acs_context(
                 status="VERIFIED",
                 notes=f"U.S. Census Bureau ACS {acs_year} 5-Year County Estimates.",
             )
-        except Exception as exc:
+        except (
+            requests.RequestException,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+        ) as exc:
             logger.debug("Census ACS %s fetch failed for %s: %s", acs_year, fips, exc)
             continue
     return empty
@@ -1528,7 +1662,13 @@ def compute_adjusted_capex_breakdown(
     base_civ = _safe_float(financials.get("civil_cost"), None)
     base_mr = _safe_float(financials.get("make_ready_cost"), None)
     base_gross = _safe_float(financials.get("gross_capex"), None)
-    if base_hw is None or base_civ is None or base_mr is None or base_gross is None or base_gross <= 0:
+    if (
+        base_hw is None
+        or base_civ is None
+        or base_mr is None
+        or base_gross is None
+        or base_gross <= 0
+    ):
         return None
 
     hw_m = cost_index.hardware_multiplier
@@ -1541,8 +1681,12 @@ def compute_adjusted_capex_breakdown(
             adjusted_civil_cost=round(base_civ, 2),
             adjusted_make_ready_cost=round(base_mr, 2),
             adjusted_gross_capex=round(base_gross, 2),
-            adjusted_30c_credit=round(_safe_float(financials.get("section_30c_credit"), 0.0) or 0.0, 2),
-            adjusted_net_capex=round(_safe_float(financials.get("net_capex"), base_gross) or base_gross, 2),
+            adjusted_30c_credit=round(
+                _safe_float(financials.get("section_30c_credit"), 0.0) or 0.0, 2
+            ),
+            adjusted_net_capex=round(
+                _safe_float(financials.get("net_capex"), base_gross) or base_gross, 2
+            ),
             capex_delta_dollars=0.0,
             capex_delta_pct=0.0,
             applied=False,
@@ -1612,11 +1756,16 @@ def build_rfp_justification_points(
                 f"{competition.active_dcfc_ports_15mi} within 15 mi; {competition.planned_stations_15mi} planned "
                 f"pipeline station(s) within 15 mi ({competition.temp_unavailable_stations_25mi} temporarily offline within 25 mi)."
             )
-        if competition.network_hhi is not None and competition.open_network_port_share_pct is not None:
+        if (
+            competition.network_hhi is not None
+            and competition.open_network_port_share_pct is not None
+        ):
             conc_label = (
                 "highly concentrated"
                 if competition.network_hhi >= 2500
-                else ("moderately concentrated" if competition.network_hhi >= 1500 else "competitive")
+                else (
+                    "moderately concentrated" if competition.network_hhi >= 1500 else "competitive"
+                )
             )
             points.append(
                 f"Market Structure (HHI {competition.network_hhi:.0f} — {conc_label}): "
@@ -1656,7 +1805,9 @@ def build_rfp_justification_points(
         if demographics.median_household_income is not None:
             parts.append(f"median income ${demographics.median_household_income:,.0f}")
         if demographics.multi_unit_10plus_share_pct is not None:
-            parts.append(f"{demographics.multi_unit_10plus_share_pct:.1f}% in 10+ unit multi-family housing")
+            parts.append(
+                f"{demographics.multi_unit_10plus_share_pct:.1f}% in 10+ unit multi-family housing"
+            )
         if parts:
             points.append(
                 f"County Demand Profile (Census ACS {demographics.acs_year} 5-Yr, {demographics.county_name}): "
@@ -1691,8 +1842,17 @@ def evaluate_site_federal_intelligence(
     state_abbr = STATE_FIPS_TO_ABBR.get(county_fips[:2], "") if len(county_fips) == 5 else ""
     county_name = ""
 
-    if not county_fips and allow_live_api and lat is not None and lon is not None and math.isfinite(lat) and math.isfinite(lon):
-        g_fips, g_state, g_name, g_tract = resolve_county_fips_from_coords(lat, lon, session=session)
+    if (
+        not county_fips
+        and allow_live_api
+        and lat is not None
+        and lon is not None
+        and math.isfinite(lat)
+        and math.isfinite(lon)
+    ):
+        g_fips, g_state, g_name, g_tract = resolve_county_fips_from_coords(
+            lat, lon, session=session
+        )
         if g_fips:
             county_fips = g_fips
             state_abbr = g_state or state_abbr
@@ -1728,9 +1888,7 @@ def evaluate_site_federal_intelligence(
     )
 
     adjusted_capex = (
-        compute_adjusted_capex_breakdown(financials, cost_index)
-        if financials is not None
-        else None
+        compute_adjusted_capex_breakdown(financials, cost_index) if financials is not None else None
     )
 
     justification = build_rfp_justification_points(
@@ -1821,5 +1979,5 @@ def evaluate_site_federal_intelligence(
         adjusted_capex=adjusted_capex,
         justification_bullets=justification,
         provenance=provenance,
-        retrieved_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        retrieved_at=datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     )

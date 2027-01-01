@@ -13,6 +13,13 @@ from typing import Any
 from ev_grid_shared import a11y_controls as _impl
 from shapely.geometry import box
 
+from a11y_helpers import (
+    RENDER_ALERT_CHANNEL,
+    SHORTLIST_STATUS_CHANNEL,
+    announce_live_channel,
+    queue_channel_announcement,
+    render_viz_summary,
+)
 from spatial_validation import (
     CONUS_BOUNDS as CONUS_BOUNDS,
 )
@@ -112,6 +119,7 @@ def render_coordinate_boundary_form(
     state_key: str = "custom_boundary_geojson",
     source_key: str = "custom_boundary_source",
     map_key_prefix: str | None = None,
+    live_channels: Any = None,
 ) -> Any | None:
     """Render a keyboard-operable coordinate & GeoJSON boundary form.
 
@@ -137,9 +145,7 @@ def render_coordinate_boundary_form(
                 st.session_state[f"{state_key}_input_{coord_name}"] = float(val)
             st.session_state[geojson_key] = ""
 
-    with st.expander(
-        "⌨️ Keyboard & Coordinate Boundary Input (No Dragging Required)", expanded=True
-    ):
+    with st.expander("Keyboard & Coordinate Boundary Input (No Dragging Required)", expanded=True):
         st.markdown(
             "Select a preset corridor, enter bounding-box coordinates, or paste a GeoJSON Polygon, then activate **Apply Boundary**."
         )
@@ -193,7 +199,7 @@ def render_coordinate_boundary_form(
         )
 
         btn_apply, btn_clear = st.columns([1, 1])
-        if btn_apply.button("✅ Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
+        if btn_apply.button("Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
             if geojson_text and geojson_text.strip():
                 poly, err = parse_geojson_polygon(geojson_text)
             else:
@@ -203,18 +209,32 @@ def render_coordinate_boundary_form(
 
             if err:
                 st.error(err)
+                announce_live_channel(
+                    RENDER_ALERT_CHANNEL,
+                    f"Boundary validation error: {err}",
+                    registry=live_channels,
+                    deduplicate=False,
+                )
             elif poly is not None:
                 st.session_state[state_key] = poly.__geo_interface__
                 st.session_state[source_key] = "form"
                 if map_key_prefix:
                     centroid = poly.centroid
                     _impl.focus_map_on(map_key_prefix, centroid.y, centroid.x, min_zoom=8.0)
+                queue_channel_announcement(
+                    SHORTLIST_STATUS_CHANNEL,
+                    "Custom coordinate boundary applied.",
+                )
                 st.rerun()
 
-        if btn_clear.button("🗑️ Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
+        if btn_clear.button("Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
             st.session_state[state_key] = None
             st.session_state[source_key] = None
             st.session_state[geojson_key] = ""
+            queue_channel_announcement(
+                SHORTLIST_STATUS_CHANNEL,
+                "Custom boundary cleared.",
+            )
             st.rerun()
 
     stored_geojson = st.session_state.get(state_key)
@@ -224,6 +244,83 @@ def render_coordinate_boundary_form(
             return geom
         return None
     return None
+
+
+def build_folium_iframe_a11y_script(accessible_name: str) -> str:
+    """Build a minimal client-side script that assigns accessible title/aria-label to st_folium iframes."""
+    safe_name_json = json.dumps(str(accessible_name))
+    return (
+        "<script>\n"
+        "(function() {\n"
+        f"  var label = {safe_name_json};\n"
+        "  function patchFoliumIframes() {\n"
+        "    try {\n"
+        "      var doc = window.parent && window.parent.document;\n"
+        "      if (!doc) return;\n"
+        "      var iframes = doc.querySelectorAll(\n"
+        '        \'iframe[title="streamlit_folium.st_folium"], iframe[data-a11y-folium-map="true"]\'\n'
+        "      );\n"
+        "      iframes.forEach(function(frame) {\n"
+        '        frame.setAttribute("data-a11y-folium-map", "true");\n'
+        '        frame.setAttribute("title", label);\n'
+        '        frame.setAttribute("aria-label", label);\n'
+        "      });\n"
+        "    } catch (e) {}\n"
+        "  }\n"
+        "  patchFoliumIframes();\n"
+        "  setTimeout(patchFoliumIframes, 250);\n"
+        "})();\n"
+        "</script>"
+    )
+
+
+def render_accessible_folium_map(
+    folium_map: Any,
+    *,
+    accessible_name: str = "Interactive 2D Custom Boundary Drawing Map",
+    summary_title: str = "2D Custom Boundary Drawing Map Summary",
+    summary_text: str = "",
+    region_label: str | None = None,
+    width: int | str = "100%",
+    height: int = 400,
+    center: tuple[float, float] | None = None,
+    zoom: float | None = None,
+    key: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Render st_folium with a descriptive iframe accessible name and companion text summary.
+
+    Implements WCAG 2.2 SC 1.1.1 (G95, G74), SC 1.3.1 (ARIA20), and SC 4.1.2 (ARIA14, G108).
+    """
+    import streamlit_folium
+
+    draw_output = streamlit_folium.st_folium(
+        folium_map,
+        width=width,
+        height=height,
+        center=center,
+        zoom=zoom,
+        key=key,
+        **kwargs,
+    )
+    try:
+        import streamlit.components.v1 as components
+
+        if callable(getattr(components, "html", None)):
+            components.html(build_folium_iframe_a11y_script(accessible_name), height=0)
+    except (ImportError, AttributeError):
+        pass
+
+    resolved_summary = summary_text or (
+        f"{accessible_name}. Use the Keyboard & Coordinate Boundary Input form above "
+        "as a full keyboard alternative to drawing polygons on the map."
+    )
+    render_viz_summary(
+        summary_title,
+        resolved_summary,
+        region_label=region_label or accessible_name,
+    )
+    return draw_output
 
 
 def _as_o1_membership(valid_ids: Iterable[Any]) -> AbstractSet[Any] | Mapping[Any, Any]:

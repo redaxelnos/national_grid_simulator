@@ -15,7 +15,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from a11y_helpers import queue_live_announcement, render_accessible_table, render_heading
+from a11y_helpers import (
+    SHORTLIST_STATUS_CHANNEL,
+    queue_channel_announcement,
+    render_accessible_table,
+    render_heading,
+)
 from grid_domain import (
     ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
     render_comparison_brief_html,
@@ -295,29 +300,69 @@ def build_site_catalog(
     return site_catalog, dict(site_index.site_labels), dict(site_index.site_centers)
 
 
-def render_accessible_candidates_table(ranked_df: pd.DataFrame) -> None:
-    """Render an accessible semantic HTML companion table for screen readers."""
-    if ranked_df.empty:
+def render_accessible_candidates_table(
+    ranked_df: pd.DataFrame,
+    chargers_df: pd.DataFrame | None = None,
+) -> None:
+    """Render accessible semantic HTML companion tables for candidate sites and active EV hubs."""
+    has_candidates = ranked_df is not None and not ranked_df.empty
+    has_chargers = chargers_df is not None and not chargers_df.empty
+    if not has_candidates and not has_chargers:
         return
-    desired_cols = [
-        col
-        for col in ("rank", "site_title", "suitability_score", "status", "insight")
-        if col in ranked_df.columns
-    ]
-    with st.expander("♿ Accessible Site Summary Table (Screen-Reader View)", expanded=False):
-        render_accessible_table(
-            ranked_df,
-            caption="National Candidate Sites",
-            columns=desired_cols,
-            column_labels={
-                "rank": "Rank",
-                "site_title": "Site Name",
-                "suitability_score": "Suitability Score",
-                "status": "Classification",
-                "insight": "Executive Insight",
-            },
-            key_prefix="national_shortlist_a11y_table",
-        )
+
+    with st.expander("Accessible Site Summary Table (Screen-Reader View)", expanded=False):
+        if has_candidates:
+            desired_cols = [
+                col
+                for col in ("rank", "site_title", "suitability_score", "status", "insight")
+                if col in ranked_df.columns
+            ]
+            render_accessible_table(
+                ranked_df,
+                caption="National Candidate Sites",
+                columns=desired_cols,
+                column_labels={
+                    "rank": "Rank",
+                    "site_title": "Site Name",
+                    "suitability_score": "Suitability Score",
+                    "status": "Classification",
+                    "insight": "Executive Insight",
+                },
+                key_prefix="national_shortlist_a11y_table",
+            )
+        if has_chargers and chargers_df is not None:
+            charger_cols: list[str] = []
+            if "site_title" in chargers_df.columns:
+                charger_cols.append("site_title")
+            elif "station_name" in chargers_df.columns:
+                charger_cols.append("station_name")
+            if "ev_network" in chargers_df.columns:
+                charger_cols.append("ev_network")
+            if "ports_display" in chargers_df.columns:
+                charger_cols.append("ports_display")
+            elif "ports" in chargers_df.columns:
+                charger_cols.append("ports")
+            charger_cols.extend(
+                extra_col
+                for extra_col in ("lat", "lon", "insight")
+                if extra_col in chargers_df.columns
+            )
+            render_accessible_table(
+                chargers_df,
+                caption="Active EV Charging Hubs",
+                columns=charger_cols or None,
+                column_labels={
+                    "site_title": "Hub Name",
+                    "station_name": "Hub Name",
+                    "ev_network": "EV Network",
+                    "ports_display": "Active Ports",
+                    "ports": "Active Ports",
+                    "lat": "Latitude",
+                    "lon": "Longitude",
+                    "insight": "Executive Insight",
+                },
+                key_prefix="national_chargers_a11y_table",
+            )
 
 
 def _extract_selected_table_rows(selection_obj: Any) -> list[int]:
@@ -402,10 +447,7 @@ def _compute_financial_best_flags(
     top_suitability: float | None = None
     min_net_capex: float | None = None
 
-    suit_vals = [
-        _safe_float(s.get("suitability_score"), math.nan)
-        for s in sites
-    ]
+    suit_vals = [_safe_float(s.get("suitability_score"), math.nan) for s in sites]
     finite_suit = [v for v in suit_vals if math.isfinite(v)]
     if finite_suit:
         top_suitability = max(finite_suit)
@@ -439,7 +481,9 @@ def _compute_financial_best_flags(
     if len(sites) >= 2:
         if net_pairs and min_net_capex is not None:
             fin_best["net_capex"] = {
-                k for k, v in net_pairs if math.isclose(v, min_net_capex, rel_tol=1e-9, abs_tol=1e-2)
+                k
+                for k, v in net_pairs
+                if math.isclose(v, min_net_capex, rel_tol=1e-9, abs_tol=1e-2)
             }
         if noi_pairs:
             max_noi = max(v for _, v in noi_pairs)
@@ -540,10 +584,22 @@ def _build_comparison_card_html(
         )
         rows.extend(
             [
-                ("Gross CAPEX (MR Mult.)", f"{_fmt_currency_compact(financials.get('gross_capex'))} ({mr_mult:.2f}x)", False),
-                ("Section 30C Credit", _fmt_currency_compact(financials.get("section_30c_credit")), False),
+                (
+                    "Gross CAPEX (MR Mult.)",
+                    f"{_fmt_currency_compact(financials.get('gross_capex'))} ({mr_mult:.2f}x)",
+                    False,
+                ),
+                (
+                    "Section 30C Credit",
+                    _fmt_currency_compact(financials.get("section_30c_credit")),
+                    False,
+                ),
                 ("Net CAPEX", net_str, site_key in fb.get("net_capex", set())),
-                ("Annual NOI", f"{_fmt_currency_compact(financials.get('annual_noi'))}/yr", site_key in fb.get("annual_noi", set())),
+                (
+                    "Annual NOI",
+                    f"{_fmt_currency_compact(financials.get('annual_noi'))}/yr",
+                    site_key in fb.get("annual_noi", set()),
+                ),
                 ("Simple Payback", pb_str, site_key in fb.get("simple_payback_years", set())),
                 ("5-Year ROI", roi_str, site_key in fb.get("five_year_roi_pct", set())),
             ]
@@ -616,7 +672,9 @@ def _build_comparative_analysis_dataframes(
     j40_cnt = 0
 
     for idx, (site, fin) in enumerate(zip(basket, fin_list, strict=True), start=1):
-        title = normalize_text_field(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
+        title = normalize_text_field(
+            site.get("site_title") or site.get("site_name"), f"Site #{idx}"
+        )
         rank_lbl = _format_rank_badge(site.get("rank"), idx)
 
         hw = _safe_float(fin.get("hardware_cost"), 0.0)
@@ -638,7 +696,9 @@ def _build_comparative_analysis_dataframes(
         raw_pb = fin.get("simple_payback_years")
         pb_str = (
             f"{float(raw_pb):.2f} yrs"
-            if fin.get("is_viable", True) and raw_pb is not None and math.isfinite(_safe_float(raw_pb, math.nan))
+            if fin.get("is_viable", True)
+            and raw_pb is not None
+            and math.isfinite(_safe_float(raw_pb, math.nan))
             else "Not viable"
         )
         raw_roi = fin.get("five_year_roi_pct")
@@ -707,7 +767,11 @@ def _build_comparative_analysis_dataframes(
 
         suit_delta = (
             "Leader"
-            if (top_suitability is not None and math.isfinite(suit_num) and abs(suit_num - top_suitability) < 0.05)
+            if (
+                top_suitability is not None
+                and math.isfinite(suit_num)
+                and abs(suit_num - top_suitability) < 0.05
+            )
             else (
                 f"{suit_num - top_suitability:+.1f}"
                 if (top_suitability is not None and math.isfinite(suit_num))
@@ -727,7 +791,9 @@ def _build_comparative_analysis_dataframes(
                 "Trans. Gap (mi)": f"{trans_num:.2f}" if math.isfinite(trans_num) else "N/A",
                 "Grid Stress": f"{stress_num:.1f}" if math.isfinite(stress_num) else "N/A",
                 "MR Mult.": f"{mr_mult:.2f}x",
-                "ISO": normalize_text_field(site.get("site_iso_code") or fin.get("iso_code"), "N/A"),
+                "ISO": normalize_text_field(
+                    site.get("site_iso_code") or fin.get("iso_code"), "N/A"
+                ),
                 "Regional Load": normalize_text_field(site.get("site_load_display"), "Baseline"),
                 "Justice40 DAC": normalize_text_field(site.get("j40_status"), "No"),
                 "IRS 30C": normalize_text_field(site.get("section_30c_status"), "Unverified"),
@@ -775,9 +841,15 @@ def _build_comparative_analysis_dataframes(
                 "Classification": "—",
                 "EV Desert (mi)": f"{(sum(dist_acc) / len(dist_acc)):.2f}" if dist_acc else "N/A",
                 "Nearest Active DCFC": "—",
-                "Trans. Gap (mi)": f"{(sum(trans_acc) / len(trans_acc)):.2f}" if trans_acc else "N/A",
-                "Grid Stress": f"{(sum(stress_acc) / len(stress_acc)):.1f}" if stress_acc else "N/A",
-                "MR Mult.": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}x" if mr_mult_acc else "1.00x",
+                "Trans. Gap (mi)": f"{(sum(trans_acc) / len(trans_acc)):.2f}"
+                if trans_acc
+                else "N/A",
+                "Grid Stress": f"{(sum(stress_acc) / len(stress_acc)):.1f}"
+                if stress_acc
+                else "N/A",
+                "MR Mult.": f"{(sum(mr_mult_acc) / len(mr_mult_acc)):.2f}x"
+                if mr_mult_acc
+                else "1.00x",
                 "ISO": "—",
                 "Regional Load": "—",
                 "Justice40 DAC": f"{j40_cnt}/{len(basket)} DAC",
@@ -806,7 +878,9 @@ def _build_rfp_benchmark_dataframes(
         if intel is None:
             continue
         data = intel.to_dict() if hasattr(intel, "to_dict") else dict(intel)
-        title = normalize_text_field(site.get("site_title") or site.get("site_name"), f"Site #{idx}")
+        title = normalize_text_field(
+            site.get("site_title") or site.get("site_name"), f"Site #{idx}"
+        )
         cost = data.get("cost_index") or {}
         tariff = data.get("tariff") or {}
         comp = data.get("competition") or {}
@@ -857,21 +931,34 @@ def _build_rfp_benchmark_dataframes(
                 ),
                 "Market HHI / Open-Net %": (
                     f"{hhi_v:.0f} / {open_v:.0f}%"
-                    if (comp.get("status") == "VERIFIED" and math.isfinite(hhi_v) and math.isfinite(open_v))
+                    if (
+                        comp.get("status") == "VERIFIED"
+                        and math.isfinite(hhi_v)
+                        and math.isfinite(open_v)
+                    )
                     else "N/A"
                 ),
                 "County MHI / 10+ Unit %": (
                     f"${round(mhi_v):,} / {mu_v:.1f}%"
-                    if (demo.get("status") == "VERIFIED" and math.isfinite(mhi_v) and math.isfinite(mu_v))
+                    if (
+                        demo.get("status") == "VERIFIED"
+                        and math.isfinite(mhi_v)
+                        and math.isfinite(mu_v)
+                    )
                     else "Click Fetch Live"
                 ),
             }
         )
-        for b in list(data.get("justification_bullets") or [])[:3]:
-            highlights.append(f"**{title}:** {b}")
+        highlights.extend(
+            f"**{title}:** {b}" for b in list(data.get("justification_bullets") or [])[:3]
+        )
         for p in data.get("provenance") or []:
             if isinstance(p, Mapping):
-                sig = (str(p.get("domain", "")), str(p.get("identifier", "")), str(p.get("vintage", "")))
+                sig = (
+                    str(p.get("domain", "")),
+                    str(p.get("identifier", "")),
+                    str(p.get("vintage", "")),
+                )
                 if sig not in seen_prov:
                     seen_prov.add(sig)
                     prov_rows.append(
@@ -917,7 +1004,7 @@ def _render_comparison_panel(
         enriched = enrich_dataframe_with_financials(basket_df, assumptions=active_assumptions)
         return export_shortlist_geojson(enriched)
 
-    rfp_cache: dict[str, Any] = st.session_state.setdefault("comparison_rfp_intel_cache", {})
+    rfp_cache: dict[str, Any] = st.session_state.get("comparison_rfp_intel_cache") or {}
     rfp_intel_by_key: dict[str, Any] = {}
     if _federal_benchmarks is not None and basket:
         for site, fin in zip(basket, fin_list, strict=True):
@@ -956,14 +1043,17 @@ def _render_comparison_panel(
 
     title_col, csv_col, geo_col, html_col, clear_col = st.columns([2.6, 1.15, 1.25, 1.35, 0.85])
     with title_col:
-        st.markdown(
-            f"### ⚖️ Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)"
-            f"<span class='comparison-count-pill'>{count} of {MAX_COMPARISON_SITES} finalists pinned</span>",
-            unsafe_allow_html=True,
+        render_heading(
+            f"Side-by-Side Site Comparison ({count}/{MAX_COMPARISON_SITES} pinned)",
+            level=2,
+            visual_level=3,
+            emoji="⚖️",
+            badge_text=f"{count} of {MAX_COMPARISON_SITES} finalists pinned",
+            badge_class="comparison-count-pill",
         )
     with csv_col:
         st.download_button(
-            "⬇️ Export Comparison CSV",
+            "Export Comparison CSV",
             data=_build_cmp_csv_payload,
             file_name=f"site_comparison_{primary_iso_code.lower()}.csv",
             mime="text/csv",
@@ -975,7 +1065,7 @@ def _render_comparison_panel(
         )
     with geo_col:
         st.download_button(
-            "🗺️ Export Comparison GeoJSON",
+            "Export Comparison GeoJSON",
             data=_build_cmp_geojson_payload,
             file_name=f"site_comparison_{primary_iso_code.lower()}.geojson",
             mime="application/geo+json",
@@ -1005,6 +1095,10 @@ def _render_comparison_panel(
         ):
             st.session_state[COMPARISON_BASKET_STATE_KEY] = []
             st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+            queue_channel_announcement(
+                SHORTLIST_STATUS_CHANNEL,
+                f"Cleared comparison basket. 0 of {MAX_COMPARISON_SITES} finalists pinned.",
+            )
             st.rerun()
 
     warning_msg = st.session_state.get(COMPARISON_WARNING_STATE_KEY)
@@ -1032,7 +1126,9 @@ def _render_comparison_panel(
         basket,
         key=lambda s: _safe_float(s.get("suitability_score"), -1.0),
     )
-    lead_name = normalize_text_field(lead_site.get("site_title") or lead_site.get("site_name"), "Finalist #1")
+    lead_name = normalize_text_field(
+        lead_site.get("site_title") or lead_site.get("site_name"), "Finalist #1"
+    )
     lead_score = _format_metric_number(lead_site.get("suitability_score"), decimals=1)
 
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
@@ -1063,7 +1159,7 @@ def _render_comparison_panel(
 
     if count == 1:
         st.caption(
-            "1 finalist pinned — pin at least 1 more site (2–5 finalists) to unlock side-by-side winner highlights and leader deltas."
+            "1 finalist pinned — pin at least 1 more site (2-5 finalists) to unlock side-by-side winner highlights and leader deltas."
         )
     else:
         st.caption(
@@ -1074,6 +1170,10 @@ def _render_comparison_panel(
     card_cols = st.columns(count)
     for idx, (col, site, fin) in enumerate(zip(card_cols, basket, fin_list, strict=True)):
         site_key = make_site_key(site)
+        site_label = normalize_text_field(
+            site.get("site_title") or site.get("site_name"),
+            f"Finalist #{idx + 1}",
+        )
         s_lat = site.get("source_lat", site.get("lat"))
         s_lon = site.get("source_lon", site.get("lon"))
         with col:
@@ -1089,10 +1189,15 @@ def _render_comparison_panel(
                 ),
                 unsafe_allow_html=True,
             )
-            btn_zoom_col, btn_rm_col = st.columns(2)
-            with btn_zoom_col:
+            if count >= 4:
+                zoom_container = col
+                rm_container = col
+            else:
+                zoom_container, rm_container = st.columns(2)
+
+            with zoom_container:
                 if st.button(
-                    "🔎 Zoom",
+                    f"Zoom to {site_label}",
                     key=f"cmp_zoom_{idx}",
                     width="stretch",
                 ):
@@ -1123,21 +1228,25 @@ def _render_comparison_panel(
                         focus_map_fn = getattr(_a11y_controls, "focus_map_on", None)
                         if callable(focus_map_fn):
                             focus_map_fn("national_map_view", lat, lon, min_zoom=10.5)
-                        queue_live_announcement(
-                            "national_pending_shortlist_status",
-                            f"Focused map on {site_title} at {lat:.4f}, {lon:.4f}.",
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"Focused map on {site_label} at {lat:.4f}, {lon:.4f}.",
                         )
                         st.rerun()
-            with btn_rm_col:
+            with rm_container:
                 if st.button(
-                    "Remove",
+                    f"Remove {site_label}",
                     key=f"cmp_remove_{idx}",
                     width="stretch",
                 ):
-                    st.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
-                        basket, site_key
-                    )
+                    updated_basket = unpin_site_from_basket(basket, site_key)
+                    st.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
                     st.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    queue_channel_announcement(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Removed {site_label} from comparison basket. "
+                        f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                    )
                     st.rerun()
 
     # Data-Heavy Comparative Decision Matrices (Financial Stack + Grid/Policy Telemetry)
@@ -1167,16 +1276,23 @@ def _render_comparison_panel(
                 fetch_col, info_col = st.columns([1.6, 3.4])
                 with fetch_col:
                     if st.button(
-                        "🔄 Fetch Live Federal & Competitive Data",
+                        "Fetch Live Federal & Competitive Data",
                         key="comparison_fetch_live_rfp_btn",
                         width="stretch",
                         help="Queries Census Geocoder, BLS QCEW/PPI, OpenEI URDB / EIA v2, NLR AFDC (Active + Planned DCFC), and Census ACS 5-Year for pinned finalists.",
                     ):
-                        with st.spinner("Fetching live federal cost indices, tariffs, and AFDC competitive landscape..."):
+                        with st.spinner(
+                            "Fetching live federal cost indices, tariffs, and AFDC competitive landscape..."
+                        ):
+                            rfp_cache = st.session_state.setdefault(
+                                "comparison_rfp_intel_cache", {}
+                            )
                             for site, fin in zip(basket, fin_list, strict=True):
                                 s_key = make_site_key(site)
-                                rfp_cache[s_key] = _federal_benchmarks.evaluate_site_federal_intelligence(
-                                    site, financials=fin, allow_live_api=True
+                                rfp_cache[s_key] = (
+                                    _federal_benchmarks.evaluate_site_federal_intelligence(
+                                        site, financials=fin, allow_live_api=True
+                                    )
                                 )
                         st.rerun()
                 with info_col:
@@ -1195,7 +1311,9 @@ def _render_comparison_panel(
                     for item in rfp_highlights:
                         st.markdown(f"- {item}")
                 if not prov_df.empty:
-                    with st.expander("📚 Data Provenance & Audit Trail (Federal / State Sources)", expanded=False):
+                    with st.expander(
+                        "Data Provenance & Audit Trail (Federal / State Sources)", expanded=False
+                    ):
                         st.dataframe(prov_df, width="stretch", hide_index=True)
     else:
         st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
@@ -1217,6 +1335,8 @@ def render_dossier_section(
     summary_iso_loads: dict[str, tuple[float, bool, str]],
     load_fetcher: Callable[[str], tuple[float, bool, str]],
     comparison_basket: list[dict[str, Any]] | None = None,
+    capex_live: Any = None,
+    live_channels: Any = None,
     site_index: SiteIndex | None = None,
     st_mod: Any = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -1326,17 +1446,20 @@ def render_dossier_section(
         s.session_state["national_map_view_zoom"] = float(dynamic_zoom)
 
     render_heading("Selected Site Briefing & Financial Model", level=3, visual_level=4)
-    render_heading("Interconnection & Credit Summary", level=4, visual_level="compact")
 
     if selected_site is not None and site_type == "candidate" and comparison_basket is not None:
         enriched_selected = _lookup_ranked_site(selected_site, ranked_df)
         active_key = make_site_key(enriched_selected)
+        selected_label = normalize_text_field(
+            enriched_selected.get("site_title") or enriched_selected.get("site_name"),
+            "Selected Site",
+        )
         currently_pinned = is_site_pinned(comparison_basket, enriched_selected)
         basket_count = len(comparison_basket)
         toggle_label = (
-            f"📌 Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            f"Unpin from Compare ({basket_count}/{MAX_COMPARISON_SITES})"
             if currently_pinned
-            else f"📌 Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
+            else f"Pin to Compare ({basket_count}/{MAX_COMPARISON_SITES})"
         )
         pin_toggle_col, _ = s.columns([1.8, 4.2])
         with pin_toggle_col:
@@ -1347,10 +1470,14 @@ def render_dossier_section(
                 type="secondary" if currently_pinned else "primary",
             ):
                 if currently_pinned:
-                    s.session_state[COMPARISON_BASKET_STATE_KEY] = unpin_site_from_basket(
-                        comparison_basket, active_key
-                    )
+                    updated_basket = unpin_site_from_basket(comparison_basket, active_key)
+                    s.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
                     s.session_state[COMPARISON_WARNING_STATE_KEY] = None
+                    queue_channel_announcement(
+                        SHORTLIST_STATUS_CHANNEL,
+                        f"Unpinned {selected_label} from comparison basket. "
+                        f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                    )
                 else:
                     updated_basket, _status, limit_warning = pin_site_to_basket(
                         comparison_basket,
@@ -1359,6 +1486,17 @@ def render_dossier_section(
                     )
                     s.session_state[COMPARISON_BASKET_STATE_KEY] = updated_basket
                     s.session_state[COMPARISON_WARNING_STATE_KEY] = limit_warning
+                    if limit_warning:
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"{limit_warning} {len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                        )
+                    else:
+                        queue_channel_announcement(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"Pinned {selected_label} to comparison basket. "
+                            f"{len(updated_basket)} of {MAX_COMPARISON_SITES} finalists pinned.",
+                        )
                 s.rerun()
 
     render_site_dossier(
@@ -1376,5 +1514,7 @@ def render_dossier_section(
         chargers_df=chargers_df,
         on_zoom_to_point=_on_dossier_zoom,
         on_reset_view=_on_dossier_reset,
+        capex_live=capex_live,
+        live_channels=live_channels,
     )
     return selected_site, site_type

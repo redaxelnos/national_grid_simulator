@@ -374,8 +374,10 @@ def test_streamlit_national_drawer_candidate_and_charger():
         at.run()
         assert not at.exception
 
-        all_markdown = "\n".join(m.value for m in at.markdown)
-        assert "Dynamic CAPEX & Payback Calculator" in all_markdown
+        import html
+
+        all_markdown = html.unescape("\n".join(m.value for m in at.markdown))
+        assert "Dynamic CAPEX, Payback & Federal RFP Model" in all_markdown
         assert "Section 30C Credit (Planning Estimate):" in all_markdown
         assert "Net Project CAPEX (Est.):" in all_markdown
         assert "Annual Energy Dispensed:" in all_markdown

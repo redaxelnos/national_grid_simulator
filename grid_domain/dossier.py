@@ -10,7 +10,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from a11y_helpers import render_heading
+from a11y_helpers import (
+    CAPEX_STATUS_CHANNEL,
+    announce_live_channel,
+    decorative_icon,
+    render_heading,
+)
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
 from grid_domain.html_briefs import render_site_brief_html
 from grid_domain.iso import get_or_fetch_iso_load, is_unmapped_iso, resolve_site_iso
@@ -258,7 +263,7 @@ def _render_header_actions(
     with z_col1:
         if site_type == "hexagon":
             if st.button(
-                "🔎 Zoom to Bin",
+                "Zoom to Bin",
                 key="dossier_zoom_to_bin_btn",
                 width="stretch",
                 type="primary",
@@ -270,7 +275,7 @@ def _render_header_actions(
                 st.rerun()
         else:
             if st.button(
-                "🔎 Zoom to Detail",
+                "Zoom to Detail",
                 key="dossier_zoom_to_detail_btn",
                 width="stretch",
                 type="primary",
@@ -282,7 +287,7 @@ def _render_header_actions(
                 st.rerun()
     with z_col2:
         if focus_point and st.button(
-            "🌐 Reset ISO View",
+            "Reset ISO View",
             key="dossier_reset_iso_view_btn",
             width="stretch",
         ):
@@ -378,9 +383,18 @@ def _render_active_hub_dossier(
 
     with right_col:
         render_heading("Operational Status", level=4)
-        st.markdown("✅ **Grid Capacity:** Verified active load profile.")
-        st.markdown("✅ **Site Permitting:** Complete and Operational.")
-        st.markdown("✅ **Utility Interconnection:** Fully Energized.")
+        st.markdown(
+            f"{decorative_icon('✅')} **Grid Capacity:** Verified active load profile.",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"{decorative_icon('✅')} **Site Permitting:** Complete and Operational.",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"{decorative_icon('✅')} **Utility Interconnection:** Fully Energized.",
+            unsafe_allow_html=True,
+        )
         st.caption(
             "Existing active DC fast-charging hub serving as a regional anchor station. "
             "Candidate CAPEX and payback modeling applies only to retrofit candidate sites."
@@ -401,6 +415,8 @@ def _render_candidate_dossier(
     ranked_df: pd.DataFrame | None,
     on_zoom_to_point: Callable[[float, float], None] | None,
     on_reset_view: Callable[[], None] | None,
+    capex_live: Any = None,
+    live_channels: Any = None,
 ) -> None:
     site = _enrich_from_ranked_df(selected_site, ranked_df)
     s_lat = _safe_float(site.get("source_lat", site.get("lat")), 0.0)
@@ -568,7 +584,7 @@ def _render_candidate_dossier(
     # Right Column: Tabbed Dynamic CAPEX, 5-Year Payback & Federal RFP Engine
     # ---------------------------------------------------------
     with right_col:
-        st.markdown("#### ⚙️ Dynamic CAPEX, Payback & Federal RFP Model")
+        render_heading("Dynamic CAPEX, Payback & Federal RFP Model", level=4, emoji="⚙️")
         site_widget_key = f"{site_title}_{s_lat:.4f}_{s_lon:.4f}"
         eligible_for_30c = bool(is_30c_eligible or is_j40_dac)
 
@@ -602,7 +618,9 @@ def _render_candidate_dossier(
                     max(0.0, min(100.0, float(pending_tariff["demand_charge_kw"]))), 2
                 )
 
-        cost_idx = getattr(active_rfp_intel, "cost_index", None) if active_rfp_intel is not None else None
+        cost_idx = (
+            getattr(active_rfp_intel, "cost_index", None) if active_rfp_intel is not None else None
+        )
         has_verified_cost_idx = bool(
             cost_idx is not None
             and (
@@ -611,7 +629,9 @@ def _render_candidate_dossier(
                 or cost_idx.make_ready_multiplier is not None
             )
         )
-        tariff_obj = getattr(active_rfp_intel, "tariff", None) if active_rfp_intel is not None else None
+        tariff_obj = (
+            getattr(active_rfp_intel, "tariff", None) if active_rfp_intel is not None else None
+        )
         has_verified_tariff = bool(
             tariff_obj is not None
             and tariff_obj.status != "UNAVAILABLE"
@@ -696,9 +716,21 @@ def _render_candidate_dossier(
             county_delta_note = ""
 
             if apply_county_cost and has_verified_cost_idx and cost_idx is not None:
-                hw_m = float(cost_idx.hardware_multiplier) if cost_idx.hardware_multiplier is not None else 1.0
-                civ_m = float(cost_idx.civil_multiplier) if cost_idx.civil_multiplier is not None else 1.0
-                mr_m = float(cost_idx.make_ready_multiplier) if cost_idx.make_ready_multiplier is not None else 1.0
+                hw_m = (
+                    float(cost_idx.hardware_multiplier)
+                    if cost_idx.hardware_multiplier is not None
+                    else 1.0
+                )
+                civ_m = (
+                    float(cost_idx.civil_multiplier)
+                    if cost_idx.civil_multiplier is not None
+                    else 1.0
+                )
+                mr_m = (
+                    float(cost_idx.make_ready_multiplier)
+                    if cost_idx.make_ready_multiplier is not None
+                    else 1.0
+                )
                 eff_hardware_cost = round(eff_hardware_cost * hw_m, 2)
                 eff_civil_cost = round(eff_civil_cost * civ_m, 2)
                 eff_make_ready_cost = round(eff_make_ready_cost * mr_m, 2)
@@ -721,17 +753,44 @@ def _render_candidate_dossier(
             )
             net_capex = max(0.0, eff_gross_capex - tax_credit)
 
+            capex_announcement = (
+                f"{site_title}: Gross CAPEX ${round(eff_gross_capex):,}, "
+                f"Section 30C credit -${round(tax_credit):,}, "
+                f"Net Project CAPEX ${round(net_capex):,} "
+                f"({int(ports)} x {kw_val}kW ports)."
+            )
+            announce_live_channel(
+                CAPEX_STATUS_CHANNEL,
+                capex_announcement,
+                registry=live_channels,
+                region=capex_live,
+                deduplicate=True,
+            )
+
             st.markdown("---")
             st.markdown(f"**Site Peak Load:** `{capex.total_mw:.2f} MW`")
-            st.markdown(f"🚧 **Civil & Trenching:** `${round(eff_civil_cost):,}`")
             st.markdown(
-                f"🔌 **Make-Ready (Grid Mult: {capex.make_ready_multiplier}x):** "
-                f"`${round(eff_make_ready_cost):,}`"
+                f"{decorative_icon('🚧')} **Civil & Trenching:** `${round(eff_civil_cost):,}`",
+                unsafe_allow_html=True,
             )
-            st.markdown(f"🔋 **DC Fast-Charging Hardware:** `${round(eff_hardware_cost):,}`")
+            st.markdown(
+                f"{decorative_icon('🔌')} **Make-Ready (Grid Mult: {capex.make_ready_multiplier}x):** "
+                f"`${round(eff_make_ready_cost):,}`",
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"{decorative_icon('🔋')} **DC Fast-Charging Hardware:** `${round(eff_hardware_cost):,}`",
+                unsafe_allow_html=True,
+            )
             st.markdown(f"**Gross CAPEX:** `${round(eff_gross_capex):,}`")
-            st.markdown(f"🏛️ **Section 30C Credit (Planning Estimate):** `- ${round(tax_credit):,}`")
-            st.markdown(f"💰 **Net Project CAPEX (Est.):** **`${round(net_capex):,}`**")
+            st.markdown(
+                f"{decorative_icon('🏛️')} **Section 30C Credit (Planning Estimate):** `- ${round(tax_credit):,}`",
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"{decorative_icon('💰')} **Net Project CAPEX (Est.):** **`${round(net_capex):,}`**",
+                unsafe_allow_html=True,
+            )
 
             if county_delta_note:
                 st.caption(f"📍 {county_delta_note}")
@@ -749,7 +808,12 @@ def _render_candidate_dossier(
             preview_placeholder = st.empty()
 
         with tab_payback:
-            st.markdown("**📈 Utilization & 5-Year Payback Estimator**")
+            render_heading(
+                "Utilization & 5-Year Payback Estimator (Editable Heuristic)",
+                level=5,
+                visual_level="compact",
+                emoji="📈",
+            )
             site_defaults = estimate_national_site_defaults(
                 dist_miles=dist_miles,
                 iso_code=iso_code,
@@ -773,7 +837,7 @@ def _render_candidate_dossier(
                     )
                 with t_btn_col:
                     if st.button(
-                        "⚡ Apply Tariff",
+                        "Apply Tariff",
                         key=f"apply_verified_tariff_btn_{site_widget_key}",
                         width="stretch",
                         help="Populate Utility Cost and Demand Charge inputs with the verified federal/OpenEI rate.",
@@ -785,7 +849,10 @@ def _render_candidate_dossier(
                         st.rerun()
                 if f"nat_utility_cost_{site_widget_key}" not in st.session_state:
                     default_util_rate = round(max(0.01, min(1.50, v_e)), 4)
-                if v_d is not None and f"nat_demand_charge_{site_widget_key}" not in st.session_state:
+                if (
+                    v_d is not None
+                    and f"nat_demand_charge_{site_widget_key}" not in st.session_state
+                ):
                     default_demand_rate = round(max(0.0, min(100.0, float(v_d))), 2)
 
             util_pct = st.number_input(
@@ -863,7 +930,11 @@ def _render_candidate_dossier(
 
             fixed_utility_mo = (
                 float(tariff_obj.fixed_monthly_charge)
-                if (has_verified_tariff and tariff_obj is not None and tariff_obj.fixed_monthly_charge is not None)
+                if (
+                    has_verified_tariff
+                    and tariff_obj is not None
+                    and tariff_obj.fixed_monthly_charge is not None
+                )
                 else 0.0
             )
             payback = calculate_payback_metrics(
@@ -956,12 +1027,14 @@ def _render_candidate_dossier(
                 rfp_btn_col, rfp_note_col = st.columns([1.8, 2.2])
                 with rfp_btn_col:
                     if st.button(
-                        "🔄 Fetch Live Federal & Competitive Data",
+                        "Fetch Live Federal & Competitive Data",
                         key=f"dossier_fetch_live_rfp_{site_widget_key}",
                         width="stretch",
                         help="Queries Census Geocoder, BLS QCEW/PPI, OpenEI URDB v8 / EIA v2, NLR AFDC v1 (Active + Planned DCFC), and Census ACS 5-Year.",
                     ):
-                        with st.spinner("Querying federal cost, tariff, AFDC pipeline, and Census ACS APIs..."):
+                        with st.spinner(
+                            "Querying federal cost, tariff, AFDC pipeline, and Census ACS APIs..."
+                        ):
                             baseline_fin_for_intel = {
                                 "hardware_cost": float(capex.hardware_cost),
                                 "civil_cost": float(capex.civil_cost),
@@ -1019,20 +1092,32 @@ def _render_candidate_dossier(
                     r1, r2, r3 = st.columns(3)
                     r1.metric(
                         "QCEW Elec. Wage Ratio",
-                        f"{ci.electrical_wage_ratio:.2f}x" if ci.electrical_wage_ratio is not None else "Unverified",
-                        delta=f"{ci.resolution_level} ({ci.qcew_period})" if ci.qcew_period else "Fetch live",
+                        f"{ci.electrical_wage_ratio:.2f}x"
+                        if ci.electrical_wage_ratio is not None
+                        else "Unverified",
+                        delta=f"{ci.resolution_level} ({ci.qcew_period})"
+                        if ci.qcew_period
+                        else "Fetch live",
                         delta_color="off",
                     )
                     r2.metric(
                         "PPI-Adj. Gross CAPEX",
-                        f"${round(adj_summary.adjusted_gross_capex):,}" if (adj_summary and adj_summary.applied) else "Unadjusted",
-                        delta=f"{adj_summary.capex_delta_pct:+.1f}% vs base" if (adj_summary and adj_summary.applied) else "Baseline",
+                        f"${round(adj_summary.adjusted_gross_capex):,}"
+                        if (adj_summary and adj_summary.applied)
+                        else "Unadjusted",
+                        delta=f"{adj_summary.capex_delta_pct:+.1f}% vs base"
+                        if (adj_summary and adj_summary.applied)
+                        else "Baseline",
                         delta_color="off",
                     )
                     r3.metric(
                         "Verified Energy Rate",
-                        f"${tf.energy_rate_kwh:.4f}/kWh" if tf.energy_rate_kwh is not None else "ISO Preset",
-                        delta=f"+${tf.demand_charge_kw:.2f}/kW" if tf.demand_charge_kw is not None else tf.source,
+                        f"${tf.energy_rate_kwh:.4f}/kWh"
+                        if tf.energy_rate_kwh is not None
+                        else "ISO Preset",
+                        delta=f"+${tf.demand_charge_kw:.2f}/kW"
+                        if tf.demand_charge_kw is not None
+                        else tf.source,
                         delta_color="off",
                     )
 
@@ -1068,10 +1153,17 @@ def _render_candidate_dossier(
                         if dm.median_household_income is not None:
                             d_parts.append(f"Median Income `${dm.median_household_income:,.0f}`")
                         if dm.multi_unit_10plus_share_pct is not None:
-                            d_parts.append(f"10+ Unit Multi-Family `{dm.multi_unit_10plus_share_pct:.1f}%`")
+                            d_parts.append(
+                                f"10+ Unit Multi-Family `{dm.multi_unit_10plus_share_pct:.1f}%`"
+                            )
                         if dm.drove_alone_commute_share_pct is not None:
-                            d_parts.append(f"Drove-Alone Commute `{dm.drove_alone_commute_share_pct:.1f}%`")
-                        st.markdown(f"**County Demand Profile ({dm.county_name}, ACS {dm.acs_year} 5-Yr):** " + " · ".join(d_parts))
+                            d_parts.append(
+                                f"Drove-Alone Commute `{dm.drove_alone_commute_share_pct:.1f}%`"
+                            )
+                        st.markdown(
+                            f"**County Demand Profile ({dm.county_name}, ACS {dm.acs_year} 5-Yr):** "
+                            + " · ".join(d_parts)
+                        )
 
                     if active_rfp_intel.justification_bullets:
                         st.markdown("**Traceable RFP Justification Points**")
@@ -1089,7 +1181,7 @@ def _render_candidate_dossier(
                         }
                         for p in active_rfp_intel.provenance
                     ]
-                    with st.expander("📚 Data Provenance & Audit Trail", expanded=False):
+                    with st.expander("Data Provenance & Audit Trail", expanded=False):
                         st.dataframe(pd.DataFrame(prov_rows), width="stretch", hide_index=True)
 
         # Populate compact preview strip in Tab 1 with live payback metrics
@@ -1196,7 +1288,7 @@ def _render_candidate_dossier(
 
         st.markdown("---")
         st.download_button(
-            "📄 Export Site Brief (HTML)",
+            "Export Site Brief (HTML)",
             data=_build_site_brief_html_bytes,
             file_name=f"site_brief_{safe_slug}.html",
             mime="text/html",
@@ -1205,6 +1297,7 @@ def _render_candidate_dossier(
             key=f"dossier_export_site_brief_html_{site_widget_key}",
             help="Download a self-contained, print-ready HTML financial, telemetry & federal RFP brief (Print to PDF in any browser).",
         )
+
 
 def _render_eia_rates_cache_tool() -> None:
     """Render 1-click 51-state EIA commercial electricity rate exporter for data/ artifacts."""
@@ -1227,7 +1320,7 @@ def _render_eia_rates_cache_tool() -> None:
     badge_txt = f"{state_count}/51 states cached"
 
     with st.expander(
-        f"⚡ Federal Benchmark Cache Tools — 51-State EIA Commercial Rates ({badge_txt})",
+        f"Federal Benchmark Cache Tools — 51-State EIA Commercial Rates ({badge_txt})",
         expanded=False,
     ):
         st.caption(
@@ -1238,12 +1331,14 @@ def _render_eia_rates_cache_tool() -> None:
         btn_col, status_col = st.columns([1.8, 2.2])
         with btn_col:
             if st.button(
-                "⚡ Fetch 51-State EIA Rates Now",
+                "Fetch 51-State EIA Rates Now",
                 key="dossier_fetch_all_51_eia_btn",
                 width="stretch",
                 type="primary",
             ):
-                with st.spinner("Fetching latest monthly EIA commercial electricity prices for 51 states..."):
+                with st.spinner(
+                    "Fetching latest monthly EIA commercial electricity prices for 51 states..."
+                ):
                     payload, err_msg = fetch_all_fn()
                 if payload.get("states"):
                     st.session_state["eia_51_state_export_payload"] = payload
@@ -1263,12 +1358,18 @@ def _render_eia_rates_cache_tool() -> None:
                 st.warning(f"⚠️ {err_notice}")
             elif state_count >= 45:
                 sample_period = next(
-                    (str(v.get("period", "")) for v in active_states.values() if isinstance(v, dict) and v.get("period")),
+                    (
+                        str(v.get("period", ""))
+                        for v in active_states.values()
+                        if isinstance(v, dict) and v.get("period")
+                    ),
                     "Latest",
                 )
                 st.success(f"✅ {state_count} states loaded (period: `{sample_period}`).")
             else:
-                st.info("Click **Fetch 51-State EIA Rates Now** to build `data/state_commercial_rates.json`.")
+                st.info(
+                    "Click **Fetch 51-State EIA Rates Now** to build `data/state_commercial_rates.json`."
+                )
 
         if isinstance(session_payload, dict) and session_payload.get("states"):
             rates_bytes = (_json.dumps(session_payload, indent=2) + "\n").encode("utf-8")
@@ -1283,7 +1384,7 @@ def _render_eia_rates_cache_tool() -> None:
             dl1, dl2 = st.columns(2)
             with dl1:
                 st.download_button(
-                    f"⬇️ Download state_commercial_rates.json ({len(session_payload['states'])} states)",
+                    f"Download state_commercial_rates.json ({len(session_payload['states'])} states)",
                     data=rates_bytes,
                     file_name="state_commercial_rates.json",
                     mime="application/json",
@@ -1293,7 +1394,7 @@ def _render_eia_rates_cache_tool() -> None:
                 )
             with dl2:
                 st.download_button(
-                    "⬇️ Download federal_cost_metadata.json",
+                    "Download federal_cost_metadata.json",
                     data=meta_bytes,
                     file_name="federal_cost_metadata.json",
                     mime="application/json",
@@ -1314,7 +1415,9 @@ def _render_eia_rates_cache_tool() -> None:
                 if isinstance(v, dict)
             ]
             if preview_rows:
-                st.dataframe(pd.DataFrame(preview_rows), width="stretch", hide_index=True, height=220)
+                st.dataframe(
+                    pd.DataFrame(preview_rows), width="stretch", hide_index=True, height=220
+                )
 
 
 def render_site_dossier(
@@ -1333,6 +1436,8 @@ def render_site_dossier(
     chargers_df: pd.DataFrame | None = None,
     on_zoom_to_point: Callable[[float, float], None] | None = None,
     on_reset_view: Callable[[], None] | None = None,
+    capex_live: Any = None,
+    live_channels: Any = None,
 ) -> None:
     """Render the Site Due Diligence Dossier for candidates, active hubs, or hexagon bins."""
     if selected_site is None or site_type is None:
@@ -1374,6 +1479,8 @@ def render_site_dossier(
             ranked_df=ranked_df,
             on_zoom_to_point=on_zoom_to_point,
             on_reset_view=on_reset_view,
+            capex_live=capex_live,
+            live_channels=live_channels,
         )
 
     _render_eia_rates_cache_tool()

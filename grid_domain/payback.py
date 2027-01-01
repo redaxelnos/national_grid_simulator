@@ -329,7 +329,9 @@ def _extract_county_cost_multipliers(
         return 1.0, 1.0, 1.0, False, "", "Unadjusted national baseline"
 
     def _get(field: str) -> Any:
-        return cost_obj.get(field) if isinstance(cost_obj, Mapping) else getattr(cost_obj, field, None)
+        return (
+            cost_obj.get(field) if isinstance(cost_obj, Mapping) else getattr(cost_obj, field, None)
+        )
 
     hw_m = _get("hardware_multiplier")
     civ_m = _get("civil_multiplier")
@@ -449,22 +451,52 @@ def compute_site_financial_summary(
             else getattr(federal_intel, "tariff", None)
         )
         if t_obj is not None:
-            t_status = t_obj.get("status") if isinstance(t_obj, Mapping) else getattr(t_obj, "status", "")
-            t_rate = t_obj.get("energy_rate_kwh") if isinstance(t_obj, Mapping) else getattr(t_obj, "energy_rate_kwh", None)
-            t_dem = t_obj.get("demand_charge_kw") if isinstance(t_obj, Mapping) else getattr(t_obj, "demand_charge_kw", None)
-            t_fix = t_obj.get("fixed_monthly_charge") if isinstance(t_obj, Mapping) else getattr(t_obj, "fixed_monthly_charge", None)
+            t_status = (
+                t_obj.get("status") if isinstance(t_obj, Mapping) else getattr(t_obj, "status", "")
+            )
+            t_rate = (
+                t_obj.get("energy_rate_kwh")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "energy_rate_kwh", None)
+            )
+            t_dem = (
+                t_obj.get("demand_charge_kw")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "demand_charge_kw", None)
+            )
+            t_fix = (
+                t_obj.get("fixed_monthly_charge")
+                if isinstance(t_obj, Mapping)
+                else getattr(t_obj, "fixed_monthly_charge", None)
+            )
             if t_status == "VERIFIED":
                 tariff_source = str(
-                    t_obj.get("source") if isinstance(t_obj, Mapping) else getattr(t_obj, "source", "")
+                    t_obj.get("source")
+                    if isinstance(t_obj, Mapping)
+                    else getattr(t_obj, "source", "")
                 )
                 tariff_vintage = str(
-                    t_obj.get("vintage") if isinstance(t_obj, Mapping) else getattr(t_obj, "vintage", "")
+                    t_obj.get("vintage")
+                    if isinstance(t_obj, Mapping)
+                    else getattr(t_obj, "vintage", "")
                 )
-                if cfg.utility_cost_kwh is None and t_rate is not None and math.isfinite(float(t_rate)):
+                if (
+                    cfg.utility_cost_kwh is None
+                    and t_rate is not None
+                    and math.isfinite(float(t_rate))
+                ):
                     utility_cost_kwh = float(t_rate)
-                if cfg.demand_charge_kw_mo is None and t_dem is not None and math.isfinite(float(t_dem)):
+                if (
+                    cfg.demand_charge_kw_mo is None
+                    and t_dem is not None
+                    and math.isfinite(float(t_dem))
+                ):
                     demand_charge_kw_mo = float(t_dem)
-                if monthly_fixed_utility == 0.0 and t_fix is not None and math.isfinite(float(t_fix)):
+                if (
+                    monthly_fixed_utility == 0.0
+                    and t_fix is not None
+                    and math.isfinite(float(t_fix))
+                ):
                     monthly_fixed_utility = max(0.0, float(t_fix))
 
     payback = calculate_payback_metrics(

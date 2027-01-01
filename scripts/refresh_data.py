@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
@@ -113,7 +113,7 @@ def sanitize_manifest(value: Any, secrets: Iterable[str] | None = None) -> Any:
 
 
 def check_carto_tiles() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     url = "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png"
     entry: dict[str, Any] = {
         "source": "carto_basemap_tiles",
@@ -139,7 +139,7 @@ def check_carto_tiles() -> dict[str, Any]:
 
 
 def check_eia_api() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
     base_url = "https://api.eia.gov/v2/electricity/rto/region-data/data/"
     entry: dict[str, Any] = {
@@ -183,7 +183,7 @@ def check_eia_api() -> dict[str, Any]:
 
 
 def check_eia_retail_sales_api() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     eia_key = os.environ.get("EIA_API_KEY", "").strip()
     base_url = "https://api.eia.gov/v2/electricity/retail-sales/data/"
     entry: dict[str, Any] = {
@@ -195,7 +195,9 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
     }
     if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
         entry["status"] = "skipped_missing_secret"
-        entry["note"] = "Set EIA_API_KEY secret to validate live EIA monthly commercial electricity prices."
+        entry["note"] = (
+            "Set EIA_API_KEY secret to validate live EIA monthly commercial electricity prices."
+        )
         return entry
 
     try:
@@ -229,7 +231,7 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
 
 
 def check_afdc_api() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     api_key = (
         os.environ.get("NREL_API_KEY", "").strip()
         or os.environ.get("AFDC_API_KEY", "").strip()
@@ -248,7 +250,9 @@ def check_afdc_api() -> dict[str, Any]:
     }
     if not api_key:
         entry["status"] = "skipped_missing_secret"
-        entry["note"] = "Set NREL_API_KEY or AFDC_API_KEY to validate live AFDC competitive DCFC endpoints."
+        entry["note"] = (
+            "Set NREL_API_KEY or AFDC_API_KEY to validate live AFDC competitive DCFC endpoints."
+        )
         return entry
 
     last_err = ""
@@ -270,7 +274,7 @@ def check_afdc_api() -> dict[str, Any]:
 
 
 def check_local_federal_artifacts() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     data_dir = REPO_ROOT / "data"
     cost_path = data_dir / "county_cost_indices.csv.gz"
     meta_path = data_dir / "federal_cost_metadata.json"
@@ -283,7 +287,9 @@ def check_local_federal_artifacts() -> dict[str, Any]:
     }
     if not cost_path.is_file():
         entry["status"] = "skipped_missing_artifact"
-        entry["note"] = "Run scripts/refresh_federal_benchmarks.py to generate data/county_cost_indices.csv.gz."
+        entry["note"] = (
+            "Run scripts/refresh_federal_benchmarks.py to generate data/county_cost_indices.csv.gz."
+        )
         return entry
     try:
         with gzip.open(cost_path, "rt", encoding="utf-8", newline="") as gz:
@@ -296,7 +302,9 @@ def check_local_federal_artifacts() -> dict[str, Any]:
                 entry["eia_state_count"] = int(meta.get("eia_state_count") or 0)
         if count < 2500:
             entry["status"] = "error"
-            entry["error"] = f"Expected >= 2,500 counties in county_cost_indices.csv.gz, found {count}"
+            entry["error"] = (
+                f"Expected >= 2,500 counties in county_cost_indices.csv.gz, found {count}"
+            )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         entry["status"] = "error"
         entry["error"] = f"Failed verifying federal cost artifact ({type(exc).__name__})"
@@ -304,7 +312,7 @@ def check_local_federal_artifacts() -> dict[str, Any]:
 
 
 def check_postgis() -> dict[str, Any]:
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     db_url = os.environ.get("DATABASE_URL", "").strip()
     entry: dict[str, Any] = {
         "source": "supabase_postgis_transmission_lines",
@@ -349,7 +357,7 @@ def main() -> int:
     manifest = sanitize_manifest(
         {
             "repository": "redaxelnos/national_grid_simulator",
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "sources_checked": len(results),
             "sources_healthy": sum(1 for r in results if r["status"] == "ok"),
             "datasets": results,

@@ -509,6 +509,12 @@ class _DummyContext:
     def metric(self, *args, **kwargs):
         return None
 
+    def success(self, *args, **kwargs):
+        return None
+
+    def info(self, *args, **kwargs):
+        return None
+
 
 class _FakeSidebar:
     def header(self, *args, **kwargs):
@@ -589,6 +595,9 @@ class _FakeStreamlit:
         return [_DummyContext() for _ in range(count)]
 
     def container(self, *args, **kwargs):
+        return _DummyContext()
+
+    def empty(self, *args, **kwargs):
         return _DummyContext()
 
     def expander(self, *args, **kwargs):
@@ -728,14 +737,14 @@ def test_render_app_defers_shortlist_exports_until_clicked(monkeypatch: pytest.M
     csv_btn = fake_st.download_buttons["national_download_csv"]
     geo_btn = fake_st.download_buttons["national_download_geojson"]
 
-    assert csv_btn["label"] == "⬇️ Export Ranked CSV"
+    assert csv_btn["label"] == "Export Ranked CSV"
     assert csv_btn["mime"] == "text/csv"
     assert csv_btn["on_click"] == "ignore"
     assert csv_btn["disabled"] is False
     assert csv_btn["width"] == "stretch"
     assert callable(csv_btn["data"])
 
-    assert geo_btn["label"] == "🗺️ Export GeoJSON"
+    assert geo_btn["label"] == "Export GeoJSON"
     assert geo_btn["mime"] == "application/geo+json"
     assert geo_btn["on_click"] == "ignore"
     assert geo_btn["disabled"] is False

@@ -358,7 +358,7 @@ def test_render_app_wires_ranked_df_reset_button_and_dynamic_legend():
         and node.func.attr == "button"
         and node.args
         and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == "🌐 Reset ISO View"
+        and node.args[0].value == "Reset ISO View"
     ]
     assert reset_button_lines
     selected_site_line = (
@@ -410,6 +410,9 @@ class _FakeColumn:
     def __exit__(self, exc_type, exc, tb):
         return False
 
+    def metric(self, *args, **kwargs) -> None:
+        return None
+
 
 class _FakeStreamlit:
     """Minimal Streamlit double sharing session_state across site_dossier and a11y modules."""
@@ -437,6 +440,9 @@ class _FakeStreamlit:
 
     def download_button(self, *args, **kwargs) -> bool:
         return False
+
+    def dataframe(self, *args, **kwargs) -> None:
+        return None
 
     def columns(self, spec, **kwargs):
         count = spec if isinstance(spec, int) else len(spec)

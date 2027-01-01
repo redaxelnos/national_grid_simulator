@@ -22,19 +22,18 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import importlib.util
 import io
 import json
 import logging
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import requests
-
-import importlib.util
 
 # Load grid_domain/federal_benchmarks.py directly so lightweight CI runners do NOT trigger
 # grid_domain/__init__.py (which imports ev_grid_shared, pandas, streamlit, etc.).
@@ -85,7 +84,7 @@ def _safe_float(val: Any) -> float | None:
 
 def _safe_int(val: Any) -> int:
     num = _safe_float(val)
-    return int(round(num)) if num is not None else 0
+    return round(num) if num is not None else 0
 
 
 def _format_qcew_period(yr: int, qtr: int | str) -> str:
@@ -103,7 +102,7 @@ def _fetch_qcew_industry_slice(
         periods = [preferred_period]
     else:
         periods = list(_candidate_qcew_periods())
-        now_yr = datetime.now(timezone.utc).year
+        now_yr = datetime.now(UTC).year
         for fallback_yr in (now_yr - 1, now_yr - 2):
             if fallback_yr >= 2022:
                 periods.append((fallback_yr, "a"))
@@ -115,12 +114,18 @@ def _fetch_qcew_industry_slice(
         try:
             resp = session.get(url, headers=DEFAULT_HTTP_HEADERS, timeout=45)
             if resp.status_code == 404:
-                logger.info("BLS QCEW NAICS %s %s not published (HTTP 404); stepping back.", naics, period_lbl)
+                logger.info(
+                    "BLS QCEW NAICS %s %s not published (HTTP 404); stepping back.",
+                    naics,
+                    period_lbl,
+                )
                 continue
             resp.raise_for_status()
             rows = list(csv.DictReader(io.StringIO(resp.text)))
             if rows:
-                logger.info("Downloaded %s rows for NAICS %s (%s).", f"{len(rows):,}", naics, period_lbl)
+                logger.info(
+                    "Downloaded %s rows for NAICS %s (%s).", f"{len(rows):,}", naics, period_lbl
+                )
                 return rows, yr, qtr
         except requests.RequestException as exc:
             logger.warning("QCEW request error for NAICS %s (%s): %s", naics, period_lbl, exc)
@@ -191,7 +196,12 @@ def build_county_cost_table(
         elif len(fips) == 5 and fips.endswith("000") and fips[:2] in STATE_FIPS_TO_ABBR:
             if disclosed and wage and wage > 0:
                 state_wages_23821[fips[:2]] = wage
-        elif len(fips) == 5 and fips.isdigit() and not fips.endswith("000") and fips[:2] in STATE_FIPS_TO_ABBR:
+        elif (
+            len(fips) == 5
+            and fips.isdigit()
+            and not fips.endswith("000")
+            and fips[:2] in STATE_FIPS_TO_ABBR
+        ):
             if not fips.endswith("999"):
                 all_county_fips.add(fips)
                 if disclosed and wage and wage > 0:
@@ -217,7 +227,13 @@ def build_county_cost_table(
         wage, estabs, emp = _extract_qcew_row_metrics(row)
         if fips == "US000" and disclosed and wage and wage > 0:
             national_wage_238 = wage
-        elif len(fips) == 5 and fips.isdigit() and not fips.endswith("000") and not fips.endswith("999") and fips[:2] in STATE_FIPS_TO_ABBR:
+        elif (
+            len(fips) == 5
+            and fips.isdigit()
+            and not fips.endswith("000")
+            and not fips.endswith("999")
+            and fips[:2] in STATE_FIPS_TO_ABBR
+        ):
             all_county_fips.add(fips)
             if disclosed and wage and wage > 0:
                 county_238[fips] = {
@@ -297,7 +313,11 @@ def _extract_eia_error_detail(resp: requests.Response, api_key: str) -> str:
             if isinstance(err, dict):
                 code = str(err.get("code") or "").strip()
                 msg = str(err.get("message") or "").strip()
-                detail = f"HTTP {resp.status_code} ({code}: {msg})" if code else f"HTTP {resp.status_code}: {msg}"
+                detail = (
+                    f"HTTP {resp.status_code} ({code}: {msg})"
+                    if code
+                    else f"HTTP {resp.status_code}: {msg}"
+                )
             elif isinstance(err, str) and err.strip():
                 detail = f"HTTP {resp.status_code}: {err.strip()}"
     except ValueError:
@@ -312,23 +332,72 @@ def _extract_eia_error_detail(resp: requests.Response, api_key: str) -> str:
 EIA_EPM_TABLE_56A_URL = "https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a"
 
 _STATE_NAME_TO_ABBR: dict[str, str] = {
-    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
-    "colorado": "CO", "connecticut": "CT", "delaware": "DE", "district of columbia": "DC",
-    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID", "illinois": "IL",
-    "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
-    "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
-    "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
-    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
-    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
-    "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC", "south dakota": "SD",
-    "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA",
-    "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+    "alabama": "AL",
+    "alaska": "AK",
+    "arizona": "AZ",
+    "arkansas": "AR",
+    "california": "CA",
+    "colorado": "CO",
+    "connecticut": "CT",
+    "delaware": "DE",
+    "district of columbia": "DC",
+    "florida": "FL",
+    "georgia": "GA",
+    "hawaii": "HI",
+    "idaho": "ID",
+    "illinois": "IL",
+    "indiana": "IN",
+    "iowa": "IA",
+    "kansas": "KS",
+    "kentucky": "KY",
+    "louisiana": "LA",
+    "maine": "ME",
+    "maryland": "MD",
+    "massachusetts": "MA",
+    "michigan": "MI",
+    "minnesota": "MN",
+    "mississippi": "MS",
+    "missouri": "MO",
+    "montana": "MT",
+    "nebraska": "NE",
+    "nevada": "NV",
+    "new hampshire": "NH",
+    "new jersey": "NJ",
+    "new mexico": "NM",
+    "new york": "NY",
+    "north carolina": "NC",
+    "north dakota": "ND",
+    "ohio": "OH",
+    "oklahoma": "OK",
+    "oregon": "OR",
+    "pennsylvania": "PA",
+    "rhode island": "RI",
+    "south carolina": "SC",
+    "south dakota": "SD",
+    "tennessee": "TN",
+    "texas": "TX",
+    "utah": "UT",
+    "vermont": "VT",
+    "virginia": "VA",
+    "washington": "WA",
+    "west virginia": "WV",
+    "wisconsin": "WI",
+    "wyoming": "WY",
 }
 
 _MONTH_NAME_TO_NUM: dict[str, str] = {
-    "january": "01", "february": "02", "march": "03", "april": "04",
-    "may": "05", "june": "06", "july": "07", "august": "08",
-    "september": "09", "october": "10", "november": "11", "december": "12",
+    "january": "01",
+    "february": "02",
+    "march": "03",
+    "april": "04",
+    "may": "05",
+    "june": "06",
+    "july": "07",
+    "august": "08",
+    "september": "09",
+    "october": "10",
+    "november": "11",
+    "december": "12",
 }
 
 _BROWSER_LIKE_HEADERS = {
@@ -421,7 +490,10 @@ def _fetch_state_rates_from_epm_56a(session: requests.Session) -> dict[str, Any]
     try:
         resp = session.get(
             EIA_EPM_TABLE_56A_URL,
-            headers={**_BROWSER_LIKE_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+            headers={
+                **_BROWSER_LIKE_HEADERS,
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
             timeout=30,
         )
         if not resp.ok:
@@ -435,7 +507,7 @@ def _fetch_state_rates_from_epm_56a(session: requests.Session) -> dict[str, Any]
                 period or "latest",
             )
             return {
-                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
                 "source": EIA_EPM_TABLE_56A_URL,
                 "sector": "COM",
                 "frequency": "monthly",
@@ -459,7 +531,7 @@ def fetch_state_commercial_rates(
     """
     clean_key = _clean_api_key(eia_api_key)
     empty_payload = {
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "source": EIA_RETAIL_SALES_URL,
         "sector": "COM",
         "frequency": "monthly",
@@ -555,9 +627,12 @@ def fetch_state_commercial_rates(
                 "units": str(row.get("price-units") or "cents per kilowatt-hour"),
             }
         if states_out:
-            logger.info("Fetched latest monthly EIA commercial electricity prices for %s states/DC.", len(states_out))
+            logger.info(
+                "Fetched latest monthly EIA commercial electricity prices for %s states/DC.",
+                len(states_out),
+            )
             return {
-                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
                 "source": EIA_RETAIL_SALES_URL,
                 "sector": "COM",
                 "frequency": "monthly",
@@ -624,7 +699,7 @@ def push_to_postgis(
                             r["electrical_establishments"],
                             r["electrical_employment"],
                             r["dod_acf"] if r["dod_acf"] != "" else None,
-                            datetime.now(timezone.utc),
+                            datetime.now(UTC),
                         )
                         for r in county_records
                     ],
@@ -652,7 +727,7 @@ def push_to_postgis(
                             v["period"],
                             v["price_cents_kwh"],
                             v["price_usd_kwh"],
-                            datetime.now(timezone.utc),
+                            datetime.now(UTC),
                         )
                         for v in states_dict.values()
                     ],
@@ -672,11 +747,26 @@ def push_to_postgis(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Refresh traceable federal EV grid cost & rate benchmarks.")
-    parser.add_argument("--data-dir", type=Path, default=_REPO_ROOT / "data", help="Output directory for artifacts.")
-    parser.add_argument("--base-year", type=int, default=2024, help="PPI normalization base year (default: 2024).")
-    parser.add_argument("--dod-acf-csv", type=Path, default=None, help="Optional DoD UFC 3-701-01 Area Cost Factor CSV.")
-    parser.add_argument("--push-postgis", action="store_true", help="Also upsert into Supabase/PostGIS via DATABASE_URL.")
+    parser = argparse.ArgumentParser(
+        description="Refresh traceable federal EV grid cost & rate benchmarks."
+    )
+    parser.add_argument(
+        "--data-dir", type=Path, default=_REPO_ROOT / "data", help="Output directory for artifacts."
+    )
+    parser.add_argument(
+        "--base-year", type=int, default=2024, help="PPI normalization base year (default: 2024)."
+    )
+    parser.add_argument(
+        "--dod-acf-csv",
+        type=Path,
+        default=None,
+        help="Optional DoD UFC 3-701-01 Area Cost Factor CSV.",
+    )
+    parser.add_argument(
+        "--push-postgis",
+        action="store_true",
+        help="Also upsert into Supabase/PostGIS via DATABASE_URL.",
+    )
     args = parser.parse_args()
 
     args.data_dir.mkdir(parents=True, exist_ok=True)
@@ -686,7 +776,9 @@ def main() -> int:
     county_records, qcew_period, national_wage = build_county_cost_table(session, dod_acf_map)
 
     if len(county_records) < 2500:
-        raise RuntimeError(f"Expected >= 2,500 U.S. counties from BLS QCEW, got {len(county_records)}.")
+        raise RuntimeError(
+            f"Expected >= 2,500 U.S. counties from BLS QCEW, got {len(county_records)}."
+        )
 
     clean_bls_key = _clean_api_key(os.environ.get("BLS_API_KEY"))
     ppi_data = fetch_bls_ppi_series(
@@ -735,14 +827,20 @@ def main() -> int:
 
     # Write federal_cost_metadata.json
     metadata = {
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "qcew_period": qcew_period,
         "qcew_naics_code": "23821",
         "qcew_national_23821_weekly_wage": national_wage,
         "county_count": len(county_records),
-        "county_23821_direct_count": sum(1 for r in county_records if r["resolution_level"] == "county_23821"),
-        "county_238_fallback_count": sum(1 for r in county_records if r["resolution_level"] == "county_238"),
-        "state_23821_fallback_count": sum(1 for r in county_records if r["resolution_level"] == "state_23821"),
+        "county_23821_direct_count": sum(
+            1 for r in county_records if r["resolution_level"] == "county_23821"
+        ),
+        "county_238_fallback_count": sum(
+            1 for r in county_records if r["resolution_level"] == "county_238"
+        ),
+        "state_23821_fallback_count": sum(
+            1 for r in county_records if r["resolution_level"] == "state_23821"
+        ),
         "ppi_base_year": args.base_year,
         "bls_ppi": ppi_data,
         "eia_state_count": len(state_rates_payload.get("states", {})),

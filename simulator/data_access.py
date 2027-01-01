@@ -106,7 +106,6 @@ from grid_domain import (
 from grid_domain import (
     estimate_national_site_defaults as estimate_national_site_defaults,
 )
-from grid_domain.legends import ARC_TARGET_RGBA, HUB_CORE_RGBA, HUB_HALO_RGBA
 from shortlist_utils import compute_suitability_scores
 from spatial_validation import (
     CONUS_BOUNDS as CONUS_BOUNDS,
@@ -423,9 +422,11 @@ def _is_connection_error(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, (psycopg2.OperationalError, psycopg2.InterfaceError)):
             return True
-        for nxt in (current.__cause__, current.__context__, getattr(current, "orig", None)):
-            if isinstance(nxt, BaseException) and id(nxt) not in seen:
-                stack.append(nxt)
+        stack.extend(
+            nxt
+            for nxt in (current.__cause__, current.__context__, getattr(current, "orig", None))
+            if isinstance(nxt, BaseException) and id(nxt) not in seen
+        )
     return False
 
 
@@ -519,7 +520,9 @@ def get_ev_chargers_columns(_conn=None) -> set[str]:
 
 def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
     """Execute a read-only SQL query and return a DataFrame across psycopg2 and SQLAlchemy 2.x connections."""
-    if pd.read_sql is not _ORIG_PD_READ_SQL:
+    if pd.read_sql is not _ORIG_PD_READ_SQL or getattr(pd.read_sql, "__module__", "").startswith(
+        "unittest.mock"
+    ):
         return pd.read_sql(sql, conn, params=params)
     if (
         _db_pool_mod is not None
@@ -535,9 +538,7 @@ def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
         return pd.DataFrame(rows, columns=cols)
     if hasattr(conn, "exec_driver_sql"):
         result = (
-            conn.exec_driver_sql(sql, params)
-            if params is not None
-            else conn.exec_driver_sql(sql)
+            conn.exec_driver_sql(sql, params) if params is not None else conn.exec_driver_sql(sql)
         )
         try:
             rows = [tuple(row) for row in result.fetchall()]
@@ -1303,10 +1304,6 @@ def enrich_candidate_sites(
         return pd.DataFrame(), {}, metric_label, 0, tract_warnings
 
     enriched = round_distance_columns(df, columns=("dist_miles", "trans_dist_miles"))
-    if "dist_miles_str" not in enriched.columns and "dist_miles" in enriched.columns:
-        enriched["dist_miles_str"] = enriched["dist_miles"].apply(format_distance)
-    if "trans_dist_miles_str" not in enriched.columns and "trans_dist_miles" in enriched.columns:
-        enriched["trans_dist_miles_str"] = enriched["trans_dist_miles"].apply(format_distance)
 
     if callable(normalize_tract_eligibility) and tract_table_available:
         enriched, tract_warnings = normalize_tract_eligibility(

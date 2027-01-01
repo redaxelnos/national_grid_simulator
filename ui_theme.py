@@ -415,6 +415,8 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
     [data-testid="stDeckGlJsonChart"],
     [data-testid="stDeckGlJsonChart"] iframe,
     iframe[title="streamlit_folium.st_folium"],
+    iframe[data-a11y-folium-map="true"],
+    iframe[title*="Custom Boundary Drawing Map"],
     .leaflet-container,
     .leaflet-tile-pane {{
         color-scheme: light;
