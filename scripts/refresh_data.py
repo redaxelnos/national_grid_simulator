@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import gzip
 import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,32 @@ _SECRET_ENV_NAMES: tuple[str, ...] = (
     "CENSUS_API_KEY",
     "DATA_GOV_API_KEY",
 )
+
+_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "YOUR_",
+    "PLACEHOLDER",
+    "REPLACE_ME",
+    "CHANGEME",
+    "EXAMPLE_",
+)
+
+
+def _is_missing_or_placeholder(value: str, *, extra_markers: tuple[str, ...] = ()) -> bool:
+    """Return True when a secret value is empty or looks like a placeholder."""
+    stripped = value.strip()
+    if not stripped:
+        return True
+    upper = stripped.upper()
+    return any(marker in upper for marker in (*_PLACEHOLDER_MARKERS, *extra_markers))
+
+
+def _first_configured_secret(*env_names: str) -> str:
+    """Return the first non-empty, non-placeholder secret value from env_names."""
+    for env_name in env_names:
+        val = os.environ.get(env_name, "").strip()
+        if not _is_missing_or_placeholder(val):
+            return val
+    return ""
 
 
 def _collect_secrets() -> list[str]:
@@ -149,7 +176,7 @@ def check_eia_api() -> dict[str, Any]:
         "status": "ok",
         "record_count": None,
     }
-    if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
+    if _is_missing_or_placeholder(eia_key):
         entry["status"] = "skipped_missing_secret"
         entry["note"] = "Set EIA_API_KEY secret to validate live EIA-930 hourly records."
         return entry
@@ -193,7 +220,7 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
         "status": "ok",
         "record_count": None,
     }
-    if not eia_key or eia_key == "YOUR_EIA_API_KEY_HERE":
+    if _is_missing_or_placeholder(eia_key):
         entry["status"] = "skipped_missing_secret"
         entry["note"] = (
             "Set EIA_API_KEY secret to validate live EIA monthly commercial electricity prices."
@@ -232,11 +259,7 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
 
 def check_afdc_api() -> dict[str, Any]:
     checked_at = datetime.now(UTC).isoformat()
-    api_key = (
-        os.environ.get("NREL_API_KEY", "").strip()
-        or os.environ.get("AFDC_API_KEY", "").strip()
-        or os.environ.get("DATA_GOV_API_KEY", "").strip()
-    )
+    api_key = _first_configured_secret("NREL_API_KEY", "AFDC_API_KEY", "DATA_GOV_API_KEY")
     urls = (
         "https://developer.nlr.gov/api/alt-fuel-stations/v1/last-updated.json",
         "https://developer.nrel.gov/api/alt-fuel-stations/v1/last-updated.json",
@@ -320,7 +343,7 @@ def check_postgis() -> dict[str, Any]:
         "status": "ok",
         "record_count": None,
     }
-    if not db_url or "YOUR_" in db_url or "USER:PASSWORD" in db_url:
+    if _is_missing_or_placeholder(db_url, extra_markers=("USER:PASSWORD",)):
         entry["status"] = "skipped_missing_secret"
         entry["note"] = "Set DATABASE_URL secret to verify PostGIS transmission_lines row counts."
         return entry
@@ -343,7 +366,104 @@ def check_postgis() -> dict[str, Any]:
     return entry
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify upstream APIs, federal benchmarks, and PostGIS tables and update "
+            "data_manifest.json."
+        )
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Fail with exit code 1 and refuse to overwrite data_manifest.json if any source is "
+            "skipped or returns an error (default behavior)."
+        ),
+    )
+    mode_group.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "Explicitly allow skipped or partially failing checks to write data_manifest.json "
+            "and exit 0 (for local development or manual opt-in runs)."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Run verification checks and emit status summary without overwriting "
+            "data_manifest.json (implies allowing skipped secrets unless --strict is also passed)."
+        ),
+    )
+    parser.add_argument(
+        "--summary-file",
+        default="",
+        help=(
+            "Optional path to append a sanitized Markdown verification summary "
+            "(defaults to GITHUB_STEP_SUMMARY when set)."
+        ),
+    )
+    return parser.parse_args(list(argv) if argv is not None else [])
+
+
+def format_step_summary(
+    manifest: dict[str, Any],
+    *,
+    mode: str,
+    failed: bool,
+) -> str:
+    """Build a sanitized Markdown status summary for CI job summaries and logs."""
+    safe_manifest = sanitize_manifest(manifest)
+    checked = safe_manifest.get("sources_checked", 0)
+    healthy = safe_manifest.get("sources_healthy", 0)
+    outcome = "FAILED" if failed else "PASSED"
+
+    lines = [
+        "## Data Refresh Verification Summary",
+        "",
+        f"- **Result**: {outcome}",
+        f"- **Mode**: `{mode}`",
+        f"- **Sources healthy**: {healthy}/{checked}",
+        "",
+        "| Source | Status | Records | Details |",
+        "| --- | --- | ---: | --- |",
+    ]
+    for dataset in safe_manifest.get("datasets", []):
+        source = str(dataset.get("source", "unknown")).replace("|", "\\|")
+        status = str(dataset.get("status", "unknown")).replace("|", "\\|")
+        record_count = dataset.get("record_count")
+        records_cell = "-" if record_count is None else str(record_count)
+        details = str(dataset.get("error") or dataset.get("note") or "ok").replace("|", "\\|")
+        lines.append(f"| `{source}` | `{status}` | {records_cell} | {details} |")
+
+    return redact_string("\n".join(lines) + "\n")
+
+
+def _write_step_summary(summary_path: str, content: str) -> None:
+    target = summary_path.strip()
+    if not target:
+        return
+    path = Path(target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(redact_string(content))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    strict = not args.allow_partial and (args.strict or not args.dry_run)
+    if args.dry_run and strict:
+        mode = "strict-dry-run"
+    elif args.dry_run:
+        mode = "dry-run"
+    elif args.allow_partial:
+        mode = "allow-partial"
+    else:
+        mode = "strict"
+
     results = [
         check_carto_tiles(),
         check_eia_api(),
@@ -364,15 +484,48 @@ def main() -> int:
         }
     )
 
-    if len(hard_errors) == len(results):
+    unhealthy = [r for r in manifest["datasets"] if r["status"] != "ok"]
+    all_errored = len(hard_errors) == len(results)
+    strict_failed = strict and bool(unhealthy)
+    failed = all_errored or strict_failed
+
+    summary_target = args.summary_file or os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_target.strip():
+        _write_step_summary(
+            summary_target,
+            format_step_summary(manifest, mode=mode, failed=failed),
+        )
+
+    if all_errored:
         print("All upstream checks failed; refusing to write manifest.", file=sys.stderr)
         return 1
 
+    if strict_failed:
+        details = "; ".join(
+            f"{item['source']} ({item['status']}: {item.get('error') or item.get('note') or 'unhealthy'})"
+            for item in unhealthy
+        )
+        print(
+            redact_string(
+                "Strict verification failed; refusing to overwrite data_manifest.json. "
+                f"Unhealthy sources ({len(unhealthy)}/{len(results)}): {details}"
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
     manifest_path = REPO_ROOT / "data_manifest.json"
+    if args.dry_run:
+        print(
+            f"Dry-run complete ({manifest['sources_healthy']}/{len(results)} healthy); "
+            f"{manifest_path} left unchanged."
+        )
+        return 0
+
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {manifest_path} ({manifest['sources_healthy']}/{len(results)} healthy)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

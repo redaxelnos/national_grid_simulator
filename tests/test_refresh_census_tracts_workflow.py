@@ -235,10 +235,12 @@ def test_empty_states_skips_validation_and_runs_full_refresh(tmp_path: Path) -> 
     ("database_url", "dry_run"),
     [
         ("postgresql://user:pass@localhost:5432/grid", "true"),
-        ("", "false"),
+        ("", "true"),
     ],
 )
-def test_dry_run_mode_behavior_preserved(tmp_path: Path, database_url: str, dry_run: str) -> None:
+def test_dry_run_mode_runs_only_with_explicit_opt_in(
+    tmp_path: Path, database_url: str, dry_run: str
+) -> None:
     result, captured_args = _run_refresh_step_script(
         tmp_path,
         database_url=database_url,
@@ -257,6 +259,35 @@ def test_dry_run_mode_behavior_preserved(tmp_path: Path, database_url: str, dry_
         "--min-rows",
         "350",
     ]
+
+
+@pytest.mark.parametrize(
+    ("database_url", "dry_run"),
+    [
+        ("", "false"),
+        ("", ""),
+        ("   ", "false"),
+        ("postgresql://USER:PASSWORD@db.example:5432/grid", "false"),
+        ("postgresql://YOUR_USER:secret@db.example:5432/grid", "false"),
+        ("postgresql://placeholder:secret@db.example:5432/grid", ""),
+    ],
+)
+def test_live_run_fails_fast_when_database_url_missing_or_placeholder(
+    tmp_path: Path, database_url: str, dry_run: str
+) -> None:
+    result, captured_args = _run_refresh_step_script(
+        tmp_path,
+        database_url=database_url,
+        dry_run=dry_run,
+        states="",
+    )
+
+    assert result.returncode == 1
+    assert "DATABASE_URL" in result.stderr
+    assert "dry_run=true" in result.stderr
+    if database_url.strip():
+        assert database_url not in result.stderr
+    assert captured_args is None
 
 
 @pytest.mark.parametrize(

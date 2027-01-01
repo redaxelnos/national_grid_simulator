@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      allow_partial:
+        description: "Allow partial/skipped checks when optional secrets are absent (manual opt-in only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,11 +40,20 @@ jobs:
           pip install -r requirements.txt
 
       - name: Verify upstream endpoints and update data_manifest.json
+        shell: bash
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          NREL_API_KEY: ${{ secrets.NREL_API_KEY }}
+          AFDC_API_KEY: ${{ secrets.AFDC_API_KEY }}
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+          ALLOW_PARTIAL: ${{ inputs.allow_partial }}
         run: |
-          python scripts/refresh_data.py
+          if [ "${ALLOW_PARTIAL:-}" = "true" ]; then
+            python scripts/refresh_data.py --allow-partial --summary-file "${GITHUB_STEP_SUMMARY:-}"
+          else
+            python scripts/refresh_data.py --strict --summary-file "${GITHUB_STEP_SUMMARY:-}"
+          fi
 
       - name: Open Pull Request for manifest updates
         uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
