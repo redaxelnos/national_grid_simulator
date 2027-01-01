@@ -311,26 +311,35 @@ def _bucket_points_for_lod(
         return df, False
 
     work = df.copy()
+    local_df = pd.DataFrame(columns=work.columns)
     if focus_point is not None:
         f_lat, f_lon = focus_point
         local_mask = ((work[lat_col] - f_lat).abs() <= 0.65) & (
             (work[lon_col] - f_lon).abs() <= 0.65
         )
         local_df = work[local_mask]
-        if len(local_df) >= 25:
+        if priority_col and priority_col in local_df.columns and len(local_df) > max_rows:
+            local_df = local_df.sort_values(priority_col, ascending=False)
+        if len(local_df) >= max_rows:
             return local_df.iloc[:max_rows].copy(), True
 
-    grid_deg = 0.08 if len(work) > 15000 else 0.04
-    work["_b_lat"] = (work[lat_col] / grid_deg).round()
-    work["_b_lon"] = (work[lon_col] / grid_deg).round()
+    remaining_budget = max_rows - len(local_df)
+    regional_work = work.drop(index=local_df.index) if not local_df.empty else work
+    grid_deg = 0.08 if len(regional_work) > 15000 else 0.04
+    regional_work = regional_work.copy()
+    regional_work["_b_lat"] = (regional_work[lat_col] / grid_deg).round()
+    regional_work["_b_lon"] = (regional_work[lon_col] / grid_deg).round()
 
-    if priority_col and priority_col in work.columns:
-        work = work.sort_values(priority_col, ascending=False)
-    bucketed = work.drop_duplicates(subset=["_b_lat", "_b_lon"], keep="first").drop(
+    if priority_col and priority_col in regional_work.columns:
+        regional_work = regional_work.sort_values(priority_col, ascending=False)
+    bucketed = regional_work.drop_duplicates(subset=["_b_lat", "_b_lon"], keep="first").drop(
         columns=["_b_lat", "_b_lon"]
     )
-    if len(bucketed) > max_rows:
-        bucketed = bucketed.iloc[:max_rows].copy()
+    if len(bucketed) > remaining_budget:
+        bucketed = bucketed.iloc[:remaining_budget].copy()
+
+    if not local_df.empty:
+        return pd.concat([local_df, bucketed], ignore_index=True).iloc[:max_rows].copy(), True
     return bucketed, True
 
 
@@ -487,6 +496,68 @@ def _ensure_arc_target_chargers_included(
     )
 
 
+def _extract_coord_set(
+    selected_site: Mapping[str, Any] | None,
+    pinned_sites: Sequence[Mapping[str, Any]] | None,
+    decimals: int = 5,
+) -> set[tuple[float, float]]:
+    """Extract normalized (lat, lon) coordinate keys for selected and pinned sites."""
+    coords: set[tuple[float, float]] = set()
+    items: list[Any] = [*(pinned_sites or ())]
+    if selected_site is not None:
+        items.append(selected_site)
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        raw_lat = item.get("source_lat", item.get("lat"))
+        raw_lon = item.get("source_lon", item.get("lon"))
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(lat) and math.isfinite(lon):
+            coords.add((round(lat, decimals), round(lon, decimals)))
+    return coords
+
+
+def _ensure_priority_candidates_included(
+    cand_render: pd.DataFrame | None,
+    candidates_df: pd.DataFrame | None,
+    selected_site: Mapping[str, Any] | None,
+    pinned_sites: Sequence[Mapping[str, Any]] | None,
+) -> pd.DataFrame | None:
+    """Ensure active selected and pinned candidate sites stay in cand_render and remain clickable."""
+    if candidates_df is None or candidates_df.empty:
+        return cand_render
+    if not {"source_lat", "source_lon"}.issubset(candidates_df.columns):
+        return cand_render
+
+    priority_coords = _extract_coord_set(selected_site, pinned_sites)
+    if not priority_coords:
+        return cand_render
+
+    all_coords = list(
+        zip(
+            pd.to_numeric(candidates_df["source_lat"], errors="coerce").round(5),
+            pd.to_numeric(candidates_df["source_lon"], errors="coerce").round(5),
+            strict=True,
+        )
+    )
+    match_mask = [coord in priority_coords for coord in all_coords]
+    if not any(match_mask):
+        return cand_render
+
+    priority_rows = candidates_df.loc[match_mask]
+    if cand_render is None or cand_render.empty:
+        return priority_rows.drop_duplicates(subset=["source_lat", "source_lon"], keep="first").copy()
+    return (
+        pd.concat([priority_rows, cand_render], ignore_index=True)
+        .drop_duplicates(subset=["source_lat", "source_lon"], keep="first")
+        .copy()
+    )
+
+
 def _append_guarded_arc_layer(
     layers: list[pdk.Layer],
     candidates_df: pd.DataFrame,
@@ -497,6 +568,8 @@ def _append_guarded_arc_layer(
     top_n_arcs: int = DEFAULT_TOP_N_ARCS,
     is_stress_mode: bool = True,
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
+    selected_site: Mapping[str, Any] | None = None,
+    pinned_sites: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     if not (
         show_arcs and show_candidates and candidates_df is not None and not candidates_df.empty
@@ -528,6 +601,20 @@ def _append_guarded_arc_layer(
     )
 
     arc_df = arc_df.sort_values(sort_col, ascending=False).copy()
+    priority_coords = _extract_coord_set(selected_site, pinned_sites)
+    if priority_coords:
+        arc_coords = list(
+            zip(
+                pd.to_numeric(arc_df["source_lat"], errors="coerce").round(5),
+                pd.to_numeric(arc_df["source_lon"], errors="coerce").round(5),
+                strict=True,
+            )
+        )
+        is_priority = pd.Series([c in priority_coords for c in arc_coords], index=arc_df.index)
+        if is_priority.any():
+            arc_df = pd.concat(
+                [arc_df.loc[is_priority], arc_df.loc[~is_priority]], ignore_index=True
+            )
     cap = min(max(1, int(top_n_arcs)), MAX_FORCED_ARCS) if force_arcs else max(1, int(top_n_arcs))
     if len(arc_df) > cap:
         arc_df = arc_df.iloc[:cap].copy()
@@ -753,7 +840,7 @@ def build_viewport_deck_layers(
             backbone = trans_render[trans_render["voltage"] >= 230]
             if not backbone.empty:
                 trans_render = backbone
-        if not uncapped_all_points and len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
+        if len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
             trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP]
         trans_layer_df = _project_layer_df(
             trans_render,
@@ -835,6 +922,8 @@ def build_viewport_deck_layers(
             top_n_arcs=top_n_arcs,
             is_stress_mode=is_stress_mode,
             basemap_style=basemap_style,
+            selected_site=selected_site,
+            pinned_sites=pinned_sites,
         )
         _append_pinned_sites_highlight_layer(
             layers, pinned_sites, lod_notes, basemap_style=basemap_style
@@ -871,6 +960,19 @@ def build_viewport_deck_layers(
         )
         lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
 
+    cand_render = _ensure_priority_candidates_included(
+        cand_render=cand_render,
+        candidates_df=candidates_df,
+        selected_site=selected_site,
+        pinned_sites=pinned_sites,
+    )
+
+    effective_top_n_arcs = (
+        min(int(top_n_arcs), 350)
+        if (uncapped_all_points and cand_render is not None and len(cand_render) > 5000)
+        else int(top_n_arcs)
+    )
+
     _append_guarded_arc_layer(
         layers=layers,
         candidates_df=cand_render,
@@ -878,9 +980,11 @@ def build_viewport_deck_layers(
         show_candidates=show_candidates,
         force_arcs=force_arcs,
         lod_notes=lod_notes,
-        top_n_arcs=top_n_arcs,
+        top_n_arcs=effective_top_n_arcs,
         is_stress_mode=is_stress_mode,
         basemap_style=basemap_style,
+        selected_site=selected_site,
+        pinned_sites=pinned_sites,
     )
 
     if show_chargers and lod_notes["bucketed"]:

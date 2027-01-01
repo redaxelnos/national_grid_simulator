@@ -624,6 +624,11 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         value=False,
         help=f"Overrides the safe ArcLayer guard up to {MAX_FORCED_ARCS:,} top-impact arcs.",
     )
+    if uncapped_all_points and force_arcs:
+        s.sidebar.caption(
+            "WebGL safety guard active: high-density uncapped views cap transmission "
+            "polylines and impact arcs automatically to prevent mobile canvas loss."
+        )
 
     s.sidebar.markdown("---")
     render_heading(
@@ -691,10 +696,13 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         value=not env_lookup_disabled,
         disabled=env_lookup_disabled,
     )
+    if "j40_filter" in s.session_state:
+        s.session_state["j40_filter"] = bool(s.session_state["j40_filter"])
+    j40_kwargs: dict[str, Any] = {} if "j40_filter" in s.session_state else {"value": False}
     j40_filter = s.sidebar.checkbox(
         "Isolate Justice40 Disadvantaged Community Sites",
-        value=False,
         key="j40_filter",
+        **j40_kwargs,
     )
 
     s.sidebar.markdown("---")
@@ -705,29 +713,57 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         emoji="🏆",
         container=s.sidebar,
     )
+    for _w_key, _w_default in (
+        ("weight_ev_desert", int(DEFAULT_WEIGHTS["ev_desert"])),
+        ("weight_grid_proximity", int(DEFAULT_WEIGHTS["grid_proximity"])),
+        ("weight_justice40", int(DEFAULT_WEIGHTS["justice40"])),
+    ):
+        if _w_key in s.session_state:
+            try:
+                s.session_state[_w_key] = max(
+                    0, min(100, int(round(float(s.session_state[_w_key]))))
+                )
+            except (TypeError, ValueError):
+                s.session_state[_w_key] = _w_default
+
+    w_ev_desert_kwargs: dict[str, Any] = (
+        {}
+        if "weight_ev_desert" in s.session_state
+        else {"value": int(DEFAULT_WEIGHTS["ev_desert"])}
+    )
     w_ev_desert = s.sidebar.slider(
         "EV Desert Distance Weight",
-        0,
-        100,
-        int(DEFAULT_WEIGHTS["ev_desert"]),
+        min_value=0,
+        max_value=100,
         step=5,
         key="weight_ev_desert",
+        **w_ev_desert_kwargs,
+    )
+    w_grid_proximity_kwargs: dict[str, Any] = (
+        {}
+        if "weight_grid_proximity" in s.session_state
+        else {"value": int(DEFAULT_WEIGHTS["grid_proximity"])}
     )
     w_grid_proximity = s.sidebar.slider(
         "Grid Proximity & Low Stress Weight",
-        0,
-        100,
-        int(DEFAULT_WEIGHTS["grid_proximity"]),
+        min_value=0,
+        max_value=100,
         step=5,
         key="weight_grid_proximity",
+        **w_grid_proximity_kwargs,
+    )
+    w_justice40_kwargs: dict[str, Any] = (
+        {}
+        if "weight_justice40" in s.session_state
+        else {"value": int(DEFAULT_WEIGHTS["justice40"])}
     )
     w_justice40 = s.sidebar.slider(
         "Justice40 DAC Equity Weight",
-        0,
-        100,
-        int(DEFAULT_WEIGHTS["justice40"]),
+        min_value=0,
+        max_value=100,
         step=5,
         key="weight_justice40",
+        **w_justice40_kwargs,
     )
     shortlist_weights = {
         "ev_desert": float(w_ev_desert),
