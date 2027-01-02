@@ -719,3 +719,95 @@ render_site_dossier(
         in all_info_after
     )
     assert "Justice40 DAC" not in all_info_after
+
+
+def test_resolve_commercial_electricity_rate_precedence_and_retail_derivation():
+    """Shared commercial rate resolver applies user override > EIA state > ISO > national default."""
+    import pytest
+
+    from grid_domain.payback import (
+        DEFAULT_NATIONAL_UTILITY_RATE_KWH,
+        ISO_COMMERCIAL_RATE_PRESETS,
+        FinancialAssumptions,
+        compute_site_financial_summary,
+        derive_default_retail_price_kwh,
+        resolve_commercial_electricity_rate,
+    )
+
+    # 1. Explicit user override takes precedence and drives default retail price
+    override = resolve_commercial_electricity_rate(
+        iso_code="CISO",
+        state_abbr="CA",
+        tract_geoid="06019001407",
+        utility_cost_kwh=0.31,
+        retail_price_kwh=None,
+    )
+    assert override.utility_cost_kwh == pytest.approx(0.31, abs=1e-6)
+    assert override.retail_price_kwh == pytest.approx(0.56, abs=1e-6)
+    assert override.rate_source == "User Override"
+
+    # 2. Bundled EIA state rate via tract_geoid (AL and CA) overrides ISO preset
+    al_rate = resolve_commercial_electricity_rate(
+        iso_code="MISO",
+        tract_geoid="01003011202",
+    )
+    assert al_rate.rate_source == "EIA API v2 Retail Sales"
+    assert al_rate.utility_cost_kwh == pytest.approx(0.1624, abs=1e-4)
+    assert al_rate.retail_price_kwh == derive_default_retail_price_kwh(al_rate.utility_cost_kwh)
+
+    ca_rate = resolve_commercial_electricity_rate(
+        iso_code="CISO",
+        tract_geoid="06019001407",
+    )
+    assert ca_rate.rate_source == "EIA API v2 Retail Sales"
+    assert ca_rate.utility_cost_kwh == pytest.approx(0.2760, abs=1e-4)
+    assert ca_rate.retail_price_kwh == pytest.approx(0.53, abs=1e-4)
+
+    # 3. ISO preset fallback when no state_abbr or tract_geoid is provided
+    iso_fallback = resolve_commercial_electricity_rate(iso_code="PJM")
+    assert iso_fallback.rate_source == "ISO Commercial Preset"
+    assert iso_fallback.utility_cost_kwh == pytest.approx(
+        ISO_COMMERCIAL_RATE_PRESETS["PJM"], abs=1e-6
+    )
+
+    # 4. National default fallback when ISO and state are unknown
+    nat_fallback = resolve_commercial_electricity_rate(iso_code="UNKNOWN")
+    assert nat_fallback.rate_source == "National Default"
+    assert nat_fallback.utility_cost_kwh == pytest.approx(
+        DEFAULT_NATIONAL_UTILITY_RATE_KWH, abs=1e-6
+    )
+
+    # 5. Verified federal_intel.tariff overrides bundled EIA rate unless user override is set
+    site = {
+        "site_title": "CA Tariff Override Site",
+        "site_iso_code": "CISO",
+        "tract_geoid": "06019001407",
+        "dist_miles": 2.5,
+        "real_grid_stress": 60.0,
+        "is_30c_eligible": True,
+    }
+    verified_intel = {
+        "tariff": {
+            "status": "VERIFIED",
+            "source": "OpenEI URDB v8",
+            "vintage": "2026-12",
+            "energy_rate_kwh": 0.34,
+            "demand_charge_kw": 25.0,
+            "fixed_monthly_charge": 150.0,
+        }
+    }
+    summary_verified = compute_site_financial_summary(
+        site, assumptions=None, federal_intel=verified_intel
+    )
+    assert summary_verified["utility_cost_kwh"] == pytest.approx(0.34, abs=1e-4)
+    assert summary_verified["retail_price_kwh"] == pytest.approx(0.59, abs=1e-4)
+    assert summary_verified["tariff_source"] == "OpenEI URDB v8"
+    assert summary_verified["tariff_vintage"] == "2026-12"
+
+    summary_user_override = compute_site_financial_summary(
+        site,
+        assumptions=FinancialAssumptions(utility_cost_kwh=0.18, retail_price_kwh=0.52),
+        federal_intel=verified_intel,
+    )
+    assert summary_user_override["utility_cost_kwh"] == pytest.approx(0.18, abs=1e-4)
+    assert summary_user_override["retail_price_kwh"] == pytest.approx(0.52, abs=1e-4)

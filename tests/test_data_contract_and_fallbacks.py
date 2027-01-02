@@ -115,3 +115,42 @@ def test_payback_and_data_access_tag_degraded_provenance() -> None:
     app_src = (REPO_ROOT / "national_grid_simulator.py").read_text(encoding="utf-8")
     assert "_render_contract_provenance_banner" in app_src
     assert "portfolio_data_contract.runtime" in app_src
+
+
+def test_ci_and_data_contract_workflows_isolate_main_pushes_and_split_postgis_gates() -> None:
+    import yaml
+
+    ci_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    dc_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "data-contract-check.yml").read_text("utf-8")
+    )
+
+    for wf_name, wf in (("ci.yml", ci_wf), ("data-contract-check.yml", dc_wf)):
+        triggers = wf.get("on", wf.get(True, {}))
+        assert "merge_group" in triggers, f"{wf_name} missing merge_group trigger"
+        concurrency = wf.get("concurrency") or {}
+        group = str(concurrency.get("group", ""))
+        assert "github.sha" in group, f"{wf_name} concurrency.group must isolate pushes by SHA"
+        assert "pull_request" in group, (
+            f"{wf_name} concurrency.group must scope ref grouping to PRs"
+        )
+        assert concurrency.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}"
+
+    jobs = dc_wf.get("jobs") or {}
+    assert "validate-offline-contract" in jobs
+    assert "validate-postgis-health" in jobs
+
+    offline_steps = "\n".join(
+        str(step.get("run", "")) for step in jobs["validate-offline-contract"].get("steps") or []
+    )
+    assert "--check-postgis" not in offline_steps
+    assert "validate-data-contract" in offline_steps
+
+    postgis_job = jobs["validate-postgis-health"]
+    postgis_if = str(postgis_job.get("if", ""))
+    assert "schedule" in postgis_if
+    assert "workflow_dispatch" in postgis_if
+    postgis_steps = "\n".join(str(step.get("run", "")) for step in postgis_job.get("steps") or [])
+    assert "--check-postgis" in postgis_steps
+    assert "transmission_lines" in postgis_steps
+    assert "cejst_tracts" in postgis_steps

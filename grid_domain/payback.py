@@ -210,6 +210,124 @@ def _safe_float(value: Any, default: float) -> float:
     return parsed
 
 
+@dataclass(frozen=True)
+class ResolvedCommercialRate:
+    """Resolved commercial volumetric electricity rate, provenance, and default retail price."""
+
+    utility_cost_kwh: float
+    retail_price_kwh: float
+    rate_source: str
+    rate_vintage: str = ""
+
+
+def derive_default_retail_price_kwh(utility_cost_kwh: float) -> float:
+    """Derive default public DCFC retail price ($/kWh) from the resolved utility rate."""
+    return round(max(DEFAULT_RETAIL_PRICE_KWH, max(0.0, float(utility_cost_kwh)) + 0.25), 2)
+
+
+def _resolve_state_abbr(state_abbr: Any = None, tract_geoid: Any = None) -> str:
+    """Resolve a 2-letter USPS state abbreviation from explicit state_abbr or tract_geoid."""
+    if state_abbr is not None and not (isinstance(state_abbr, float) and math.isnan(state_abbr)):
+        raw_state = str(state_abbr).strip().upper()
+        if raw_state:
+            return raw_state
+    if (
+        tract_geoid is not None
+        and not (isinstance(tract_geoid, float) and math.isnan(tract_geoid))
+        and _federal_benchmarks is not None
+    ):
+        digits = "".join(ch for ch in str(tract_geoid) if ch.isdigit())
+        if len(digits) >= 2:
+            return str(_federal_benchmarks.STATE_FIPS_TO_ABBR.get(digits[:2], ""))
+    return ""
+
+
+def build_eia_state_rate_lookup(
+    state_rates: Mapping[str, Any] | None = None,
+) -> dict[str, tuple[float, str]]:
+    """Build ``{STATE_ABBR: (price_usd_kwh, period)}`` from bundled EIA commercial rates."""
+    if state_rates is None:
+        if _federal_benchmarks is None:
+            return {}
+        _, loaded_rates, _ = _federal_benchmarks.load_local_federal_artifacts()
+        state_rates = loaded_rates
+
+    lookup: dict[str, tuple[float, str]] = {}
+    for st_key, rec in (state_rates or {}).items():
+        if not isinstance(rec, Mapping):
+            continue
+        try:
+            p_usd = float(rec.get("price_usd_kwh"))
+            if math.isfinite(p_usd) and p_usd > 0:
+                period = str(rec.get("period") or "").strip()
+                lookup[str(st_key).strip().upper()] = (round(p_usd, 4), period)
+        except (TypeError, ValueError):
+            continue
+    return lookup
+
+
+def resolve_commercial_electricity_rate(
+    *,
+    iso_code: str | None = None,
+    state_abbr: Any = None,
+    tract_geoid: Any = None,
+    utility_cost_kwh: float | None = None,
+    retail_price_kwh: float | None = None,
+    eia_rate_lookup: Mapping[str, tuple[float, str]] | None = None,
+) -> ResolvedCommercialRate:
+    """Resolve commercial electricity rate ($/kWh), provenance, and default retail price.
+
+    Precedence for ``utility_cost_kwh``:
+      1. Explicit user override (``"User Override"``).
+      2. Bundled EIA state commercial rate from ``data/state_commercial_rates.json``
+         when ``state_abbr`` or ``tract_geoid`` maps to a state rate
+         (``"EIA API v2 Retail Sales"``).
+      3. Regional ``ISO_COMMERCIAL_RATE_PRESETS`` (``"ISO Commercial Preset"``).
+      4. ``DEFAULT_NATIONAL_UTILITY_RATE_KWH`` (``"National Default"``).
+
+    When ``retail_price_kwh`` is unset, derives it from the resolved utility rate via
+    ``derive_default_retail_price_kwh``.
+    """
+    if utility_cost_kwh is not None:
+        resolved_utility = max(0.0, float(utility_cost_kwh))
+        rate_source = "User Override"
+        rate_vintage = ""
+    else:
+        resolved_state = _resolve_state_abbr(state_abbr=state_abbr, tract_geoid=tract_geoid)
+        eia_hit: tuple[float, str] | None = None
+        if resolved_state:
+            lookup = (
+                eia_rate_lookup if eia_rate_lookup is not None else build_eia_state_rate_lookup()
+            )
+            eia_hit = lookup.get(resolved_state)
+
+        if eia_hit is not None:
+            resolved_utility, rate_vintage = eia_hit
+            rate_source = "EIA API v2 Retail Sales"
+        else:
+            normalized_iso = str(iso_code or "").strip().upper()
+            if normalized_iso in ISO_COMMERCIAL_RATE_PRESETS:
+                resolved_utility = float(ISO_COMMERCIAL_RATE_PRESETS[normalized_iso])
+                rate_source = "ISO Commercial Preset"
+                rate_vintage = ""
+            else:
+                resolved_utility = float(DEFAULT_NATIONAL_UTILITY_RATE_KWH)
+                rate_source = "National Default"
+                rate_vintage = ""
+
+    resolved_retail = (
+        max(0.0, float(retail_price_kwh))
+        if retail_price_kwh is not None
+        else derive_default_retail_price_kwh(resolved_utility)
+    )
+    return ResolvedCommercialRate(
+        utility_cost_kwh=resolved_utility,
+        retail_price_kwh=resolved_retail,
+        rate_source=rate_source,
+        rate_vintage=rate_vintage,
+    )
+
+
 def estimate_national_site_defaults(dist_miles: Any, iso_code: str | None) -> dict[str, Any]:
     """Return editable utilization and commercial electricity tariff planning defaults.
 
@@ -792,16 +910,14 @@ def compute_site_financial_summary(
         if cfg.utilization_pct is not None
         else float(site_defaults["utilization_pct"])
     )
-    retail_price_kwh = (
-        cfg.retail_price_kwh
-        if cfg.retail_price_kwh is not None
-        else float(site_defaults["retail_price_kwh"])
+    resolved_rate = resolve_commercial_electricity_rate(
+        iso_code=iso_code,
+        state_abbr=site.get("state_abbr"),
+        tract_geoid=site.get("tract_geoid"),
+        utility_cost_kwh=cfg.utility_cost_kwh,
+        retail_price_kwh=cfg.retail_price_kwh,
     )
-    utility_cost_kwh = (
-        cfg.utility_cost_kwh
-        if cfg.utility_cost_kwh is not None
-        else float(site_defaults["utility_rate_kwh"])
-    )
+    utility_cost_kwh = resolved_rate.utility_cost_kwh
     demand_charge_kw_mo = (
         float(cfg.demand_charge_kw_mo)
         if cfg.demand_charge_kw_mo is not None
@@ -814,8 +930,8 @@ def compute_site_financial_summary(
     )
     monthly_fixed_utility = float(cfg.monthly_fixed_utility_charge)
 
-    tariff_source = "ISO Commercial Preset"
-    tariff_vintage = ""
+    tariff_source = resolved_rate.rate_source
+    tariff_vintage = resolved_rate.rate_vintage
     if federal_intel is not None:
         t_obj = (
             federal_intel.get("tariff")
@@ -870,6 +986,12 @@ def compute_site_financial_summary(
                     and math.isfinite(float(t_fix))
                 ):
                     monthly_fixed_utility = max(0.0, float(t_fix))
+
+    retail_price_kwh = (
+        max(0.0, float(cfg.retail_price_kwh))
+        if cfg.retail_price_kwh is not None
+        else derive_default_retail_price_kwh(utility_cost_kwh)
+    )
 
     payback = calculate_payback_metrics(
         ports=cfg.ports,
