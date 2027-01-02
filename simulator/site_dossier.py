@@ -66,6 +66,15 @@ except ImportError:
     _federal_benchmarks = None
 
 
+@st.cache_resource(show_spinner=False)
+def _get_federal_http_session() -> Any:
+    if _federal_benchmarks is None:
+        return None
+    return _federal_benchmarks.create_federal_http_session(
+        pool_size=_federal_benchmarks.DEFAULT_FEDERAL_BATCH_MAX_WORKERS
+    )
+
+
 @dataclass(frozen=True)
 class SiteIndex:
     """Immutable lightweight columnar index of candidate sites and active EV hubs."""
@@ -1287,13 +1296,14 @@ def _render_comparison_panel(
                             rfp_cache = st.session_state.setdefault(
                                 "comparison_rfp_intel_cache", {}
                             )
-                            for site, fin in zip(basket, fin_list, strict=True):
-                                s_key = make_site_key(site)
-                                rfp_cache[s_key] = (
-                                    _federal_benchmarks.evaluate_site_federal_intelligence(
-                                        site, financials=fin, allow_live_api=True
-                                    )
-                                )
+                            batch_results = _federal_benchmarks.evaluate_sites_federal_intelligence(
+                                basket,
+                                financials_list=fin_list,
+                                allow_live_api=True,
+                                session=_get_federal_http_session(),
+                            )
+                            for site, intel in zip(basket, batch_results, strict=True):
+                                rfp_cache[make_site_key(site)] = intel
                         st.rerun()
                 with info_col:
                     st.caption(

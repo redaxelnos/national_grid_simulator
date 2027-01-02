@@ -61,6 +61,15 @@ except ImportError:
     _federal_benchmarks = None
 
 
+@st.cache_resource(show_spinner=False)
+def _get_federal_http_session() -> Any:
+    if _federal_benchmarks is None:
+        return None
+    return _federal_benchmarks.create_federal_http_session(
+        pool_size=_federal_benchmarks.DEFAULT_FEDERAL_BATCH_MAX_WORKERS
+    )
+
+
 def _safe_float(value: Any, default: float) -> float:
     if value is None or isinstance(value, bool):
         return float(default)
@@ -1547,6 +1556,7 @@ def _render_candidate_dossier(
                                 rfp_lookup_site,
                                 financials=baseline_fin_for_intel,
                                 allow_live_api=True,
+                                session=_get_federal_http_session(),
                             )
                             site_rfp_cache[site_widget_key] = live_intel
                         st.rerun()
