@@ -32,7 +32,12 @@ from grid_domain import (
     KPI_CRITICAL_STRESS_SITES,
     KPI_EV_DESERT_SITES,
     STRESS_CRITICAL_THRESHOLD,
+    TELEMETRY_FRESHNESS_LIVE,
+    TELEMETRY_FRESHNESS_REFRESHING,
+    TELEMETRY_FRESHNESS_STALE,
     EIATelemetryManager,
+    EIATelemetryReading,
+    TelemetryFreshness,
     classify_distance_tiers,
     classify_stress_tiers,
     compute_grid_stresses,
@@ -40,6 +45,7 @@ from grid_domain import (
     fetch_loads_for_iso_codes,
     format_distance,
     format_stress_index,
+    infer_telemetry_freshness,
     is_unmapped_iso,
     probe_eia_region_load,
     redact_eia_secret,
@@ -1576,10 +1582,15 @@ def _fetch_eia_cached(respondent: str) -> tuple[float, bool, str]:
 _fetch_eia_cached.clear = _clear_eia_cache  # type: ignore[attr-defined]
 
 
+def fetch_real_time_grid_load_reading(respondent: str) -> EIATelemetryReading:
+    """Return a typed in-memory EIA-930 reading immediately and refresh in background."""
+    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
+    return get_eia_telemetry_manager().get_load_reading(respondent, probe_fn=probe_fn)
+
+
 def fetch_real_time_grid_load(respondent: str) -> tuple[float, bool, str]:
     """Return the latest in-memory EIA-930 snapshot immediately and refresh in background."""
-    probe_fn = _resolve_hook("probe_eia_endpoint", probe_eia_endpoint, _ORIG_PROBE_EIA_ENDPOINT)
-    return get_eia_telemetry_manager().get_load(respondent, probe_fn=probe_fn)
+    return fetch_real_time_grid_load_reading(respondent).as_tuple()
 
 
 fetch_real_time_grid_load._is_nonblocking_snapshot_reader = True  # type: ignore[attr-defined]
@@ -1596,11 +1607,22 @@ def run_eia_diagnostic_probe(respondent: str) -> dict[str, Any]:
     return get_eia_telemetry_manager().run_diagnostic_probe(respondent, probe_fn=probe_fn)
 
 
-def format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
+def format_load_display(
+    load_pct: float,
+    is_live: bool,
+    iso_code: str,
+    source: str = "",
+    freshness: TelemetryFreshness | None = None,
+) -> str:
     if is_unmapped_iso(iso_code):
         return f"{load_pct:.1f}% (Baseline — Unmapped Balancing Authority)"
-    if is_live:
+    resolved = infer_telemetry_freshness(is_live, source, freshness)
+    if resolved == TELEMETRY_FRESHNESS_LIVE:
         return f"{load_pct:.1f}% (Live EIA-930)"
+    if resolved == TELEMETRY_FRESHNESS_STALE:
+        return f"{load_pct:.1f}% (Stale EIA-930)"
+    if resolved == TELEMETRY_FRESHNESS_REFRESHING:
+        return f"{load_pct:.1f}% (Refreshing EIA-930)"
     return f"{load_pct:.1f}% (Baseline Fallback)"
 
 
@@ -1654,13 +1676,18 @@ def enrich_candidate_sites(
     load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
     load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
     load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_freshness_by_iso = {
+        code: infer_telemetry_freshness(vals[1], vals[2]) for code, vals in iso_loads.items()
+    }
     load_display_by_iso = {
-        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+        code: format_load_display(vals[0], vals[1], code, vals[2])
+        for code, vals in iso_loads.items()
     }
 
     enriched["site_region_load"] = enriched["site_iso_code"].map(load_pct_by_iso)
     enriched["site_load_is_live"] = enriched["site_iso_code"].map(load_live_by_iso)
     enriched["site_load_source"] = enriched["site_iso_code"].map(load_source_by_iso)
+    enriched["site_load_freshness"] = enriched["site_iso_code"].map(load_freshness_by_iso)
     enriched["site_load_display"] = enriched["site_iso_code"].map(load_display_by_iso)
 
     enriched["real_grid_stress"] = compute_grid_stresses(
@@ -1810,13 +1837,18 @@ def enrich_active_chargers(
     load_pct_by_iso = {code: vals[0] for code, vals in iso_loads.items()}
     load_live_by_iso = {code: vals[1] for code, vals in iso_loads.items()}
     load_source_by_iso = {code: vals[2] for code, vals in iso_loads.items()}
+    load_freshness_by_iso = {
+        code: infer_telemetry_freshness(vals[1], vals[2]) for code, vals in iso_loads.items()
+    }
     load_display_by_iso = {
-        code: format_load_display(vals[0], vals[1], code) for code, vals in iso_loads.items()
+        code: format_load_display(vals[0], vals[1], code, vals[2])
+        for code, vals in iso_loads.items()
     }
 
     out["site_region_load"] = out["site_iso_code"].map(load_pct_by_iso)
     out["site_load_is_live"] = out["site_iso_code"].map(load_live_by_iso)
     out["site_load_source"] = out["site_iso_code"].map(load_source_by_iso)
+    out["site_load_freshness"] = out["site_iso_code"].map(load_freshness_by_iso)
     out["site_load_display"] = out["site_iso_code"].map(load_display_by_iso)
 
     if "ev_network" in out.columns:

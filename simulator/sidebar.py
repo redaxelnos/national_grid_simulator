@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import MutableMapping
+import time
+from collections.abc import Callable, Iterable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,7 +57,13 @@ from grid_domain import (
     CONTROL_UPLOAD_CUSTOM_SITES,
     ISO_FOOTPRINTS,
     SHARED_METHODOLOGY_SECTIONS,
+    TELEMETRY_FRESHNESS_LIVE,
+    TELEMETRY_FRESHNESS_REFRESHING,
+    TELEMETRY_FRESHNESS_STALE,
     VISUAL_MODES,
+    TelemetryFreshness,
+    infer_telemetry_freshness,
+    is_unmapped_iso,
 )
 from shortlist_utils import DEFAULT_WEIGHTS
 from simulator.data_access import (
@@ -66,6 +73,7 @@ from simulator.data_access import (
     _get_secret,
     geocode_location,
     get_eia_diagnostics,
+    get_eia_telemetry_manager,
     is_lookup_disabled_by_env,
     run_eia_diagnostic_probe,
 )
@@ -1462,15 +1470,213 @@ def render_sidebar_manifest_freshness(
     return summary
 
 
+TELEMETRY_POLL_INTERVAL_SECONDS: float = 3.0
+TELEMETRY_POLL_MAX_SECONDS: float = 15.0
+TELEMETRY_POLL_STATE_KEY: str = "_eia_cold_start_poll_state"
+
+
+def get_pending_telemetry_isos(
+    iso_codes: Iterable[str],
+    *,
+    iso_loads: dict[str, tuple[float, bool, str]] | None = None,
+    manager: Any = None,
+) -> tuple[str, ...]:
+    """Return sorted unique mapped ISO codes that are currently refreshing or in-flight."""
+    mgr = get_eia_telemetry_manager() if manager is None else manager
+    loads = iso_loads or {}
+    pending: list[str] = []
+    seen: set[str] = set()
+    for raw_code in iso_codes:
+        code = str(raw_code or "").strip().upper()
+        if not code or is_unmapped_iso(code) or code in seen:
+            continue
+        seen.add(code)
+        in_flight = bool(mgr.is_in_flight(code)) if hasattr(mgr, "is_in_flight") else False
+        is_refreshing = False
+        if code in loads:
+            _load_val, is_live, source = loads[code]
+            is_refreshing = (
+                infer_telemetry_freshness(is_live, source) == TELEMETRY_FRESHNESS_REFRESHING
+            )
+        if in_flight or is_refreshing:
+            pending.append(code)
+    return tuple(sorted(pending))
+
+
+def evaluate_telemetry_poll_tick(
+    pending_isos: tuple[str, ...],
+    *,
+    session_state: MutableMapping[str, Any],
+    manager: Any = None,
+    clock: Callable[[], float] = time.monotonic,
+    max_duration: float = TELEMETRY_POLL_MAX_SECONDS,
+) -> tuple[bool, bool]:
+    """Evaluate one cold-start poll tick and return ``(should_rerun_app, should_stop_polling)``."""
+    if not pending_isos:
+        session_state.pop(TELEMETRY_POLL_STATE_KEY, None)
+        return (False, True)
+
+    mgr = get_eia_telemetry_manager() if manager is None else manager
+    now = float(clock())
+    state = session_state.get(TELEMETRY_POLL_STATE_KEY)
+    if not isinstance(state, dict) or state.get("scope") != pending_isos:
+        state = {
+            "scope": pending_isos,
+            "started_at": now,
+            "exhausted": False,
+            "polls": 0,
+        }
+        session_state[TELEMETRY_POLL_STATE_KEY] = state
+
+    if state.get("exhausted"):
+        return (False, True)
+
+    still_in_flight = [
+        code
+        for code in pending_isos
+        if hasattr(mgr, "is_in_flight") and bool(mgr.is_in_flight(code))
+    ]
+    elapsed = max(0.0, now - float(state["started_at"]))
+    prior_polls = int(state.get("polls", 0))
+    state["polls"] = prior_polls + 1
+
+    if not still_in_flight:
+        has_completed_probe = any(
+            isinstance(mgr.get_diagnostics(code), dict)
+            and mgr.get_diagnostics(code).get("last_probe_utc") is not None
+            for code in pending_isos
+            if hasattr(mgr, "get_diagnostics")
+        )
+        if prior_polls > 0 or has_completed_probe:
+            session_state.pop(TELEMETRY_POLL_STATE_KEY, None)
+            return (True, True)
+        state["exhausted"] = True
+        return (False, True)
+
+    if elapsed >= max(0.0, float(max_duration)):
+        state["exhausted"] = True
+        return (True, True)
+
+    return (False, False)
+
+
+def render_telemetry_cold_start_poller(
+    active_iso_codes: Iterable[str],
+    *,
+    iso_loads: dict[str, tuple[float, bool, str]] | None = None,
+    st_mod: Any = None,
+    manager: Any = None,
+    clock: Callable[[], float] = time.monotonic,
+    poll_interval: float = TELEMETRY_POLL_INTERVAL_SECONDS,
+    max_duration: float = TELEMETRY_POLL_MAX_SECONDS,
+) -> bool:
+    """Mount a bounded ``@st.fragment(run_every=...)`` poller while active ISOs are refreshing.
+
+    Returns ``True`` when the polling fragment is mounted, ``False`` when no active ISO
+    needs polling or when the poll budget has already been exhausted.
+    """
+    s = st if st_mod is None else st_mod
+    mgr = get_eia_telemetry_manager() if manager is None else manager
+    session_state = getattr(s, "session_state", None)
+    if not isinstance(session_state, MutableMapping):
+        return False
+
+    pending_isos = get_pending_telemetry_isos(
+        active_iso_codes,
+        iso_loads=iso_loads,
+        manager=mgr,
+    )
+    if not pending_isos:
+        session_state.pop(TELEMETRY_POLL_STATE_KEY, None)
+        return False
+
+    existing_state = session_state.get(TELEMETRY_POLL_STATE_KEY)
+    if (
+        isinstance(existing_state, dict)
+        and existing_state.get("scope") == pending_isos
+        and existing_state.get("exhausted")
+    ):
+        return False
+
+    if not isinstance(existing_state, dict) or existing_state.get("scope") != pending_isos:
+        session_state[TELEMETRY_POLL_STATE_KEY] = {
+            "scope": pending_isos,
+            "started_at": float(clock()),
+            "exhausted": False,
+            "polls": 0,
+        }
+
+    fragment_decorator = getattr(s, "fragment", None)
+    if not callable(fragment_decorator):
+        return False
+
+    @fragment_decorator(run_every=poll_interval)
+    def _cold_start_telemetry_poller() -> None:
+        should_rerun, _should_stop = evaluate_telemetry_poll_tick(
+            pending_isos,
+            session_state=session_state,
+            manager=mgr,
+            clock=clock,
+            max_duration=max_duration,
+        )
+        if should_rerun:
+            try:
+                s.rerun(scope="app")
+            except TypeError:
+                s.rerun()
+
+    _cold_start_telemetry_poller()
+    return True
+
+
 def render_sidebar_telemetry_status(
     primary_iso_code: str,
     primary_load: float,
     primary_is_live: bool,
     primary_load_source: str,
     st_mod: Any = None,
+    *,
+    primary_freshness: TelemetryFreshness | None = None,
 ) -> None:
-    """Render live or fallback EIA-930 telemetry badge and optional diagnostics in the sidebar."""
+    """Render EIA-930 telemetry freshness badge, manual refresh button, and optional diagnostics."""
     s = st if st_mod is None else st_mod
+    freshness = infer_telemetry_freshness(primary_is_live, primary_load_source, primary_freshness)
+
+    if freshness == TELEMETRY_FRESHNESS_LIVE:
+        badge_html = (
+            f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): "
+            f"{primary_load:.1f}%</span>"
+        )
+    elif freshness == TELEMETRY_FRESHNESS_STALE:
+        badge_html = (
+            f"<span class='stale-badge'>STALE CACHE ({primary_iso_code}): "
+            f"{primary_load:.1f}%</span>"
+        )
+    elif freshness == TELEMETRY_FRESHNESS_REFRESHING:
+        badge_html = (
+            f"<span class='refreshing-badge'>REFRESHING EIA-930 ({primary_iso_code}): "
+            f"{primary_load:.1f}%</span>"
+        )
+    else:
+        badge_html = f"<span class='fallback-badge'>FALLBACK LOAD: {primary_load:.1f}%</span>"
+
+    s.sidebar.markdown(badge_html, unsafe_allow_html=True)
+    s.sidebar.caption(primary_load_source)
+
+    if (
+        s.sidebar.button(
+            "Refresh Telemetry",
+            key="refresh_eia_cache_btn",
+            width="stretch",
+        )
+        is True
+    ):
+        _fetch_eia_cached.clear()
+        session_state = getattr(s, "session_state", None)
+        if isinstance(session_state, MutableMapping):
+            session_state.pop(TELEMETRY_POLL_STATE_KEY, None)
+        s.rerun()
+
     show_eia_debug = str(_get_secret("EIA_DEBUG", "false")).strip().lower() in {
         "1",
         "true",
@@ -1479,9 +1685,6 @@ def render_sidebar_telemetry_status(
     }
     if show_eia_debug:
         with s.sidebar.expander("EIA-930 Diagnostics", expanded=False):
-            if s.button("Refresh EIA-930 Cache", key="refresh_eia_cache_btn", width="stretch"):
-                _fetch_eia_cached.clear()
-                s.rerun()
             if s.button(
                 "🩺 Run On-Demand Diagnostic Probe",
                 key="run_eia_probe_btn",
@@ -1491,18 +1694,5 @@ def render_sidebar_telemetry_status(
             else:
                 probe_res = get_eia_diagnostics(primary_iso_code)
             s.json(probe_res)
-
-    if not primary_is_live:
-        s.sidebar.markdown(
-            f"<span class='fallback-badge'>FALLBACK LOAD: {primary_load:.1f}%</span>",
-            unsafe_allow_html=True,
-        )
-        s.sidebar.caption(primary_load_source)
-    else:
-        s.sidebar.markdown(
-            f"<span class='live-badge'>LIVE EIA-930 LOAD ({primary_iso_code}): {primary_load:.1f}%</span>",
-            unsafe_allow_html=True,
-        )
-        s.sidebar.caption(primary_load_source)
 
     render_sidebar_manifest_freshness(st_mod=s)

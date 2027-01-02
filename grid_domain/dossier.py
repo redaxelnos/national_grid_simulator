@@ -18,7 +18,16 @@ from a11y_helpers import (
 )
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
 from grid_domain.html_briefs import render_site_brief_html
-from grid_domain.iso import get_or_fetch_iso_load, is_unmapped_iso, resolve_site_iso
+from grid_domain.iso import (
+    TELEMETRY_FRESHNESS_LIVE,
+    TELEMETRY_FRESHNESS_REFRESHING,
+    TELEMETRY_FRESHNESS_STALE,
+    TelemetryFreshness,
+    get_or_fetch_iso_load,
+    infer_telemetry_freshness,
+    is_unmapped_iso,
+    resolve_site_iso,
+)
 from grid_domain.metrics import (
     STRESS_CRITICAL_THRESHOLD,
     STRESS_MODERATE_THRESHOLD,
@@ -168,10 +177,23 @@ def _render_catchment_card_html(
     )
 
 
-def _format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
+def _format_load_display(
+    load_pct: float,
+    is_live: bool,
+    iso_code: str,
+    source: str = "",
+    freshness: TelemetryFreshness | None = None,
+) -> str:
     if is_unmapped_iso(iso_code):
         return f"{load_pct:.1f}% (Baseline — Unmapped BA)"
-    return f"{load_pct:.1f}% (Live EIA)" if is_live else f"{load_pct:.1f}% (Fallback Baseline)"
+    resolved = infer_telemetry_freshness(is_live, source, freshness)
+    if resolved == TELEMETRY_FRESHNESS_LIVE:
+        return f"{load_pct:.1f}% (Live EIA-930)"
+    if resolved == TELEMETRY_FRESHNESS_STALE:
+        return f"{load_pct:.1f}% (Stale EIA-930)"
+    if resolved == TELEMETRY_FRESHNESS_REFRESHING:
+        return f"{load_pct:.1f}% (Refreshing EIA-930)"
+    return f"{load_pct:.1f}% (Baseline Fallback)"
 
 
 def _enrich_from_ranked_df(
@@ -312,15 +334,26 @@ def _resolve_site_telemetry(
     if not load_display:
         loads_map = iso_loads if iso_loads is not None else {}
         if iso_code in loads_map:
-            load_val, is_live, _ = loads_map[iso_code]
-            load_display = _format_load_display(load_val, is_live, iso_code)
+            load_val, is_live, load_source = loads_map[iso_code]
+            load_display = _format_load_display(load_val, is_live, iso_code, load_source)
         elif callable(load_fetcher):
-            load_val, is_live, _ = get_or_fetch_iso_load(loads_map, iso_code, load_fetcher)
-            load_display = _format_load_display(load_val, is_live, iso_code)
+            load_val, is_live, load_source = get_or_fetch_iso_load(
+                loads_map, iso_code, load_fetcher
+            )
+            load_display = _format_load_display(load_val, is_live, iso_code, load_source)
         else:
             load_val = _safe_float(site.get("site_region_load"), 70.0)
             is_live = bool(site.get("site_load_is_live", False))
-            load_display = _format_load_display(load_val, is_live, iso_code)
+            load_source = _clean_text(site.get("site_load_source"), "")
+            raw_freshness = _clean_text(site.get("site_load_freshness"), "")
+            freshness_arg: TelemetryFreshness | None = (
+                raw_freshness  # type: ignore[assignment]
+                if raw_freshness in {"live", "stale", "refreshing", "fallback"}
+                else None
+            )
+            load_display = _format_load_display(
+                load_val, is_live, iso_code, load_source, freshness=freshness_arg
+            )
 
     return iso_code, iso_name, load_display
 
@@ -329,6 +362,10 @@ def _badge_html(text: str, variant: str = "iso") -> str:
     safe_text = html.escape(text)
     if variant == "live":
         cls = "live-badge"
+    elif variant == "stale":
+        cls = "stale-badge"
+    elif variant == "refreshing":
+        cls = "refreshing-badge"
     elif variant == "fallback":
         cls = "fallback-badge"
     else:
