@@ -30,9 +30,8 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
+          pip install ruff==0.17.6 pytest==9.2.0 pyyaml==6.0.5
 
       - name: Compile all Python files
         run: python -m compileall -q .
@@ -40,12 +39,57 @@ jobs:
       - name: Validate TOML and workflow YAML files
         run: |
           python -c "
-          import pathlib, tomllib, yaml
+          import pathlib, re, shlex, tomllib, yaml
           for p in sorted(pathlib.Path('.').rglob('*.toml')):
               tomllib.loads(p.read_text(encoding='utf-8'))
+          sha_pin_re = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
+          vcs_sha_re = re.compile(r'@\s*git\+.*@[0-9a-f]{40}(?:[#\s]|$)')
+          pip_cmd_re = re.compile(r'^\s*(?:python3?\s+-m\s+|uv\s+)?pip3?\s+install\b(.*)$')
+          flags_with_arg = {'-i', '--index-url', '--extra-index-url', '-f', '--find-links', '-t', '--target', '--platform', '--python-version', '--implementation', '--abi', '--root', '--prefix', '--src', '--cache-dir', '--config-settings', '--global-option', '--install-option', '--build-option', '--log', '--proxy', '--retries', '--timeout', '--cert', '--client-cert', '--trusted-host'}
           for p in sorted(pathlib.Path('.github/workflows').glob('*.yml')):
-              yaml.safe_load(p.read_text(encoding='utf-8'))
-          print('All TOML and workflow YAML files parsed cleanly')
+              wf = yaml.safe_load(p.read_text(encoding='utf-8'))
+              for job_name, job in (wf.get('jobs') or {}).items():
+                  if not isinstance(job, dict):
+                      continue
+                  job_uses = job.get('uses')
+                  if isinstance(job_uses, str) and not job_uses.startswith('./'):
+                      assert sha_pin_re.match(job_uses), f'{p} job {job_name} uses unpinned action: {job_uses}'
+                  for step in job.get('steps') or []:
+                      if not isinstance(step, dict):
+                          continue
+                      uses = step.get('uses')
+                      if isinstance(uses, str) and not uses.startswith('./'):
+                          assert sha_pin_re.match(uses), f'{p} job {job_name} uses unpinned action: {uses}'
+                      run_script = step.get('run')
+                      if not isinstance(run_script, str):
+                          continue
+                      for raw_line in run_script.splitlines():
+                          line = raw_line.strip()
+                          if not line or line.startswith('#'):
+                              continue
+                          for segment in re.split(r'\s*(?:&&|\|\||;)\s*', line):
+                              m = pip_cmd_re.match(segment)
+                              if not m:
+                                  continue
+                              tokens = shlex.split(m.group(1))
+                              if any(t in {'-r', '--requirement', '-c', '--constraint'} or t.startswith(('-r', '-c', '--requirement=', '--constraint=')) for t in tokens):
+                                  continue
+                              pkgs = []
+                              skip_next = False
+                              for tok in tokens:
+                                  if skip_next:
+                                      skip_next = False
+                                      continue
+                                  if tok in flags_with_arg:
+                                      skip_next = True
+                                      continue
+                                  if tok.startswith('-'):
+                                      continue
+                                  pkgs.append(tok)
+                              assert pkgs, f'{p} job {job_name} has bare pip install without -r/-c: {segment}'
+                              for pkg in pkgs:
+                                  assert '==' in pkg or vcs_sha_re.search(pkg), f'{p} job {job_name} has unpinned pip install without -r/-c: {segment}'
+          print('All TOML and workflow YAML files parsed cleanly with SHA-pinned actions and pinned pip installs')
           "
 
       - name: Check for duplicate top-level definitions
@@ -152,6 +196,4 @@ jobs:
           "
 
       - name: Verify clean Python 3.11 install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt

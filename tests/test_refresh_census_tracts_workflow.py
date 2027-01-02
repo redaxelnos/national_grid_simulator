@@ -379,6 +379,21 @@ def test_refresh_workflows_mint_github_app_token_and_keep_github_token_read_only
     assert "actions/create-github-app-token@" in commit_section
     assert pr_pin in commit_section
 
+    # Confirm refresh-federal-benchmarks.yml keeps token minting only in commit-federal-benchmarks.
+    benchmarks_text = (
+        REPO_ROOT / ".github" / "workflows" / "refresh-federal-benchmarks.yml"
+    ).read_text(encoding="utf-8")
+    fetch_section, commit_benchmarks_section = benchmarks_text.split(
+        "  commit-federal-benchmarks:", maxsplit=1
+    )
+    assert "actions/create-github-app-token@" not in fetch_section
+    assert "peter-evans/create-pull-request@" not in fetch_section
+    assert "actions/create-github-app-token@" in commit_benchmarks_section
+    assert pr_pin in commit_benchmarks_section
+    assert "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333" in (
+        commit_benchmarks_section
+    )
+
 
 def test_refresh_workflows_have_pr_failure_annotation_and_artifact_fallback() -> None:
     pr_pin = "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
@@ -394,13 +409,15 @@ def test_refresh_workflows_have_pr_failure_annotation_and_artifact_fallback() ->
         ),
     }
 
+    commit_job_markers = {
+        "refresh-census-tracts.yml": "  commit-vintage-metadata:",
+        "refresh-federal-benchmarks.yml": "  commit-federal-benchmarks:",
+    }
+
     for wf_name, paths in expected_paths.items():
         wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
-        section = (
-            wf_text.split("  commit-vintage-metadata:", maxsplit=1)[1]
-            if wf_name == "refresh-census-tracts.yml"
-            else wf_text
-        )
+        marker = commit_job_markers.get(wf_name)
+        section = wf_text.split(marker, maxsplit=1)[1] if marker else wf_text
         assert "id: create-pr" in section
         assert "::error" in section
         assert "Allow GitHub Actions to create and approve pull requests" in section
@@ -418,7 +435,10 @@ def test_refresh_federal_benchmarks_workflow_hardening_and_env_binding() -> None
 
     assert 'python-version: "3.11"' in wf_text
     assert "cache: pip" in wf_text
-    assert "pip install -r requirements.txt" in wf_text
+    assert "cache-dependency-path: requirements.txt" in wf_text
+    assert "pip install -c requirements.txt requests psycopg2-binary" in wf_text
+    assert "pip install --upgrade pip" not in wf_text
+    assert "pip install -r requirements.txt" not in wf_text
     assert "git push" not in wf_text
     assert 'branch: "automated/refresh-federal-benchmarks"' in wf_text
     assert "delete-branch: true" in wf_text
@@ -445,6 +465,40 @@ def test_refresh_federal_benchmarks_workflow_hardening_and_env_binding() -> None
     assert '"${PUSH_POSTGIS:-}"' in run_script
     assert "${{ inputs." not in run_script
     assert "${{ github.event.inputs." not in run_script
+
+
+def test_all_workflows_pin_actions_by_sha_and_avoid_unpinned_pip_installs() -> None:
+    sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    pip_cmd_re = re.compile(r"^\s*(?:python3?\s+-m\s+|uv\s+)?pip3?\s+install\b(.*)$")
+    uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+
+    workflow_files = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+    assert workflow_files
+
+    for wf_path in workflow_files:
+        wf_text = wf_path.read_text(encoding="utf-8")
+        for line_no, raw_line in enumerate(wf_text.splitlines(), start=1):
+            uses_match = uses_re.match(raw_line)
+            if uses_match:
+                ref = uses_match.group(1)
+                if not ref.startswith("./"):
+                    assert sha_pin_re.match(ref), f"{wf_path.name}:{line_no} unpinned uses: {ref}"
+
+            pip_match = pip_cmd_re.match(raw_line.strip())
+            if pip_match:
+                args = pip_match.group(1).split()
+                if any(
+                    tok in {"-r", "--requirement", "-c", "--constraint"}
+                    or tok.startswith(("-r", "-c", "--requirement=", "--constraint="))
+                    for tok in args
+                ):
+                    continue
+                pkgs = [tok for tok in args if not tok.startswith("-")]
+                assert pkgs, f"{wf_path.name}:{line_no} bare pip install: {raw_line.strip()}"
+                for pkg in pkgs:
+                    assert "==" in pkg, (
+                        f"{wf_path.name}:{line_no} unpinned pip install: {raw_line.strip()}"
+                    )
 
 
 @pytest.mark.parametrize(
