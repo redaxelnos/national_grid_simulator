@@ -67,7 +67,7 @@ Supported keys in `.streamlit/secrets.toml` (or matching environment variables):
 | `DATABASE_URL` | Required for PostGIS queries | PostgreSQL / Supabase PostGIS connection URI hosting `fuel_stations`, `ev_chargers`, and `transmission_lines`. If missing or unreachable, the app renders a plain-language setup banner with a Retry action. |
 | `EIA_API_KEY` | Recommended | Queries live hourly regional demand/forecast from the EIA-930 v2 API. If missing or unreachable, the app displays a visible fallback badge and uses the `85.0%` baseline estimate. |
 | `NREL_API_KEY` | Optional | Reserved for live NREL Alternative Fuel Stations API lookups when extending offline/live charger feeds. |
-| `TILE_PROXY_URL` | Optional | Custom `http(s)` tile proxy URL template (supporting `{style}` for `voyager`, `positron`, `darkmatter`) or built-in Folium tile provider name (e.g., `OpenStreetMap`). When unset, keyless public CARTO raster tiles are used. |
+| `TILE_PROXY_URL` | Optional | Custom `http(s)` tile proxy URL template (supporting `{style}` for `voyager`, `light_all`, `dark_all`) or built-in Folium tile provider name (e.g., `OpenStreetMap`). When unset, keyless public CARTO raster tiles are used. |
 
 ### Run the Application
 ```bash

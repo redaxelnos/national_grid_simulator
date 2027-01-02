@@ -122,9 +122,9 @@ DEFAULT_MAP_CENTER = [39.8283, -98.5795]
 DEFAULT_MAP_ZOOM = 4
 
 STYLE_MAP = {
-    "Positron": "positron",
+    "Positron": "light_all",
     "Voyager": "voyager",
-    "Dark Matter": "darkmatter",
+    "Dark Matter": "dark_all",
 }
 
 PDK_STYLE_MAP: dict[str, str] = {

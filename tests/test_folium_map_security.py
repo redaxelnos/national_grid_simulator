@@ -72,7 +72,7 @@ def test_empty_secrets_emits_no_carto_key_in_folium_html(temp_secrets_toml):
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
@@ -83,15 +83,15 @@ def test_canary_carto_api_key_is_never_leaked_in_folium_html(temp_secrets_toml):
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert CANARY_CARTO_KEY not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}.png" in html
 
 
 @pytest.mark.parametrize(
     ("style_label", "expected_slug"),
     [
         ("Voyager", "voyager"),
-        ("Positron", "positron"),
-        ("Dark Matter", "darkmatter"),
+        ("Positron", "light_all"),
+        ("Dark Matter", "dark_all"),
     ],
 )
 def test_all_basemap_styles_render_keyless_urls_and_draw_controls(
@@ -114,21 +114,30 @@ def test_missing_secrets_file_renders_keyless_tiles_without_crashing(temp_secret
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
-    assert "https://basemaps.cartocdn.com/rastertiles/darkmatter/{z}/{x}/{y}.png" in html
+    assert "https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}.png" in html
     assert "L.Control.Draw" in html
 
 
-def test_tile_proxy_url_secret_is_used_without_leaking_carto_key(temp_secrets_toml):
+@pytest.mark.parametrize(
+    ("style_label", "expected_slug"),
+    [
+        ("Dark Matter", "dark_all"),
+        ("Positron", "light_all"),
+    ],
+)
+def test_tile_proxy_url_secret_is_used_without_leaking_carto_key(
+    temp_secrets_toml, style_label, expected_slug
+):
     temp_secrets_toml(
         f'CARTO_API_KEY = "{CANARY_CARTO_KEY}"\n'
         'TILE_PROXY_URL = "https://tiles.example.internal/carto/{style}/{z}/{x}/{y}.png"\n'
     )
-    html = _run_app_and_capture_folium_html(basemap_style="Dark Matter")
+    html = _run_app_and_capture_folium_html(basemap_style=style_label)
 
     assert not CARTO_KEY_URL_PATTERN.findall(html)
     assert "?key=" not in html
     assert CANARY_CARTO_KEY not in html
-    assert "https://tiles.example.internal/carto/darkmatter/{z}/{x}/{y}.png" in html
+    assert f"https://tiles.example.internal/carto/{expected_slug}/{{z}}/{{x}}/{{y}}.png" in html
     assert "L.Control.Draw" in html
 
 
