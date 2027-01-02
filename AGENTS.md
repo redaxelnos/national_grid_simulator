@@ -110,3 +110,17 @@ ruff format .
 
 - Ruff configuration is defined in `pyproject.toml` (pinned to `ruff==0.17.6` in CI and `.pre-commit-config.yaml`).
 - Do not disable lint rules, add `# noqa` suppressions for fixable issues, or mask failures with `--exit-zero`.
+
+## Automated Data-Refresh Pull Requests
+
+- `.github/workflows/data-refresh.yml` (branch `automated/data-refresh`) and `.github/workflows/refresh-census-tracts.yml` (job `commit-vintage-metadata`, branch `automated/refresh-census-tracts`) open or update pull requests for updated manifest and census-tract vintage metadata files.
+- **Permissions**: Both workflows keep `GITHUB_TOKEN` read-only (`permissions: contents: read`, including on `refresh-postgis-tracts`) and mint a short-lived GitHub App token via `actions/create-github-app-token` using `vars.DATA_REFRESH_APP_ID` and `secrets.DATA_REFRESH_APP_PRIVATE_KEY` (`contents: write`, `pull-requests: write`). If running on a fork or falling back to `GITHUB_TOKEN`, enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests** in GitHub repository settings; otherwise PR creation fails with `GitHub Actions is not permitted to create or approve pull requests`.
+- **Failure fallback**: If token generation or PR creation fails, each workflow emits an actionable `::error::` annotation and uploads the updated manifest or metadata file as a 7-day fallback artifact (`national-grid-data-refresh-fallback` or `census-tracts-metadata-pr-fallback`) while still failing the run.
+- **Manual `workflow_dispatch` verification**:
+
+```bash
+gh workflow run data-refresh.yml --ref main
+gh workflow run refresh-census-tracts.yml --ref main -f dry_run=true
+```
+
+- **CI trigger note**: Pull requests created with the default `GITHUB_TOKEN` do not automatically trigger `.github/workflows/ci.yml`. If a refresh PR is opened with `GITHUB_TOKEN`, close and reopen the PR or push a follow-up/empty commit to run `ci.yml` before merging (PRs opened with the configured GitHub App token trigger `ci.yml` automatically).
