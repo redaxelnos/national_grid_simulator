@@ -28,9 +28,13 @@ import json
 import logging
 import math
 import os
+import re
 import threading
+import time
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -307,6 +311,44 @@ def _get_api_key(*env_or_secret_names: str) -> str | None:
         if env_val is not None and env_val.strip():
             return env_val.strip()
     return None
+
+
+def _clean_api_key(raw: str | None) -> str:
+    """Trim whitespace, accidental quotes, or pasted 'KEY = value' prefixes from a CI secret."""
+    if not raw:
+        return ""
+    val = str(raw).strip()
+    if "=" in val:
+        left, right = val.split("=", 1)
+        if left.strip().replace("_", "").isalnum() and left.strip().isupper():
+            val = right.strip()
+    return val.strip().strip('"').strip("'").strip()
+
+
+def _extract_eia_error_detail(resp: Any, api_key: str) -> str:
+    """Extract redacted error code/message from an EIA API v2 error response."""
+    status_code = getattr(resp, "status_code", "ERR")
+    detail = f"HTTP {status_code}"
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                detail = (
+                    f"HTTP {status_code} ({code}: {msg})" if code else f"HTTP {status_code}: {msg}"
+                )
+            elif isinstance(err, str) and err.strip():
+                detail = f"HTTP {status_code}: {err.strip()}"
+    except (ValueError, AttributeError, TypeError):
+        raw_text = getattr(resp, "text", None)
+        snippet = (raw_text if isinstance(raw_text, str) else "").strip().replace("\n", " ")[:180]
+        if snippet:
+            detail = f"HTTP {status_code}: {snippet}"
+    if api_key and api_key in detail:
+        detail = detail.replace(api_key, "[REDACTED]")
+    return detail
 
 
 def _safe_float(value: Any, default: float | None = None) -> float | None:
@@ -1008,6 +1050,21 @@ def fetch_site_tariff(
 
 
 EIA_EPM_TABLE_56A_URL = "https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a"
+EIA_861M_BULK_URLS: tuple[tuple[str, str], ...] = (
+    ("csv", "https://www.eia.gov/electricity/data/eia861m/csv/sales_revenue.csv"),
+    ("xlsx", "https://www.eia.gov/electricity/data/eia861m/xls/sales_revenue.xlsx"),
+    ("xlsx", "https://www.eia.gov/electricity/monthly/xls/table_5_06_a.xlsx"),
+)
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_EIA_MAX_ATTEMPTS = 3
+DEFAULT_EIA_BACKOFF_BASE = 1.0
+_BROWSER_LIKE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 _STATE_NAME_TO_ABBR: dict[str, str] = {
     "alabama": "AL",
@@ -1154,28 +1211,342 @@ def _parse_eia_epm_table_56a_html(html_text: str) -> tuple[dict[str, dict[str, A
     return states_out, period
 
 
+def _request_with_backoff(
+    http: Any,
+    url: str,
+    *,
+    params: Any = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    max_attempts: int = DEFAULT_EIA_MAX_ATTEMPTS,
+    backoff_base: float = DEFAULT_EIA_BACKOFF_BASE,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Execute a bounded GET request with exponential backoff on transient errors.
+
+    Returns immediately on HTTP 403 (Akamai WAF) or other non-retryable 4xx codes
+    so callers can advance to the next fallback source promptly.
+    """
+    attempts = max(1, int(max_attempts))
+    last_exc: Exception | None = None
+    last_resp: Any = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = http.get(url, params=params, headers=headers, timeout=timeout)
+            last_resp = resp
+            is_ok = getattr(resp, "ok", False) or getattr(resp, "status_code", 500) == 200
+            status_code = getattr(resp, "status_code", 500)
+            if is_ok or status_code not in _RETRYABLE_HTTP_STATUSES:
+                return resp
+        except requests.RequestException as exc:
+            last_exc = exc
+
+        if attempt < attempts:
+            delay = max(0.0, float(backoff_base)) * (2 ** (attempt - 1))
+            if delay > 0:
+                sleep_fn(delay)
+
+    if last_resp is not None:
+        return last_resp
+    assert last_exc is not None
+    raise last_exc
+
+
+def _col_letters_to_index(col_letters: str) -> int:
+    idx = 0
+    for ch in col_letters:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _read_xlsx_first_sheet_rows(xlsx_bytes: bytes) -> list[list[str]]:
+    """Parse rows from the first worksheet of an .xlsx workbook using Python stdlib only."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in ss_root.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        text_parts = [
+                            node.text or ""
+                            for node in si.iter()
+                            if node.tag.endswith("}t") or node.tag == "t"
+                        ]
+                        shared_strings.append("".join(text_parts))
+
+            sheet_names = sorted(
+                name
+                for name in zf.namelist()
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+            )
+            if not sheet_names:
+                return []
+
+            sheet_root = ET.fromstring(zf.read(sheet_names[0]))
+            rows: list[list[str]] = []
+            for row_el in sheet_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                row_vals: list[str] = []
+                for cell in row_el:
+                    if not (cell.tag.endswith("}c") or cell.tag == "c"):
+                        continue
+                    ref = cell.attrib.get("r", "")
+                    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+                    col_idx = _col_letters_to_index(letters) if letters else len(row_vals)
+                    while len(row_vals) <= col_idx:
+                        row_vals.append("")
+
+                    cell_type = cell.attrib.get("t", "")
+                    val_text = ""
+                    if cell_type == "inlineStr":
+                        val_text = "".join(
+                            n.text or ""
+                            for n in cell.iter()
+                            if n.tag.endswith("}t") or n.tag == "t"
+                        )
+                    else:
+                        v_el = next(
+                            (n for n in cell if n.tag.endswith("}v") or n.tag == "v"),
+                            None,
+                        )
+                        if v_el is not None and v_el.text is not None:
+                            if cell_type == "s":
+                                try:
+                                    val_text = shared_strings[int(v_el.text)]
+                                except (ValueError, IndexError):
+                                    val_text = ""
+                            else:
+                                val_text = v_el.text
+                    row_vals[col_idx] = val_text.strip()
+                if any(v for v in row_vals):
+                    rows.append(row_vals)
+            return rows
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError):
+        return []
+
+
+def _normalize_state_abbr(raw_state: str) -> str:
+    cleaned = raw_state.strip()
+    upper = cleaned.upper()
+    valid_states = set(STATE_FIPS_TO_ABBR.values())
+    if upper in valid_states:
+        return upper
+    state_key = " ".join(re.sub(r"[^a-z\s]", "", cleaned.lower()).split())
+    return _STATE_NAME_TO_ABBR.get(state_key, "")
+
+
+def _parse_eia_861m_tabular_rows(
+    rows: list[list[str]],
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Extract latest monthly commercial state prices from Form EIA-861M CSV/XLSX rows."""
+    if not rows:
+        return {}, ""
+
+    valid_states = set(STATE_FIPS_TO_ABBR.values())
+    abbr_to_name = {abbr: name.title() for name, abbr in _STATE_NAME_TO_ABBR.items()}
+    abbr_to_name["DC"] = "District of Columbia"
+
+    # Strategy 1: Form EIA-861M sales_revenue table with Year, Month, State, and Commercial Price columns
+    header_idx: int | None = None
+    col_map: dict[str, int] = {}
+    for idx, row in enumerate(rows[:15]):
+        norm_cells = [" ".join(c.lower().split()) for c in row]
+        has_state = any(c in ("state", "state code", "stateid") for c in norm_cells)
+        has_year = any("year" in c for c in norm_cells)
+        has_month = any("month" in c for c in norm_cells)
+        if has_state and has_year and has_month:
+            header_idx = idx
+            for c_idx, cell in enumerate(norm_cells):
+                if cell in ("state", "state code", "stateid") and "state" not in col_map:
+                    col_map["state"] = c_idx
+                elif "year" in cell and "year" not in col_map:
+                    col_map["year"] = c_idx
+                elif "month" in cell and "month" not in col_map:
+                    col_map["month"] = c_idx
+                elif ("commercial" in cell and "price" in cell) or cell in (
+                    "com_price",
+                    "commercial_price",
+                    "commercial cents/kwh",
+                ):
+                    col_map["com_price"] = c_idx
+            # Multi-row header fallback (EIA-861M Excel puts "COMMERCIAL" on row above "Price")
+            if "com_price" not in col_map and idx > 0:
+                prev_row = [" ".join(c.lower().split()) for c in rows[idx - 1]]
+                active_sector = ""
+                for c_idx, cell in enumerate(norm_cells):
+                    if c_idx < len(prev_row) and prev_row[c_idx]:
+                        active_sector = prev_row[c_idx]
+                    if "commercial" in active_sector and "price" in cell:
+                        col_map["com_price"] = c_idx
+                        break
+            break
+
+    if header_idx is not None and {"state", "year", "month", "com_price"}.issubset(col_map):
+        latest_by_state: dict[str, tuple[tuple[int, int], float]] = {}
+        for row in rows[header_idx + 1 :]:
+            max_needed = max(col_map.values())
+            if len(row) <= max_needed:
+                continue
+            st_abbr = _normalize_state_abbr(row[col_map["state"]])
+            if st_abbr not in valid_states:
+                continue
+            yr_val = _safe_int(row[col_map["year"]])
+            mo_val = _safe_int(row[col_map["month"]])
+            cents = _safe_float(row[col_map["com_price"]].replace(",", ""))
+            if yr_val < 2000 or not (1 <= mo_val <= 12) or cents is None or cents <= 0:
+                continue
+            ym = (yr_val, mo_val)
+            prev = latest_by_state.get(st_abbr)
+            if prev is None or ym > prev[0]:
+                latest_by_state[st_abbr] = (ym, cents)
+
+        if len(latest_by_state) >= 45:
+            states_out: dict[str, dict[str, Any]] = {}
+            latest_period = ""
+            for st_abbr, ((yr_val, mo_val), cents) in sorted(latest_by_state.items()):
+                period_str = f"{yr_val:04d}-{mo_val:02d}"
+                if period_str > latest_period:
+                    latest_period = period_str
+                states_out[st_abbr] = {
+                    "state_abbr": st_abbr,
+                    "state_name": abbr_to_name.get(st_abbr, st_abbr),
+                    "period": period_str,
+                    "price_cents_kwh": round(cents, 2),
+                    "price_usd_kwh": round(cents / 100.0, 4),
+                    "units": "cents per kilowatt-hour",
+                }
+            return states_out, latest_period
+
+    # Strategy 2: EPM Table 5.6.A Excel layout [State, Res Current, Res Prior, Com Current, ...]
+    period = ""
+    for row in rows[:10]:
+        joined = " ".join(row)
+        m = re.search(
+            r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})",
+            joined,
+            re.IGNORECASE,
+        )
+        if m:
+            mo_num = _MONTH_NAME_TO_NUM.get(m.group(1).lower(), "")
+            if mo_num:
+                period = f"{m.group(2)}-{mo_num}"
+                break
+
+    epm_states: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if len(row) < 4:
+            continue
+        st_abbr = _normalize_state_abbr(row[0])
+        if not st_abbr or st_abbr in epm_states:
+            continue
+        cents = _safe_float(row[3].replace(",", ""))
+        if cents is None or cents <= 0:
+            continue
+        epm_states[st_abbr] = {
+            "state_abbr": st_abbr,
+            "state_name": row[0].strip() or abbr_to_name.get(st_abbr, st_abbr),
+            "period": period or "Latest Form EIA-861M",
+            "price_cents_kwh": round(cents, 2),
+            "price_usd_kwh": round(cents / 100.0, 4),
+            "units": "cents per kilowatt-hour",
+        }
+    return epm_states, period
+
+
+def _parse_eia_861m_csv(csv_text: str) -> tuple[dict[str, dict[str, Any]], str]:
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    return _parse_eia_861m_tabular_rows(rows)
+
+
+def _parse_eia_861m_xlsx(xlsx_bytes: bytes) -> tuple[dict[str, dict[str, Any]], str]:
+    rows = _read_xlsx_first_sheet_rows(xlsx_bytes)
+    return _parse_eia_861m_tabular_rows(rows)
+
+
+def _fetch_state_rates_from_eia_861m_bulk(
+    http: Any,
+    *,
+    timeout: float = 45.0,
+    max_attempts: int = DEFAULT_EIA_MAX_ATTEMPTS,
+    backoff_base: float = DEFAULT_EIA_BACKOFF_BASE,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any] | None:
+    """Fallback to official Form EIA-861M bulk CSV/Excel downloads (non-API endpoint)."""
+    for fmt, url in EIA_861M_BULK_URLS:
+        try:
+            resp = _request_with_backoff(
+                http,
+                url,
+                headers={
+                    **_BROWSER_LIKE_HEADERS,
+                    "Accept": "text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,*/*;q=0.8",
+                },
+                timeout=timeout,
+                max_attempts=max_attempts,
+                backoff_base=backoff_base,
+                sleep_fn=sleep_fn,
+            )
+            if not (getattr(resp, "ok", False) or getattr(resp, "status_code", 500) == 200):
+                logger.warning(
+                    "EIA Form 861M bulk (%s) returned HTTP %s.",
+                    fmt,
+                    getattr(resp, "status_code", "ERR"),
+                )
+                continue
+            if fmt == "csv":
+                states_out, period = _parse_eia_861m_csv(resp.text)
+            else:
+                states_out, period = _parse_eia_861m_xlsx(resp.content)
+            if len(states_out) >= 45:
+                logger.info(
+                    "Fetched latest monthly EIA commercial electricity prices for %d states/DC "
+                    "from Form EIA-861M bulk %s (%s).",
+                    len(states_out),
+                    fmt.upper(),
+                    period or "latest",
+                )
+                return {
+                    "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+                    "source": url,
+                    "sector": "COM",
+                    "frequency": "monthly",
+                    "states": dict(sorted(states_out.items())),
+                }
+            logger.warning(
+                "EIA Form 861M bulk (%s) parsed only %d states; trying next source.",
+                fmt,
+                len(states_out),
+            )
+        except requests.RequestException as exc:
+            logger.warning("EIA Form 861M bulk (%s) request error: %s", fmt, type(exc).__name__)
+    return None
+
+
 def fetch_all_state_commercial_rates(
     *,
     eia_api_key: str | None = None,
     session: requests.Session | None = None,
     timeout: float = 20.0,
+    retry_status_codes: Collection[int] | None = None,
+    max_attempts: int = 1,
+    backoff_base: float = 0.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    include_bulk_861m_fallback: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Fetch latest monthly commercial electricity rates for all 50 states + DC from EIA.
 
     Returns ``(payload_dict, error_message)`` where ``error_message`` is empty on success.
     Tries EIA API v2 via ``X-Params`` header, ``X-Api-Key`` header, standard query params,
-    and finally EIA's official Form EIA-861M Electric Power Monthly Table 5.6.A HTML.
+    optionally Form EIA-861M bulk CSV/Excel downloads, and finally EIA's official
+    Electric Power Monthly Table 5.6.A HTML.
     """
     http = session or requests
     raw_key = eia_api_key if eia_api_key is not None else _get_api_key("EIA_API_KEY")
-    clean_key = str(raw_key or "").strip().strip('"').strip("'").strip()
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+    clean_key = _clean_api_key(raw_key)
 
     last_err = "EIA_API_KEY not configured."
     resp: Any = None
@@ -1204,13 +1575,13 @@ def fetch_all_state_commercial_rates(
             (
                 "X-Params header",
                 [("api_key", clean_key)],
-                {**browser_headers, "Accept": "application/json", "X-Params": x_params_json},
+                {**_BROWSER_LIKE_HEADERS, "Accept": "application/json", "X-Params": x_params_json},
             ),
             (
                 "X-Api-Key + X-Params headers",
                 None,
                 {
-                    **browser_headers,
+                    **_BROWSER_LIKE_HEADERS,
                     "Accept": "application/json",
                     "X-Api-Key": clean_key,
                     "X-Params": x_params_json,
@@ -1219,30 +1590,38 @@ def fetch_all_state_commercial_rates(
             (
                 "query params",
                 bracket_params,
-                {**browser_headers, "Accept": "application/json"},
+                {**_BROWSER_LIKE_HEADERS, "Accept": "application/json"},
             ),
         ]
         for label, params, headers in attempts:
             try:
-                candidate = http.get(
+                candidate = _request_with_backoff(
+                    http,
                     EIA_RETAIL_SALES_URL,
                     params=params,
                     headers=headers,
                     timeout=timeout,
+                    max_attempts=max_attempts,
+                    backoff_base=backoff_base,
+                    sleep_fn=sleep_fn,
                 )
                 if getattr(candidate, "ok", False) or getattr(candidate, "status_code", 500) == 200:
                     resp = candidate
                     break
-                last_err = (
-                    f"EIA API v2 ({label}) returned HTTP {getattr(candidate, 'status_code', 'ERR')}"
-                )
+                status_code = getattr(candidate, "status_code", None)
+                detail = _extract_eia_error_detail(candidate, clean_key)
+                last_err = f"EIA API v2 ({label}) returned {detail}"
+                if retry_status_codes is not None and status_code not in retry_status_codes:
+                    break
             except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
                 last_err = f"EIA API v2 ({label}) failed ({type(exc).__name__})"
                 break
 
     if resp is not None:
         try:
-            rows = resp.json().get("response", {}).get("data", [])
+            payload_json = resp.json()
+            response_obj = payload_json.get("response") if isinstance(payload_json, dict) else None
+            rows = response_obj.get("data", []) if isinstance(response_obj, dict) else []
             valid_states = set(STATE_FIPS_TO_ABBR.values())
             states_out: dict[str, dict[str, Any]] = {}
             for row in rows:
@@ -1275,12 +1654,31 @@ def fetch_all_state_commercial_rates(
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
             last_err = f"Failed parsing EIA API v2 JSON ({type(exc).__name__})"
 
+    # Optional fallback: official Form EIA-861M bulk CSV/Excel downloads (bypasses api.eia.gov WAF)
+    if include_bulk_861m_fallback:
+        bulk_payload = _fetch_state_rates_from_eia_861m_bulk(
+            http,
+            timeout=max(45.0, float(timeout)),
+            max_attempts=max_attempts,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
+        if bulk_payload is not None:
+            return bulk_payload, ""
+
     # Fallback: official EIA Electric Power Monthly Table 5.6.A HTML
     try:
-        epm_resp = http.get(
+        epm_resp = _request_with_backoff(
+            http,
             EIA_EPM_TABLE_56A_URL,
-            headers={**browser_headers, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+            headers={
+                **_BROWSER_LIKE_HEADERS,
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
             timeout=timeout,
+            max_attempts=max_attempts,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
         )
         if getattr(epm_resp, "ok", False) or getattr(epm_resp, "status_code", 500) == 200:
             states_out, _period = _parse_eia_epm_table_56a_html(epm_resp.text)
