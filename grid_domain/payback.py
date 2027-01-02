@@ -7,7 +7,7 @@ remains fast, deterministic, and independently testable.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -67,6 +67,17 @@ MAX_UTILIZATION_PCT = 35.0
 HOURS_PER_YEAR = 8760.0
 DEFAULT_DOSSIER_PORTS = 4
 DEFAULT_DOSSIER_POWER_KW = 150
+DEFAULT_DISCOUNT_RATE_PCT = 8.0
+MIN_DISCOUNT_RATE_PCT = 0.0
+MAX_DISCOUNT_RATE_PCT = 25.0
+DEFAULT_ANALYSIS_HORIZON_YEARS = 5
+MIN_ANALYSIS_HORIZON_YEARS = 5
+MAX_ANALYSIS_HORIZON_YEARS = 10
+DEFAULT_YEAR1_RAMP_PCT = 50.0
+MIN_YEAR1_RAMP_PCT = 20.0
+MAX_YEAR1_RAMP_PCT = 100.0
+DEFAULT_SENSITIVITY_UTIL_DELTAS: tuple[float, ...] = (-6.0, -3.0, 0.0, 3.0, 6.0)
+DEFAULT_SENSITIVITY_PRICE_DELTAS: tuple[float, ...] = (-0.10, -0.05, 0.0, 0.05, 0.10)
 ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY = "active_dossier_assumptions"
 
 
@@ -87,6 +98,9 @@ class FinancialAssumptions:
     peak_coincidence_pct: float | None = None
     monthly_fixed_utility_charge: float = DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE
     apply_county_cost_index: bool = False
+    discount_rate_pct: float = DEFAULT_DISCOUNT_RATE_PCT
+    analysis_horizon_years: int = DEFAULT_ANALYSIS_HORIZON_YEARS
+    year1_ramp_pct: float = DEFAULT_YEAR1_RAMP_PCT
 
     @classmethod
     def from_mapping(
@@ -126,6 +140,32 @@ class FinancialAssumptions:
             ),
         )
         apply_county_cost = bool(raw.get("apply_county_cost_index", False))
+        discount_rate = max(
+            MIN_DISCOUNT_RATE_PCT,
+            min(
+                MAX_DISCOUNT_RATE_PCT,
+                _safe_float(raw.get("discount_rate_pct"), DEFAULT_DISCOUNT_RATE_PCT),
+            ),
+        )
+        raw_horizon = raw.get("analysis_horizon_years", DEFAULT_ANALYSIS_HORIZON_YEARS)
+        try:
+            horizon_years = (
+                round(float(raw_horizon))
+                if not isinstance(raw_horizon, bool)
+                else DEFAULT_ANALYSIS_HORIZON_YEARS
+            )
+        except (TypeError, ValueError):
+            horizon_years = DEFAULT_ANALYSIS_HORIZON_YEARS
+        horizon_years = max(
+            MIN_ANALYSIS_HORIZON_YEARS, min(MAX_ANALYSIS_HORIZON_YEARS, horizon_years)
+        )
+        year1_ramp = max(
+            MIN_YEAR1_RAMP_PCT,
+            min(
+                MAX_YEAR1_RAMP_PCT,
+                _safe_float(raw.get("year1_ramp_pct"), DEFAULT_YEAR1_RAMP_PCT),
+            ),
+        )
 
         def _opt_float(key: str) -> float | None:
             val = raw.get(key)
@@ -151,6 +191,9 @@ class FinancialAssumptions:
             peak_coincidence_pct=_opt_float("peak_coincidence_pct"),
             monthly_fixed_utility_charge=fixed_charge,
             apply_county_cost_index=apply_county_cost,
+            discount_rate_pct=discount_rate,
+            analysis_horizon_years=horizon_years,
+            year1_ramp_pct=year1_ramp,
         )
 
 
@@ -303,6 +346,326 @@ def calculate_payback_metrics(
         "simple_payback_years": simple_payback_years,
         "five_year_net_profit": five_year_net_profit,
         "five_year_roi_pct": five_year_roi_pct,
+    }
+
+
+def _year_ramp_factor(year: int, year1_ramp_pct: float) -> float:
+    """Return the utilization ramp multiplier for a given operating year (linear ramp to Y3)."""
+    if year <= 0:
+        return 0.0
+    r1 = max(0.0, min(1.0, _safe_float(year1_ramp_pct, DEFAULT_YEAR1_RAMP_PCT) / 100.0))
+    if year == 1:
+        return r1
+    if year == 2:
+        return r1 + 0.5 * (1.0 - r1)
+    return 1.0
+
+
+def _npv_at_rate(cash_flows: Sequence[float], rate: float) -> float:
+    """Evaluate Net Present Value of cash flows ``[cf_0, cf_1, ...]`` at decimal ``rate``."""
+    base = 1.0 + rate
+    return sum(cf / (base**t) for t, cf in enumerate(cash_flows))
+
+
+def _solve_irr_pct(cash_flows: Sequence[float]) -> float | None:
+    """Compute non-negative Internal Rate of Return (%) via bracketed bisection.
+
+    Returns ``None`` cleanly when there is no initial investment outlay or when
+    cumulative undiscounted cash flows never recover initial net CAPEX.
+    """
+    if len(cash_flows) < 2 or cash_flows[0] >= 0.0:
+        return None
+
+    # Guardrail: return None when cumulative undiscounted cash flows never recover net CAPEX
+    cumulative = 0.0
+    recovered = False
+    for cf in cash_flows:
+        cumulative += cf
+        if cumulative >= 0.0:
+            recovered = True
+    if not recovered or _npv_at_rate(cash_flows, 0.0) < 0.0:
+        return None
+
+    npv_zero = _npv_at_rate(cash_flows, 0.0)
+    if abs(npv_zero) <= 1e-9:
+        return 0.0
+
+    lo = 0.0
+    hi = 1.0
+    while _npv_at_rate(cash_flows, hi) > 0.0 and hi < 1024.0:
+        hi *= 2.0
+
+    if _npv_at_rate(cash_flows, hi) > 0.0:
+        return None
+
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        val = _npv_at_rate(cash_flows, mid)
+        if abs(val) <= 1e-9:
+            return mid * 100.0
+        if val > 0.0:
+            lo = mid
+        else:
+            hi = mid
+
+    return 0.5 * (lo + hi) * 100.0
+
+
+def calculate_dcf_metrics(
+    ports: int,
+    power_kw: float,
+    net_capex: float,
+    utilization_pct: float,
+    retail_price_kwh: float,
+    utility_cost_kwh: float,
+    monthly_om_per_port: float,
+    *,
+    demand_charge_kw_mo: float = 0.0,
+    peak_coincidence_pct: float = DEFAULT_PEAK_COINCIDENCE_PCT,
+    monthly_fixed_utility_charge: float = DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
+    discount_rate_pct: float = DEFAULT_DISCOUNT_RATE_PCT,
+    analysis_horizon_years: int = DEFAULT_ANALYSIS_HORIZON_YEARS,
+    year1_ramp_pct: float = DEFAULT_YEAR1_RAMP_PCT,
+) -> dict[str, Any]:
+    """Compute multi-year DCF cash-flow schedule, NPV, IRR, discounted payback, and breakeven utilization."""
+    ports_val = max(0, int(ports))
+    power_val = max(0.0, _safe_float(power_kw, 0.0))
+    net_capex_val = max(0.0, _safe_float(net_capex, 0.0))
+    steady_util_val = max(0.0, min(100.0, _safe_float(utilization_pct, 0.0)))
+    retail_val = max(0.0, _safe_float(retail_price_kwh, 0.0))
+    utility_val = max(0.0, _safe_float(utility_cost_kwh, 0.0))
+    om_val = max(0.0, _safe_float(monthly_om_per_port, 0.0))
+    demand_rate_val = max(0.0, _safe_float(demand_charge_kw_mo, 0.0))
+    coincidence_val = max(
+        0.0, min(100.0, _safe_float(peak_coincidence_pct, DEFAULT_PEAK_COINCIDENCE_PCT))
+    )
+    fixed_utility_val = max(0.0, _safe_float(monthly_fixed_utility_charge, 0.0))
+
+    wacc_pct = max(
+        MIN_DISCOUNT_RATE_PCT,
+        min(MAX_DISCOUNT_RATE_PCT, _safe_float(discount_rate_pct, DEFAULT_DISCOUNT_RATE_PCT)),
+    )
+    wacc = wacc_pct / 100.0
+
+    try:
+        horizon_val = (
+            round(float(analysis_horizon_years))
+            if not isinstance(analysis_horizon_years, bool)
+            else DEFAULT_ANALYSIS_HORIZON_YEARS
+        )
+    except (TypeError, ValueError):
+        horizon_val = DEFAULT_ANALYSIS_HORIZON_YEARS
+    horizon_val = max(MIN_ANALYSIS_HORIZON_YEARS, min(MAX_ANALYSIS_HORIZON_YEARS, horizon_val))
+
+    ramp_pct = max(
+        MIN_YEAR1_RAMP_PCT,
+        min(MAX_YEAR1_RAMP_PCT, _safe_float(year1_ramp_pct, DEFAULT_YEAR1_RAMP_PCT)),
+    )
+
+    schedule: list[dict[str, Any]] = [
+        {
+            "year": 0,
+            "label": "Y0",
+            "ramp_factor": 0.0,
+            "utilization_pct": 0.0,
+            "revenue": 0.0,
+            "operating_cost": 0.0,
+            "net_cash_flow": -net_capex_val,
+            "discounted_cf": -net_capex_val,
+            "cumulative_cf": -net_capex_val,
+            "cumulative_discounted_cf": -net_capex_val,
+        }
+    ]
+    raw_cash_flows: list[float] = [-net_capex_val]
+    cum_cf = -net_capex_val
+    cum_dcf = -net_capex_val
+    discounted_payback_years: float | None = None
+    has_positive_operating_cf = False
+
+    for year in range(1, horizon_val + 1):
+        ramp_factor = _year_ramp_factor(year, ramp_pct)
+        year_util_pct = steady_util_val * ramp_factor
+        yr_metrics = calculate_payback_metrics(
+            ports=ports_val,
+            power_kw=power_val,
+            net_capex=net_capex_val,
+            utilization_pct=year_util_pct,
+            retail_price_kwh=retail_val,
+            utility_cost_kwh=utility_val,
+            monthly_om_per_port=om_val,
+            demand_charge_kw_mo=demand_rate_val,
+            peak_coincidence_pct=coincidence_val,
+            monthly_fixed_utility_charge=fixed_utility_val,
+        )
+        net_cf = float(yr_metrics["annual_noi"])
+        if net_cf > 0.0:
+            has_positive_operating_cf = True
+        discount_factor = (1.0 + wacc) ** year
+        disc_cf = net_cf / discount_factor
+
+        prev_cum_dcf = cum_dcf
+        cum_cf += net_cf
+        cum_dcf += disc_cf
+        raw_cash_flows.append(net_cf)
+
+        if (
+            discounted_payback_years is None
+            and net_capex_val > 0.0
+            and prev_cum_dcf < 0.0
+            and cum_dcf >= 0.0
+            and disc_cf > 0.0
+        ):
+            fraction = (-prev_cum_dcf) / disc_cf
+            discounted_payback_years = (year - 1) + fraction
+
+        schedule.append(
+            {
+                "year": year,
+                "label": f"Y{year}",
+                "ramp_factor": ramp_factor,
+                "utilization_pct": year_util_pct,
+                "revenue": float(yr_metrics["annual_revenue"]),
+                "operating_cost": float(yr_metrics["annual_operating_cost"]),
+                "net_cash_flow": net_cf,
+                "discounted_cf": disc_cf,
+                "cumulative_cf": cum_cf,
+                "cumulative_discounted_cf": cum_dcf,
+            }
+        )
+
+    if net_capex_val <= 0.0 and has_positive_operating_cf:
+        discounted_payback_years = 0.0
+
+    npv = cum_dcf
+    irr_pct = _solve_irr_pct(raw_cash_flows)
+
+    # Closed-form breakeven steady-state utilization (%) where NPV(u) == 0
+    site_nameplate_kw = ports_val * power_val
+    unit_margin = retail_val - utility_val
+    pv_ramp_factor = sum(
+        _year_ramp_factor(year, ramp_pct) / ((1.0 + wacc) ** year)
+        for year in range(1, horizon_val + 1)
+    )
+    pv_annuity_factor = sum(1.0 / ((1.0 + wacc) ** year) for year in range(1, horizon_val + 1))
+
+    breakeven_utilization_pct: float | None = None
+    if site_nameplate_kw > 0.0 and unit_margin > 0.0 and pv_ramp_factor > 0.0:
+        billed_peak_active = site_nameplate_kw * (coincidence_val / 100.0)
+        fixed_annual_opex = (
+            (billed_peak_active * demand_rate_val * 12.0)
+            + (fixed_utility_val * 12.0)
+            + (ports_val * om_val * 12.0)
+        )
+        required_pv = net_capex_val + (fixed_annual_opex * pv_annuity_factor)
+        pv_margin_per_util_pct = (
+            site_nameplate_kw * (HOURS_PER_YEAR / 100.0) * unit_margin * pv_ramp_factor
+        )
+        if pv_margin_per_util_pct > 0.0:
+            candidate_util = required_pv / pv_margin_per_util_pct
+            if 0.0 <= candidate_util <= 100.0:
+                breakeven_utilization_pct = candidate_util
+
+    return {
+        "horizon_years": horizon_val,
+        "discount_rate_pct": wacc_pct,
+        "year1_ramp_pct": ramp_pct,
+        "schedule": schedule,
+        "npv": npv,
+        "irr_pct": irr_pct,
+        "discounted_payback_years": discounted_payback_years,
+        "breakeven_utilization_pct": breakeven_utilization_pct,
+        "total_undiscounted_cf": cum_cf,
+        "is_dcf_viable": bool(npv > 0.0),
+    }
+
+
+def calculate_npv_sensitivity_matrix(
+    ports: int,
+    power_kw: float,
+    net_capex: float,
+    base_utilization_pct: float,
+    base_retail_price_kwh: float,
+    utility_cost_kwh: float,
+    monthly_om_per_port: float,
+    *,
+    demand_charge_kw_mo: float = 0.0,
+    peak_coincidence_pct: float = DEFAULT_PEAK_COINCIDENCE_PCT,
+    monthly_fixed_utility_charge: float = DEFAULT_MONTHLY_FIXED_UTILITY_CHARGE,
+    discount_rate_pct: float = DEFAULT_DISCOUNT_RATE_PCT,
+    analysis_horizon_years: int = DEFAULT_ANALYSIS_HORIZON_YEARS,
+    year1_ramp_pct: float = DEFAULT_YEAR1_RAMP_PCT,
+    util_deltas: Sequence[float] = DEFAULT_SENSITIVITY_UTIL_DELTAS,
+    price_deltas: Sequence[float] = DEFAULT_SENSITIVITY_PRICE_DELTAS,
+) -> dict[str, Any]:
+    """Compute a 2D (default 5x5) NPV sensitivity matrix across utilization and retail price deltas."""
+    base_u = max(0.0, min(100.0, _safe_float(base_utilization_pct, 15.0)))
+    base_p = max(0.01, _safe_float(base_retail_price_kwh, DEFAULT_RETAIL_PRICE_KWH))
+
+    u_deltas = [float(d) for d in util_deltas]
+    p_deltas = [float(d) for d in price_deltas]
+    utilization_values = [round(max(1.0, min(100.0, base_u + du)), 1) for du in u_deltas]
+    retail_price_values = [round(max(0.05, base_p + dp), 2) for dp in p_deltas]
+
+    base_row_index = min(range(len(u_deltas)), key=lambda i: abs(u_deltas[i]))
+    base_col_index = min(range(len(p_deltas)), key=lambda j: abs(p_deltas[j]))
+
+    cells: list[list[dict[str, Any]]] = []
+    viable_count = 0
+    all_npvs: list[float] = []
+
+    for r_idx, (du, cell_u) in enumerate(zip(u_deltas, utilization_values, strict=True)):
+        row_cells: list[dict[str, Any]] = []
+        for c_idx, (dp, cell_p) in enumerate(zip(p_deltas, retail_price_values, strict=True)):
+            dcf = calculate_dcf_metrics(
+                ports=ports,
+                power_kw=power_kw,
+                net_capex=net_capex,
+                utilization_pct=cell_u,
+                retail_price_kwh=cell_p,
+                utility_cost_kwh=utility_cost_kwh,
+                monthly_om_per_port=monthly_om_per_port,
+                demand_charge_kw_mo=demand_charge_kw_mo,
+                peak_coincidence_pct=peak_coincidence_pct,
+                monthly_fixed_utility_charge=monthly_fixed_utility_charge,
+                discount_rate_pct=discount_rate_pct,
+                analysis_horizon_years=analysis_horizon_years,
+                year1_ramp_pct=year1_ramp_pct,
+            )
+            npv_val = float(dcf["npv"])
+            is_viable = bool(dcf["is_dcf_viable"])
+            is_base = r_idx == base_row_index and c_idx == base_col_index
+            if is_viable:
+                viable_count += 1
+            all_npvs.append(npv_val)
+            row_cells.append(
+                {
+                    "utilization_pct": cell_u,
+                    "retail_price_kwh": cell_p,
+                    "util_delta_pct": du,
+                    "price_delta_kwh": dp,
+                    "npv": npv_val,
+                    "irr_pct": dcf["irr_pct"],
+                    "discounted_payback_years": dcf["discounted_payback_years"],
+                    "is_viable": is_viable,
+                    "is_base_case": is_base,
+                    "status_label": "Viable" if is_viable else "Negative NPV",
+                }
+            )
+        cells.append(row_cells)
+
+    total_cells = len(utilization_values) * len(retail_price_values)
+    return {
+        "utilization_values": utilization_values,
+        "retail_price_values": retail_price_values,
+        "util_deltas": u_deltas,
+        "price_deltas": p_deltas,
+        "base_row_index": base_row_index,
+        "base_col_index": base_col_index,
+        "cells": cells,
+        "viable_cell_count": viable_count,
+        "total_cell_count": total_cells,
+        "min_npv": min(all_npvs) if all_npvs else 0.0,
+        "max_npv": max(all_npvs) if all_npvs else 0.0,
     }
 
 
@@ -511,6 +874,21 @@ def compute_site_financial_summary(
         peak_coincidence_pct=peak_coincidence_pct,
         monthly_fixed_utility_charge=monthly_fixed_utility,
     )
+    dcf = calculate_dcf_metrics(
+        ports=cfg.ports,
+        power_kw=float(cfg.power_kw),
+        net_capex=float(net_capex),
+        utilization_pct=utilization_pct,
+        retail_price_kwh=retail_price_kwh,
+        utility_cost_kwh=utility_cost_kwh,
+        monthly_om_per_port=cfg.monthly_om_per_port,
+        demand_charge_kw_mo=demand_charge_kw_mo,
+        peak_coincidence_pct=peak_coincidence_pct,
+        monthly_fixed_utility_charge=monthly_fixed_utility,
+        discount_rate_pct=cfg.discount_rate_pct,
+        analysis_horizon_years=cfg.analysis_horizon_years,
+        year1_ramp_pct=cfg.year1_ramp_pct,
+    )
 
     simple_payback = (
         round(float(payback["simple_payback_years"]), 2)
@@ -522,6 +900,18 @@ def compute_site_financial_summary(
         if payback["five_year_roi_pct"] is not None
         else None
     )
+    npv_rounded = round(float(dcf["npv"]), 2)
+    irr_rounded = round(float(dcf["irr_pct"]), 1) if dcf["irr_pct"] is not None else None
+    disc_payback_rounded = (
+        round(float(dcf["discounted_payback_years"]), 2)
+        if dcf["discounted_payback_years"] is not None
+        else None
+    )
+    breakeven_util_rounded = (
+        round(float(dcf["breakeven_utilization_pct"]), 1)
+        if dcf["breakeven_utilization_pct"] is not None
+        else None
+    )
 
     return {
         "gross_capex": round(gross_capex, 2),
@@ -530,6 +920,15 @@ def compute_site_financial_summary(
         "annual_noi": round(float(payback["annual_noi"]), 2),
         "simple_payback_years": simple_payback,
         "five_year_roi_pct": five_year_roi,
+        "npv": npv_rounded,
+        "irr_pct": irr_rounded,
+        "discounted_payback_years": disc_payback_rounded,
+        "breakeven_utilization_pct": breakeven_util_rounded,
+        "is_dcf_viable": bool(dcf["is_dcf_viable"]),
+        "discount_rate_pct": round(float(dcf["discount_rate_pct"]), 2),
+        "analysis_horizon_years": int(dcf["horizon_years"]),
+        "year1_ramp_pct": round(float(dcf["year1_ramp_pct"]), 1),
+        "dcf_schedule": dcf["schedule"],
         "total_mw": capex.total_mw,
         "civil_cost": round(civil_cost, 2),
         "make_ready_cost": round(make_ready_cost, 2),

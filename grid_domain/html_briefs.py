@@ -21,7 +21,16 @@ from grid_domain.metrics import (
     format_distance,
     format_stress_index,
 )
-from grid_domain.payback import FinancialAssumptions, compute_site_financial_summary
+from grid_domain.payback import (
+    DEFAULT_ANALYSIS_HORIZON_YEARS,
+    DEFAULT_DISCOUNT_RATE_PCT,
+    DEFAULT_PEAK_COINCIDENCE_PCT,
+    DEFAULT_YEAR1_RAMP_PCT,
+    FinancialAssumptions,
+    calculate_dcf_metrics,
+    calculate_npv_sensitivity_matrix,
+    compute_site_financial_summary,
+)
 
 _JINJA_ENV = Environment(
     loader=BaseLoader(),
@@ -517,6 +526,31 @@ td.num, th.num {
   break-inside: avoid;
   page-break-inside: avoid;
 }
+.sens-pos {
+  background: #ecfdf5;
+  color: #065f46;
+  font-weight: 600;
+  text-align: center;
+}
+.sens-neg {
+  background: #fef2f2;
+  color: #991b1b;
+  font-weight: 600;
+  text-align: center;
+}
+.sens-base {
+  background: #e0f2fe;
+  color: #0c4a6e;
+  border: 2px solid #0284c7;
+  font-weight: 700;
+  text-align: center;
+}
+.sens-row-hdr {
+  background: #f8fafc;
+  color: #0f172a;
+  font-weight: 600;
+  text-align: left;
+}
 .disclaimer strong {
   color: #0f172a;
 }
@@ -651,22 +685,22 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         <div class="kpi-card kpi-card-accent">
           <div class="kpi-label">Net Project CAPEX</div>
           <div class="kpi-value">{{ net_capex_str }}</div>
-          <div class="kpi-sub">Gross: {{ gross_capex_str }}</div>
+          <div class="kpi-sub">Gross: {{ gross_capex_str }} · 30C: {{ credit_str }}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Section 30C Credit</div>
-          <div class="kpi-value">{{ credit_str }}</div>
-          <div class="kpi-sub">{{ credit_note }}</div>
+          <div class="kpi-label">Net Present Value ({{ dcf_horizon }}Y NPV)</div>
+          <div class="kpi-value">{{ npv_str }}</div>
+          <div class="kpi-sub">WACC: {{ discount_rate_str }}% · Y1 Ramp: {{ year1_ramp_str }}%</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Annual NOI</div>
-          <div class="kpi-value">{{ annual_noi_str }}</div>
-          <div class="kpi-sub">5-Yr Net Profit: {{ five_year_profit_str }}</div>
+          <div class="kpi-label">IRR / Discounted Payback</div>
+          <div class="kpi-value">{{ irr_str }} · {{ disc_payback_str }}</div>
+          <div class="kpi-sub">Breakeven Util: {{ breakeven_util_str }}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Simple Payback / 5-Yr ROI</div>
-          <div class="kpi-value">{{ payback_str }} · {{ roi_str }}</div>
-          <div class="kpi-sub">{{ ports }} &times; {{ power_kw }} kW ({{ total_mw_str }} MW)</div>
+          <div class="kpi-label">Annual NOI / Simple Payback</div>
+          <div class="kpi-value">{{ annual_noi_str }} · {{ payback_str }}</div>
+          <div class="kpi-sub">5-Yr ROI: {{ roi_str }} ({{ ports }} &times; {{ power_kw }} kW)</div>
         </div>
       </section>
 
@@ -783,20 +817,24 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         </section>
 
         <section class="section-card">
-          <h2><span>3. 5-Year Payback &amp; Operating Pro Forma</span></h2>
-          <div class="table-scroll" tabindex="0" role="region" aria-label="3. 5-Year Payback &amp; Operating Pro Forma">
+          <h2><span>3. Multi-Year DCF &amp; Operating Pro Forma</span></h2>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="3. Multi-Year DCF &amp; Operating Pro Forma">
             <table>
-              <caption class="sr-only">5-Year Payback &amp; Operating Pro Forma</caption>
+              <caption class="sr-only">Multi-Year DCF and Operating Pro Forma</caption>
               <thead>
                 <tr>
-                  <th scope="col">Operating Metric</th>
-                  <th scope="col" class="num">Annual / 5-Year</th>
+                  <th scope="col">Operating / DCF Metric</th>
+                  <th scope="col" class="num">Modeled Value</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>Port Utilization Assumption</td>
-                  <td class="num">{{ util_pct_str }}%</td>
+                  <td>Steady-State Utilization / Year-1 Ramp</td>
+                  <td class="num">{{ util_pct_str }}% · {{ year1_ramp_str }}% Y1 (to Y3)</td>
+                </tr>
+                <tr>
+                  <td>DCF Horizon / Discount Rate (WACC)</td>
+                  <td class="num">{{ dcf_horizon }} yrs · {{ discount_rate_str }}%</td>
                 </tr>
                 <tr>
                   <td>Retail Charging Price / Utility Cost</td>
@@ -807,22 +845,22 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                   <td class="num">{{ monthly_om_str }}/mo</td>
                 </tr>
                 <tr>
-                  <td>Annual Energy Dispensed</td>
-                  <td class="num">{{ annual_kwh_str }} kWh/yr</td>
-                </tr>
-                <tr>
-                  <td>Gross Annual Revenue</td>
-                  <td class="num">{{ annual_revenue_str }}/yr</td>
-                </tr>
-                <tr>
-                  <td>Annual Energy + O&amp;M Costs</td>
-                  <td class="num">{{ annual_opex_str }}/yr</td>
+                  <td>Steady-State Revenue / OpEx</td>
+                  <td class="num">{{ annual_revenue_str }} / {{ annual_opex_str }}</td>
                 </tr>
                 <tr class="row-highlight">
                   <td>Annual Net Operating Income (NOI)</td>
                   <td class="num">{{ annual_noi_str }}/yr</td>
                 </tr>
                 <tr class="row-highlight">
+                  <td>Net Present Value (NPV) / IRR</td>
+                  <td class="num">{{ npv_str }} · {{ irr_str }}</td>
+                </tr>
+                <tr>
+                  <td>Discounted Payback / Breakeven Util</td>
+                  <td class="num">{{ disc_payback_str }} · {{ breakeven_util_str }}</td>
+                </tr>
+                <tr>
                   <td>Simple Payback / 5-Year Cumulative ROI</td>
                   <td class="num">{{ payback_str }} · {{ roi_str }}</td>
                 </tr>
@@ -836,6 +874,70 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           {% endif %}
         </section>
       </div>
+
+      <section class="section-card avoid-break">
+        <h2>
+          <span>{{ dcf_horizon }}-Year DCF Cash-Flow Schedule</span>
+          <span class="section-tag">WACC {{ discount_rate_str }}% · Y1 Ramp {{ year1_ramp_str }}%</span>
+        </h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="{{ dcf_horizon }}-Year DCF Cash-Flow Schedule">
+          <table>
+            <caption class="sr-only">{{ dcf_horizon }}-Year Discounted Cash-Flow Schedule</caption>
+            <thead>
+              <tr>
+                <th scope="col">Year</th>
+                <th scope="col" class="num">Utilization %</th>
+                <th scope="col" class="num">Revenue</th>
+                <th scope="col" class="num">Operating Cost</th>
+                <th scope="col" class="num">Net Cash Flow</th>
+                <th scope="col" class="num">Discounted CF</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in dcf_schedule_rows %}
+              <tr {% if row.is_y0 %}class="row-highlight"{% endif %}>
+                <td>{{ row.label }}</td>
+                <td class="num">{{ row.util_str }}</td>
+                <td class="num">{{ row.revenue_str }}</td>
+                <td class="num">{{ row.opex_str }}</td>
+                <td class="num {% if row.ncf_neg %}neg-cell{% endif %}">{{ row.ncf_str }}</td>
+                <td class="num {% if row.dcf_neg %}neg-cell{% endif %}">{{ row.dcf_str }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section-card avoid-break">
+        <h2>
+          <span>NPV Sensitivity Matrix (Utilization vs. Retail Price)</span>
+          <span class="section-tag">{{ sens_summary.viable_count }}/{{ sens_summary.total_count }} Scenarios Viable · Range {{ sens_summary.min_npv_str }} to {{ sens_summary.max_npv_str }}</span>
+        </h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="NPV Sensitivity Matrix">
+          <table>
+            <caption class="sr-only">5x5 NPV Sensitivity Matrix across Steady-State Utilization and Retail Charging Price</caption>
+            <thead>
+              <tr>
+                <th scope="col">Util &#92; Price</th>
+                {% for price_lbl in sens_price_headers %}
+                <th scope="col" class="num">{{ price_lbl }}</th>
+                {% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for srow in sens_rows %}
+              <tr>
+                <td class="sens-row-hdr">{{ srow.util_label }}</td>
+                {% for cell in srow.cells %}
+                <td class="{{ cell.css_class }}">{{ cell.marker }} {{ cell.npv_compact }}<span class="sr-only"> ({{ cell.sr_label }})</span></td>
+                {% endfor %}
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <section class="chart-card avoid-break">
         <div class="chart-title">Capital Stack Allocation (Gross CAPEX Components &amp; 30C Offset)</div>
@@ -921,13 +1023,15 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
       <footer class="disclaimer">
         <strong>Heuristic Planning Disclaimer:</strong>
         Financial figures in this brief are editable heuristic planning estimates generated from
-        {{ ports }} &times; {{ power_kw }} kW ports ({{ architecture }}), {{ util_pct_str }}% port
-        utilization, ${{ retail_price_str }}/kWh retail price, ${{ utility_cost_str }}/kWh blended
-        commercial utility cost ({{ iso_code }} preset baseline), and {{ monthly_om_str }}/port/month
-        O&amp;M. Estimates are not empirically calibrated forecasts and exclude discounted cash-flow
-        (DCF) discounting, utility peak demand charges, land lease costs, and site-specific civil
-        engineering quotes. IRS Section 30C tax credit eligibility is a planning estimate subject to
-        formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA) verification.
+        {{ ports }} &times; {{ power_kw }} kW ports ({{ architecture }}), {{ util_pct_str }}%
+        steady-state utilization ({{ year1_ramp_str }}% Year-1 ramp to Year 3), a {{ dcf_horizon }}-year
+        discounted cash-flow (DCF) schedule at {{ discount_rate_str }}% WACC, ${{ retail_price_str }}/kWh
+        retail price, ${{ utility_cost_str }}/kWh commercial utility energy rate ({{ iso_code }} baseline),
+        and {{ monthly_om_str }}/port/month O&amp;M. Estimates are not empirically calibrated forecasts
+        and exclude time-of-use interval simulation, mid-life hardware replacement CAPEX, land lease
+        costs, and site-specific civil engineering quotes. IRS Section 30C tax credit eligibility is a
+        planning estimate subject to formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA)
+        verification.
       </footer>
       <div class="report-footer-bar">
         <span>National EV Grid Command &amp; Corridor Reach Simulator</span>
@@ -1634,6 +1738,165 @@ def render_site_brief_html(
         fin.get("five_year_net_profit"), (5.0 * annual_noi_val) - net_val
     )
 
+    ports_val = int(fin.get("ports", 4))
+    power_kw_val = int(fin.get("power_kw", 150))
+    util_val = _safe_float(fin.get("utilization_pct"), 15.0)
+    retail_val = _safe_float(fin.get("retail_price_kwh"), 0.45)
+    utility_val = _safe_float(fin.get("utility_cost_kwh"), 0.15)
+    monthly_om_val = _safe_float(fin.get("monthly_om_per_port"), 250.0)
+    demand_val = _safe_float(fin.get("demand_charge_kw_mo"), 0.0)
+    coincidence_val = _safe_float(fin.get("peak_coincidence_pct"), DEFAULT_PEAK_COINCIDENCE_PCT)
+    fixed_util_val = _safe_float(fin.get("monthly_fixed_utility_charge"), 0.0)
+    discount_rate_val = _safe_float(fin.get("discount_rate_pct"), DEFAULT_DISCOUNT_RATE_PCT)
+    horizon_val = round(
+        _safe_float(fin.get("analysis_horizon_years"), DEFAULT_ANALYSIS_HORIZON_YEARS)
+    )
+    ramp_val = _safe_float(fin.get("year1_ramp_pct"), DEFAULT_YEAR1_RAMP_PCT)
+
+    dcf_schedule_raw = fin.get("dcf_schedule")
+    if not isinstance(dcf_schedule_raw, Sequence) or not dcf_schedule_raw:
+        dcf_computed = calculate_dcf_metrics(
+            ports=ports_val,
+            power_kw=float(power_kw_val),
+            net_capex=net_val,
+            utilization_pct=util_val,
+            retail_price_kwh=retail_val,
+            utility_cost_kwh=utility_val,
+            monthly_om_per_port=monthly_om_val,
+            demand_charge_kw_mo=demand_val,
+            peak_coincidence_pct=coincidence_val,
+            monthly_fixed_utility_charge=fixed_util_val,
+            discount_rate_pct=discount_rate_val,
+            analysis_horizon_years=horizon_val,
+            year1_ramp_pct=ramp_val,
+        )
+        dcf_schedule_raw = dcf_computed["schedule"]
+        npv_val = float(dcf_computed["npv"])
+        irr_raw = dcf_computed["irr_pct"]
+        disc_pb_raw = dcf_computed["discounted_payback_years"]
+        be_util_raw = dcf_computed["breakeven_utilization_pct"]
+        horizon_val = int(dcf_computed["horizon_years"])
+        discount_rate_val = float(dcf_computed["discount_rate_pct"])
+        ramp_val = float(dcf_computed["year1_ramp_pct"])
+    else:
+        npv_val = _safe_float(fin.get("npv"), 0.0)
+        irr_raw = fin.get("irr_pct")
+        disc_pb_raw = fin.get("discounted_payback_years")
+        be_util_raw = fin.get("breakeven_utilization_pct")
+
+    sens_raw = fin.get("sensitivity_matrix")
+    if not isinstance(sens_raw, Mapping) or not sens_raw.get("cells"):
+        sens_raw = calculate_npv_sensitivity_matrix(
+            ports=ports_val,
+            power_kw=float(power_kw_val),
+            net_capex=net_val,
+            base_utilization_pct=util_val,
+            base_retail_price_kwh=retail_val,
+            utility_cost_kwh=utility_val,
+            monthly_om_per_port=monthly_om_val,
+            demand_charge_kw_mo=demand_val,
+            peak_coincidence_pct=coincidence_val,
+            monthly_fixed_utility_charge=fixed_util_val,
+            discount_rate_pct=discount_rate_val,
+            analysis_horizon_years=horizon_val,
+            year1_ramp_pct=ramp_val,
+        )
+
+    def _fmt_signed_usd(val: float) -> str:
+        rounded = round(float(val))
+        if rounded > 0:
+            return f"+${rounded:,}"
+        if rounded < 0:
+            return f"-${abs(rounded):,}"
+        return "$0"
+
+    def _fmt_compact_usd(val: float) -> str:
+        num = float(val)
+        sign = "+" if num > 0 else ("-" if num < 0 else "")
+        av = abs(num)
+        if av >= 1_000_000.0:
+            return f"{sign}${av / 1_000_000.0:.2f}M"
+        if av >= 1_000.0:
+            return f"{sign}${round(av / 1_000.0):,}k"
+        return f"{sign}${round(av):,}"
+
+    npv_str = _fmt_signed_usd(npv_val)
+    irr_str = (
+        f"{float(irr_raw):.1f}%"
+        if irr_raw is not None and math.isfinite(float(irr_raw))
+        else "Not viable"
+    )
+    disc_payback_str = (
+        f"{float(disc_pb_raw):.2f} yrs"
+        if disc_pb_raw is not None and math.isfinite(float(disc_pb_raw))
+        else "Not recovered"
+    )
+    breakeven_util_str = (
+        f"{float(be_util_raw):.1f}%"
+        if be_util_raw is not None and math.isfinite(float(be_util_raw))
+        else "N/A (>100%)"
+    )
+
+    dcf_schedule_rows = []
+    for row in dcf_schedule_raw:
+        yr = int(row.get("year", 0))
+        ncf = _safe_float(row.get("net_cash_flow"), 0.0)
+        dcf_cf = _safe_float(row.get("discounted_cf"), 0.0)
+        dcf_schedule_rows.append(
+            {
+                "is_y0": yr == 0,
+                "label": str(row.get("label") or f"Y{yr}"),
+                "util_str": "-"
+                if yr == 0
+                else f"{_safe_float(row.get('utilization_pct'), 0.0):.1f}%",
+                "revenue_str": _fmt_currency(row.get("revenue", 0.0)),
+                "opex_str": _fmt_currency(row.get("operating_cost", 0.0)),
+                "ncf_str": _fmt_signed_usd(ncf),
+                "ncf_neg": ncf < 0.0,
+                "dcf_str": _fmt_signed_usd(dcf_cf),
+                "dcf_neg": dcf_cf < 0.0,
+            }
+        )
+
+    sens_price_headers = [f"${float(p):.2f}" for p in sens_raw.get("retail_price_values", [])]
+    sens_rows = []
+    for u_val, r_cells in zip(
+        sens_raw.get("utilization_values", []), sens_raw.get("cells", []), strict=True
+    ):
+        formatted_cells = []
+        for cell in r_cells:
+            c_npv = _safe_float(cell.get("npv"), 0.0)
+            is_base = bool(cell.get("is_base_case", False))
+            is_v = bool(cell.get("is_viable", c_npv > 0.0))
+            if is_base:
+                css_cls = "sens-base"
+                marker = "★"
+                sr_lbl = f"Base Case, {'Viable' if is_v else 'Negative NPV'}"
+            elif is_v:
+                css_cls = "sens-pos"
+                marker = "✓"
+                sr_lbl = "Viable"
+            else:
+                css_cls = "sens-neg"
+                marker = "✗"
+                sr_lbl = "Negative NPV"
+            formatted_cells.append(
+                {
+                    "css_class": css_cls,
+                    "marker": marker,
+                    "npv_compact": _fmt_compact_usd(c_npv),
+                    "sr_label": sr_lbl,
+                }
+            )
+        sens_rows.append({"util_label": f"{float(u_val):.1f}%", "cells": formatted_cells})
+
+    sens_summary = {
+        "viable_count": int(sens_raw.get("viable_cell_count", 0)),
+        "total_count": int(sens_raw.get("total_cell_count", 25)),
+        "min_npv_str": _fmt_compact_usd(_safe_float(sens_raw.get("min_npv"), 0.0)),
+        "max_npv_str": _fmt_compact_usd(_safe_float(sens_raw.get("max_npv"), 0.0)),
+    }
+
     denom = gross_val if gross_val > 0 else max(hw_val + mr_val + civ_val, 1.0)
     hw_w = round((hw_val / denom) * 720.0, 1)
     mr_w = round((mr_val / denom) * 720.0, 1)
@@ -1706,6 +1969,17 @@ def render_site_brief_html(
         annual_revenue_str=_fmt_currency(fin.get("annual_revenue")),
         annual_opex_str=_fmt_currency(fin.get("annual_operating_cost")),
         is_viable=bool(fin.get("is_viable", True)),
+        dcf_horizon=horizon_val,
+        discount_rate_str=f"{discount_rate_val:.1f}",
+        year1_ramp_str=f"{ramp_val:.0f}",
+        npv_str=npv_str,
+        irr_str=irr_str,
+        disc_payback_str=disc_payback_str,
+        breakeven_util_str=breakeven_util_str,
+        dcf_schedule_rows=dcf_schedule_rows,
+        sens_price_headers=sens_price_headers,
+        sens_rows=sens_rows,
+        sens_summary=sens_summary,
         capex_bars=capex_bars,
         site_rfp=_format_rfp_intel_row(site_title, rfp_intel)[0] if rfp_intel is not None else None,
     )

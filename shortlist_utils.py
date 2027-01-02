@@ -23,6 +23,7 @@ from grid_domain.payback import (
     MAX_UTILIZATION_PCT,
     MIN_UTILIZATION_PCT,
     FinancialAssumptions,
+    calculate_dcf_metrics,
 )
 
 try:
@@ -42,6 +43,9 @@ FINANCIAL_EXPORT_COLUMNS: tuple[str, ...] = (
     "annual_noi",
     "simple_payback_years",
     "five_year_roi_pct",
+    "npv",
+    "irr_pct",
+    "discounted_payback_years",
 )
 FINANCIAL_EXPORT_COLUMN_LABELS: dict[str, str] = {
     "gross_capex": "Gross CAPEX ($)",
@@ -50,6 +54,9 @@ FINANCIAL_EXPORT_COLUMN_LABELS: dict[str, str] = {
     "annual_noi": "Annual NOI ($/yr)",
     "simple_payback_years": "Simple Payback (yrs)",
     "five_year_roi_pct": "5-Year ROI (%)",
+    "npv": "NPV ($)",
+    "irr_pct": "IRR (%)",
+    "discounted_payback_years": "Discounted Payback (yrs)",
 }
 CATCHMENT_EXPORT_COLUMNS: tuple[str, ...] = (
     "nearest_charger_network",
@@ -313,6 +320,31 @@ def enrich_dataframe_with_financials(
             np.nan,
         )
 
+    npv_arr = np.empty(n, dtype=np.float64)
+    irr_arr = np.full(n, np.nan, dtype=np.float64)
+    disc_payback_arr = np.full(n, np.nan, dtype=np.float64)
+    for i in range(n):
+        dcf = calculate_dcf_metrics(
+            ports=ports,
+            power_kw=float(power_kw),
+            net_capex=float(net_capex[i]),
+            utilization_pct=float(util_pct[i]),
+            retail_price_kwh=float(retail_price[i]),
+            utility_cost_kwh=float(utility_rate[i]),
+            monthly_om_per_port=cfg.monthly_om_per_port,
+            demand_charge_kw_mo=demand_rate,
+            peak_coincidence_pct=coincidence_pct,
+            monthly_fixed_utility_charge=max(0.0, float(cfg.monthly_fixed_utility_charge)),
+            discount_rate_pct=cfg.discount_rate_pct,
+            analysis_horizon_years=cfg.analysis_horizon_years,
+            year1_ramp_pct=cfg.year1_ramp_pct,
+        )
+        npv_arr[i] = round(float(dcf["npv"]), 2)
+        if dcf["irr_pct"] is not None:
+            irr_arr[i] = round(float(dcf["irr_pct"]), 1)
+        if dcf["discounted_payback_years"] is not None:
+            disc_payback_arr[i] = round(float(dcf["discounted_payback_years"]), 2)
+
     enriched = df.copy()
     enriched["gross_capex"] = gross_capex
     enriched["section_30c_credit"] = section_30c_credit
@@ -320,6 +352,9 @@ def enrich_dataframe_with_financials(
     enriched["annual_noi"] = annual_noi
     enriched["simple_payback_years"] = payback_years
     enriched["five_year_roi_pct"] = five_year_roi
+    enriched["npv"] = npv_arr
+    enriched["irr_pct"] = irr_arr
+    enriched["discounted_payback_years"] = disc_payback_arr
     return enriched
 
 
