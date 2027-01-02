@@ -540,16 +540,35 @@ def _render_candidate_dossier(
         elif tract_error_note:
             st.caption(f"Tract lookup notice: {tract_error_note}")
 
+        is_offline_site = (
+            str(site.get("data_mode") or "").strip().lower() == "offline"
+            or nearest_name.strip().lower() == "unavailable offline"
+        )
         m1, m2, m3 = st.columns(3)
         with m1:
             st.markdown(f"**Coordinates**\n\n`{s_lat:.5f}, {s_lon:.5f}`")
         with m2:
-            st.markdown(
-                f"**Nearest Fast Charger**\n\n`{format_distance(dist_miles)} mi` ({nearest_name})"
-            )
+            if is_offline_site or not math.isfinite(dist_miles):
+                st.markdown("**Nearest Fast Charger**\n\n`Unavailable offline` (PostGIS required)")
+            else:
+                st.markdown(
+                    f"**Nearest Fast Charger**\n\n`{format_distance(dist_miles)} mi` ({nearest_name})"
+                )
         with m3:
-            st.markdown(
-                f"**Nearest Transmission Line**\n\n`{format_distance(trans_dist_miles)} mi`"
+            if is_offline_site or not math.isfinite(trans_dist_miles):
+                st.markdown(
+                    "**Nearest Transmission Line**\n\n`Unavailable offline` (PostGIS required)"
+                )
+            else:
+                st.markdown(
+                    f"**Nearest Transmission Line**\n\n`{format_distance(trans_dist_miles)} mi`"
+                )
+        if is_offline_site:
+            st.info(
+                "📡 **Offline Mode Disclosure:** PostGIS transmission line distances and nearby EV "
+                "charger proximity layers are unavailable offline. Local federal datasets (tract "
+                "eligibility, BLS QCEW/PPI county cost indices, and EIA state commercial electricity "
+                "rates) remain active."
             )
 
         st.markdown("---")

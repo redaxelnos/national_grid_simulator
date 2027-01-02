@@ -193,6 +193,10 @@ def check_eia_api() -> dict[str, Any]:
         }
         resp = requests.get(base_url, params=params, timeout=TIMEOUT_SECONDS)
         entry["http_status"] = resp.status_code
+        if resp.status_code == 403:
+            entry["status"] = "waf_blocked"
+            entry["note"] = "EIA-930 API returned HTTP 403 (Akamai WAF blocked from CI runner)."
+            return entry
         resp.raise_for_status()
         records = resp.json().get("response", {}).get("data", [])
         entry["record_count"] = len(records)
@@ -200,11 +204,16 @@ def check_eia_api() -> dict[str, Any]:
             entry["status"] = "error"
             entry["error"] = "EIA-930 API returned 0 records for PJM"
     except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
-        entry["status"] = "error"
         if isinstance(exc, requests.HTTPError) and exc.response is not None:
             entry["http_status"] = exc.response.status_code
+            if exc.response.status_code == 403:
+                entry["status"] = "waf_blocked"
+                entry["note"] = "EIA-930 API returned HTTP 403 (Akamai WAF blocked from CI runner)."
+                return entry
+            entry["status"] = "error"
             entry["error"] = f"EIA-930 API returned HTTP {exc.response.status_code}"
         else:
+            entry["status"] = "error"
             entry["error"] = f"EIA-930 request failed ({type(exc).__name__})"
     return entry
 
@@ -243,6 +252,12 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
             timeout=TIMEOUT_SECONDS,
         )
         entry["http_status"] = resp.status_code
+        if resp.status_code == 403:
+            entry["status"] = "waf_blocked"
+            entry["note"] = (
+                "EIA retail-sales API returned HTTP 403 (Akamai WAF blocked from CI runner)."
+            )
+            return entry
         resp.raise_for_status()
         records = resp.json().get("response", {}).get("data", [])
         entry["record_count"] = len(records)
@@ -252,8 +267,19 @@ def check_eia_retail_sales_api() -> dict[str, Any]:
         else:
             entry["latest_period"] = str(records[0].get("period") or "")
     except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
-        entry["status"] = "error"
-        entry["error"] = f"EIA retail-sales request failed ({type(exc).__name__})"
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            entry["http_status"] = exc.response.status_code
+            if exc.response.status_code == 403:
+                entry["status"] = "waf_blocked"
+                entry["note"] = (
+                    "EIA retail-sales API returned HTTP 403 (Akamai WAF blocked from CI runner)."
+                )
+                return entry
+            entry["status"] = "error"
+            entry["error"] = f"EIA retail-sales API returned HTTP {exc.response.status_code}"
+        else:
+            entry["status"] = "error"
+            entry["error"] = f"EIA retail-sales request failed ({type(exc).__name__})"
     return entry
 
 
@@ -480,11 +506,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "generated_at": datetime.now(UTC).isoformat(),
             "sources_checked": len(results),
             "sources_healthy": sum(1 for r in results if r["status"] == "ok"),
+            "sources_waf_blocked": sum(1 for r in results if r["status"] == "waf_blocked"),
             "datasets": results,
         }
     )
 
-    unhealthy = [r for r in manifest["datasets"] if r["status"] != "ok"]
+    unhealthy = [r for r in manifest["datasets"] if r["status"] not in ("ok", "waf_blocked")]
     all_errored = len(hard_errors) == len(results)
     strict_failed = strict and bool(unhealthy)
     failed = all_errored or strict_failed

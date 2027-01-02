@@ -479,7 +479,7 @@ def test_render_app_sanitizes_operational_error_and_supports_retry(caplog) -> No
     with caplog.at_level(logging.ERROR):
         result = _run_render_app(sidebar_state, regional_side_effect=dsn_error)
 
-    assert result["stopped"]
+    assert not result["stopped"]
     assert result["st"].errors == [GENERIC_DB_ERROR]
     assert all(
         token not in result["st"].errors[0]
@@ -492,6 +492,7 @@ def test_render_app_sanitizes_operational_error_and_supports_retry(caplog) -> No
     assert any(
         "Database query failed" in rec.getMessage() and rec.exc_info for rec in caplog.records
     )
+    assert len(result["layers_kwargs"]["candidates_df"]) == 8
 
     # Clicking Retry Connection clears regional session cache keys, resets DB, and reruns.
     retry_result = _run_render_app(
@@ -518,12 +519,14 @@ def test_render_app_handles_missing_database_url_as_degraded_mode() -> None:
         regional_side_effect=RuntimeError("MISSING_DATABASE_URL"),
     )
 
-    assert result["stopped"]
+    assert not result["stopped"]
     assert not result["st"].errors
     assert any("DATABASE_URL" in msg for msg in result["st"].warnings)
+    assert any("Offline Mode" in msg for msg in result["st"].warnings)
     assert ("national-alert-status", "DATABASE_URL secret is not configured.") in result[
         "announcements"
     ]
+    assert len(result["layers_kwargs"]["candidates_df"]) == 8
 
 
 @pytest.mark.parametrize(
