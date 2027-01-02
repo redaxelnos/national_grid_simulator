@@ -15,12 +15,15 @@ from ev_grid_shared import shortlist as _impl
 
 from grid_domain.metrics import STRESS_CRITICAL_THRESHOLD, STRESS_MODERATE_THRESHOLD
 from grid_domain.payback import (
+    DEFAULT_NATIONAL_DEMAND_CHARGE_KW,
     DEFAULT_NATIONAL_UTILITY_RATE_KWH,
-    DEFAULT_PEAK_COINCIDENCE_PCT,
     DEFAULT_RETAIL_PRICE_KWH,
     HOURS_PER_YEAR,
     ISO_COMMERCIAL_RATE_PRESETS,
+    ISO_DEMAND_CHARGE_PRESETS,
+    MAX_PEAK_COINCIDENCE_PCT,
     MAX_UTILIZATION_PCT,
+    MIN_PEAK_COINCIDENCE_PCT,
     MIN_UTILIZATION_PCT,
     FinancialAssumptions,
     calculate_dcf_metrics,
@@ -263,16 +266,24 @@ def enrich_dataframe_with_financials(
     net_capex = np.round(np.maximum(0.0, gross_capex - section_30c_credit), 2)
 
     dist_arr = np.maximum(0.0, _numeric_series_or_default(df, "dist_miles", 2.0))
+    default_raw_util = 9.0 + np.minimum(dist_arr / 5.0, 1.0) * 14.0
+    default_util_pct = np.round(
+        np.clip(default_raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT), 1
+    )
     if cfg.utilization_pct is not None:
         util_pct = np.full(n, max(0.0, float(cfg.utilization_pct)), dtype=np.float64)
     else:
-        raw_util = 9.0 + np.minimum(dist_arr / 5.0, 1.0) * 14.0
-        util_pct = np.round(np.clip(raw_util, MIN_UTILIZATION_PCT, MAX_UTILIZATION_PCT), 1)
+        util_pct = default_util_pct
+
+    iso_series = (
+        df["site_iso_code"].fillna("").astype(str).str.strip().str.upper()
+        if "site_iso_code" in df.columns
+        else None
+    )
 
     if cfg.utility_cost_kwh is not None:
         utility_rate = np.full(n, max(0.0, float(cfg.utility_cost_kwh)), dtype=np.float64)
-    elif "site_iso_code" in df.columns:
-        iso_series = df["site_iso_code"].fillna("").astype(str).str.strip().str.upper()
+    elif iso_series is not None:
         utility_rate = (
             iso_series.map(ISO_COMMERCIAL_RATE_PRESETS)
             .fillna(DEFAULT_NATIONAL_UTILITY_RATE_KWH)
@@ -288,14 +299,27 @@ def enrich_dataframe_with_financials(
 
     nameplate_kw = ports * float(power_kw)
     annual_kwh = nameplate_kw * HOURS_PER_YEAR * (util_pct / 100.0)
-    demand_rate = (
-        max(0.0, float(cfg.demand_charge_kw_mo)) if cfg.demand_charge_kw_mo is not None else 0.0
-    )
-    coincidence_pct = (
-        max(0.0, min(100.0, float(cfg.peak_coincidence_pct)))
-        if cfg.peak_coincidence_pct is not None
-        else DEFAULT_PEAK_COINCIDENCE_PCT
-    )
+    if cfg.demand_charge_kw_mo is not None:
+        demand_rate = np.full(n, max(0.0, float(cfg.demand_charge_kw_mo)), dtype=np.float64)
+    elif iso_series is not None:
+        demand_rate = (
+            iso_series.map(ISO_DEMAND_CHARGE_PRESETS)
+            .fillna(DEFAULT_NATIONAL_DEMAND_CHARGE_KW)
+            .to_numpy(dtype=np.float64)
+        )
+    else:
+        demand_rate = np.full(n, DEFAULT_NATIONAL_DEMAND_CHARGE_KW, dtype=np.float64)
+
+    if cfg.peak_coincidence_pct is not None:
+        coincidence_pct = np.full(
+            n, max(0.0, min(100.0, float(cfg.peak_coincidence_pct))), dtype=np.float64
+        )
+    else:
+        raw_coincidence = np.maximum(default_util_pct, 50.0 + default_util_pct)
+        coincidence_pct = np.round(
+            np.clip(raw_coincidence, MIN_PEAK_COINCIDENCE_PCT, MAX_PEAK_COINCIDENCE_PCT),
+            1,
+        )
     billed_peak_kw = np.where(util_pct > 0.0, nameplate_kw * (coincidence_pct / 100.0), 0.0)
     annual_demand_cost = billed_peak_kw * demand_rate * 12.0
     annual_fixed_utility = max(0.0, float(cfg.monthly_fixed_utility_charge)) * 12.0
@@ -332,8 +356,8 @@ def enrich_dataframe_with_financials(
             retail_price_kwh=float(retail_price[i]),
             utility_cost_kwh=float(utility_rate[i]),
             monthly_om_per_port=cfg.monthly_om_per_port,
-            demand_charge_kw_mo=demand_rate,
-            peak_coincidence_pct=coincidence_pct,
+            demand_charge_kw_mo=float(demand_rate[i]),
+            peak_coincidence_pct=float(coincidence_pct[i]),
             monthly_fixed_utility_charge=max(0.0, float(cfg.monthly_fixed_utility_charge)),
             discount_rate_pct=cfg.discount_rate_pct,
             analysis_horizon_years=cfg.analysis_horizon_years,

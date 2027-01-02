@@ -841,12 +841,24 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                   <td class="num">${{ retail_price_str }} / ${{ utility_cost_str }} per kWh</td>
                 </tr>
                 <tr>
+                  <td>Demand Charge / Peak Coincidence</td>
+                  <td class="num">${{ demand_charge_str }}/kW-mo · {{ peak_coincidence_str }}%</td>
+                </tr>
+                <tr>
+                  <td>Annual Demand Cost</td>
+                  <td class="num">{{ annual_demand_cost_str }}/yr</td>
+                </tr>
+                <tr>
                   <td>Monthly O&amp;M per Port</td>
                   <td class="num">{{ monthly_om_str }}/mo</td>
                 </tr>
                 <tr>
-                  <td>Steady-State Revenue / OpEx</td>
-                  <td class="num">{{ annual_revenue_str }} / {{ annual_opex_str }}</td>
+                  <td>Steady-State Annual Revenue</td>
+                  <td class="num">{{ annual_revenue_str }}/yr</td>
+                </tr>
+                <tr>
+                  <td>Annual Operating Cost (Energy + Demand + O&amp;M)</td>
+                  <td class="num">{{ annual_opex_str }}/yr</td>
                 </tr>
                 <tr class="row-highlight">
                   <td>Annual Net Operating Income (NOI)</td>
@@ -1027,7 +1039,14 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         steady-state utilization ({{ year1_ramp_str }}% Year-1 ramp to Year 3), a {{ dcf_horizon }}-year
         discounted cash-flow (DCF) schedule at {{ discount_rate_str }}% WACC, ${{ retail_price_str }}/kWh
         retail price, ${{ utility_cost_str }}/kWh commercial utility energy rate ({{ iso_code }} baseline),
-        and {{ monthly_om_str }}/port/month O&amp;M. Estimates are not empirically calibrated forecasts
+        and {{ monthly_om_str }}/port/month O&amp;M.
+        {% if demand_charge_active %}
+        Utility peak demand charges are included in the pro-forma totals at ${{ demand_charge_str }}/kW-mo
+        ({{ peak_coincidence_str }}% peak coincidence; {{ annual_demand_cost_str }}/yr).
+        {% else %}
+        Utility peak demand charges are set to $0.00/kW-mo (energy-only tariff assumption).
+        {% endif %}
+        Estimates are not empirically calibrated forecasts
         and exclude time-of-use interval simulation, mid-life hardware replacement CAPEX, land lease
         costs, and site-specific civil engineering quotes. IRS Section 30C tax credit eligibility is a
         planning estimate subject to formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA)
@@ -1260,7 +1279,7 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                 <th scope="col" class="num">Simple Payback</th>
                 <th scope="col" class="num">5-Year Net Profit</th>
                 <th scope="col" class="num">5-Year ROI</th>
-                <th scope="col" class="num">Util. / Tariff</th>
+                <th scope="col" class="num">Util. / Tariff &amp; Demand</th>
               </tr>
             </thead>
             <tbody>
@@ -1280,7 +1299,7 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                 {{ metric_cell(row.payback_str, is_best=row.best_payback, is_num=True, is_neg=not row.is_viable) }}
                 <td class="num {% if row.five_year_profit_neg %}neg-cell{% endif %}">{{ row.five_year_profit_str }}</td>
                 {{ metric_cell(row.roi_str, is_best=row.best_roi, is_num=True, is_neg=row.five_year_profit_neg) }}
-                <td class="num">{{ row.util_tariff_str }}</td>
+                <td class="num">{{ row.util_tariff_str }}<span class="delta-pill">{{ row.demand_tariff_str }}</span></td>
               </tr>
               {% endfor %}
               <tr class="row-highlight">
@@ -1298,7 +1317,7 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
                 <td class="num">{{ portfolio.payback_str }}</td>
                 <td class="num">{{ portfolio.five_year_profit_str }}</td>
                 <td class="num">{{ portfolio.roi_str }}</td>
-                <td class="num">{{ portfolio.avg_util_str }}% avg</td>
+                <td class="num">{{ portfolio.avg_util_str }}% avg<span class="delta-pill">{{ portfolio.avg_demand_str }}/kW-mo avg</span></td>
               </tr>
             </tbody>
           </table>
@@ -1438,8 +1457,8 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
         <strong>Heuristic Planning Disclaimer:</strong>
         All CAPEX, IRS Section 30C, annual NOI, simple payback, and 5-year ROI figures are editable
         heuristic planning estimates modeled using {{ config_summary }} and active regional commercial
-        electricity rate presets. They are not empirically calibrated forecasts and exclude DCF
-        discounting, peak demand charges, land acquisition/lease costs, and formal utility
+        electricity rate presets. {{ demand_disclaimer_note }} They are not empirically calibrated
+        forecasts and exclude DCF discounting, land acquisition/lease costs, and formal utility
         interconnection engineering studies. IRS Section 30C tax credit eligibility is subject to
         formal census-tract and Prevailing Wage &amp; Apprenticeship (PWA) verification.
       </footer>
@@ -1746,6 +1765,14 @@ def render_site_brief_html(
     monthly_om_val = _safe_float(fin.get("monthly_om_per_port"), 250.0)
     demand_val = _safe_float(fin.get("demand_charge_kw_mo"), 0.0)
     coincidence_val = _safe_float(fin.get("peak_coincidence_pct"), DEFAULT_PEAK_COINCIDENCE_PCT)
+    raw_annual_demand = fin.get("annual_demand_cost")
+    if raw_annual_demand is not None:
+        annual_demand_val = _safe_float(raw_annual_demand, 0.0)
+    else:
+        billed_peak_kw = (
+            ports_val * float(power_kw_val) * (coincidence_val / 100.0) if util_val > 0.0 else 0.0
+        )
+        annual_demand_val = billed_peak_kw * demand_val * 12.0
     fixed_util_val = _safe_float(fin.get("monthly_fixed_utility_charge"), 0.0)
     discount_rate_val = _safe_float(fin.get("discount_rate_pct"), DEFAULT_DISCOUNT_RATE_PCT)
     horizon_val = round(
@@ -1964,6 +1991,10 @@ def render_site_brief_html(
         util_pct_str=f"{_safe_float(fin.get('utilization_pct'), 15.0):.1f}",
         retail_price_str=f"{_safe_float(fin.get('retail_price_kwh'), 0.45):.2f}",
         utility_cost_str=f"{_safe_float(fin.get('utility_cost_kwh'), 0.15):.2f}",
+        demand_charge_str=f"{demand_val:.2f}",
+        peak_coincidence_str=f"{coincidence_val:.1f}",
+        annual_demand_cost_str=_fmt_currency(annual_demand_val),
+        demand_charge_active=demand_val > 0.0,
         monthly_om_str=_fmt_currency(fin.get("monthly_om_per_port", 250.0)),
         annual_kwh_str=f"{round(_safe_float(fin.get('annual_kwh'), 0.0)):,}",
         annual_revenue_str=_fmt_currency(fin.get("annual_revenue")),
@@ -2079,6 +2110,7 @@ def render_comparison_brief_html(
     stress_acc: list[float] = []
     mr_mult_acc: list[float] = []
     util_acc: list[float] = []
+    demand_acc: list[float] = []
     viable_count = 0
     j40_eligible_count = 0
     credit_count = 0
@@ -2126,6 +2158,8 @@ def render_comparison_brief_html(
         annual_opex = _safe_float(fin.get("annual_operating_cost"), 0.0)
         annual_noi = _safe_float(fin.get("annual_noi"), 0.0)
         util_pct = _safe_float(fin.get("utilization_pct"), 15.0)
+        demand_rate = max(0.0, _safe_float(fin.get("demand_charge_kw_mo"), 0.0))
+        coincidence_pct = _safe_float(fin.get("peak_coincidence_pct"), DEFAULT_PEAK_COINCIDENCE_PCT)
         total_mw = _safe_float(fin.get("total_mw"), (cfg.ports * cfg.power_kw) / 1000.0)
 
         tot_hw += hw_val
@@ -2141,6 +2175,7 @@ def render_comparison_brief_html(
         tot_mw += total_mw
         mr_mult_acc.append(mr_mult)
         util_acc.append(util_pct)
+        demand_acc.append(demand_rate)
 
         is_viable = bool(fin.get("is_viable", True))
         if is_viable:
@@ -2259,6 +2294,7 @@ def render_comparison_brief_html(
                     f"${_safe_float(fin.get('retail_price_kwh'), 0.45):.2f}/"
                     f"${_safe_float(fin.get('utility_cost_kwh'), 0.15):.2f}"
                 ),
+                "demand_tariff_str": f"${demand_rate:.2f}/kW-mo · {coincidence_pct:.0f}% pk",
                 "svg_y": (idx - 1) * 28 + 4,
                 "svg_net_w": svg_net_w,
                 "svg_credit_w": svg_credit_w,
@@ -2333,8 +2369,27 @@ def render_comparison_brief_html(
         if mr_mult_acc
         else "1.00",
         "avg_util_str": f"{(sum(util_acc) / len(util_acc)):.1f}" if util_acc else "15.0",
+        "avg_demand_str": (
+            f"${(sum(demand_acc) / len(demand_acc)):.2f}" if demand_acc else "$0.00"
+        ),
         "credit_count": credit_count,
     }
+
+    if demand_acc and all(rate > 0.0 for rate in demand_acc):
+        demand_disclaimer_note = (
+            "Utility peak demand charges are included in modeled operating costs and pro-forma "
+            f"totals using each site's regional ISO preset or active override (avg {portfolio['avg_demand_str']}/kW-mo)."
+        )
+    elif demand_acc and any(rate > 0.0 for rate in demand_acc):
+        demand_disclaimer_note = (
+            "Utility peak demand charges are included in modeled operating costs for sites with "
+            f"non-zero demand rates (avg {portfolio['avg_demand_str']}/kW-mo) and set to $0.00/kW-mo where zeroed."
+        )
+    else:
+        demand_disclaimer_note = (
+            "Utility peak demand charges are set to $0.00/kW-mo across all compared sites "
+            "(energy-only tariff assumption)."
+        )
 
     recommendation: dict[str, str] | None = None
     if rows:
@@ -2397,6 +2452,7 @@ def render_comparison_brief_html(
         viable_count=viable_count,
         j40_eligible_count=j40_eligible_count,
         config_summary=config_summary,
+        demand_disclaimer_note=demand_disclaimer_note,
         generated_at=_default_timestamp(generated_at),
         stress_warnings=stress_warnings,
         recommendation=recommendation,

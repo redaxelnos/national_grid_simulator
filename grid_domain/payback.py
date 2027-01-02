@@ -726,8 +726,9 @@ def compute_site_financial_summary(
 
     Matches the exact math rendered in ``grid_domain.dossier._render_candidate_dossier``
     so exported CSVs, GeoJSON properties, and HTML briefs stay consistent with the UI.
-    Preserves exact baseline behavior unless ``apply_county_cost_index=True``,
-    ``demand_charge_kw_mo``, or ``federal_intel`` is explicitly provided.
+    Applies regional ISO demand-charge and peak-coincidence defaults whenever
+    ``demand_charge_kw_mo`` or ``peak_coincidence_pct`` are unset, while preserving
+    explicit overrides (including ``demand_charge_kw_mo=0.0``).
     """
     cfg = FinancialAssumptions.from_mapping(assumptions)
 
@@ -796,7 +797,9 @@ def compute_site_financial_summary(
         else float(site_defaults["utility_rate_kwh"])
     )
     demand_charge_kw_mo = (
-        float(cfg.demand_charge_kw_mo) if cfg.demand_charge_kw_mo is not None else 0.0
+        float(cfg.demand_charge_kw_mo)
+        if cfg.demand_charge_kw_mo is not None
+        else float(site_defaults["demand_charge_kw_mo"])
     )
     peak_coincidence_pct = (
         float(cfg.peak_coincidence_pct)

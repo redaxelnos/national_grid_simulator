@@ -460,3 +460,83 @@ def test_streamlit_national_drawer_candidate_and_charger():
         assert "Verified active load profile" in charger_md
         assert "Annual Energy Dispensed:" not in charger_md
         assert "Billed Monthly Peak Demand:" not in charger_md
+
+
+def test_compute_site_financial_summary_matches_default_dossier_across_isos():
+    from grid_domain.capex import ARCHITECTURE_MODULAR, calculate_capex
+    from grid_domain.payback import (
+        DEFAULT_DOSSIER_PORTS,
+        DEFAULT_DOSSIER_POWER_KW,
+        DEFAULT_MONTHLY_OM_PER_PORT,
+        FinancialAssumptions,
+        compute_site_financial_summary,
+    )
+
+    for iso_code, dist_miles, stress_score, is_dac in (
+        ("PJM", 3.5, 72.0, True),
+        ("CISO", 2.8, 94.3, True),
+        ("MISO", 4.6, 55.0, False),
+        ("ERCO", 1.9, 64.0, True),
+    ):
+        site = {
+            "site_title": f"{iso_code} Candidate",
+            "site_iso_code": iso_code,
+            "dist_miles": dist_miles,
+            "real_grid_stress": stress_score,
+            "is_j40_dac": is_dac,
+            "is_30c_eligible": is_dac,
+        }
+        summary = compute_site_financial_summary(site, assumptions=None)
+
+        # Mirror default Site Dossier math
+        capex = calculate_capex(
+            ports=DEFAULT_DOSSIER_PORTS,
+            power_kw=DEFAULT_DOSSIER_POWER_KW,
+            stress_score=stress_score,
+            architecture=ARCHITECTURE_MODULAR,
+            pwa_met=True,
+            is_30c_eligible=is_dac,
+            tract_verified=True,
+        )
+        tax_credit = ngs.calculate_national_section_30c_credit(
+            gross_capex=float(capex.gross_capex),
+            ports=DEFAULT_DOSSIER_PORTS,
+            pwa_met=True,
+            is_j40_dac=is_dac,
+            apply_credit=True,
+        )
+        net_capex = max(0.0, float(capex.gross_capex) - tax_credit)
+        defaults = ngs.estimate_national_site_defaults(dist_miles=dist_miles, iso_code=iso_code)
+        dossier_pb = ngs.calculate_payback_metrics(
+            ports=DEFAULT_DOSSIER_PORTS,
+            power_kw=float(DEFAULT_DOSSIER_POWER_KW),
+            net_capex=net_capex,
+            utilization_pct=float(defaults["utilization_pct"]),
+            retail_price_kwh=float(defaults["retail_price_kwh"]),
+            utility_cost_kwh=float(defaults["utility_rate_kwh"]),
+            monthly_om_per_port=DEFAULT_MONTHLY_OM_PER_PORT,
+            demand_charge_kw_mo=float(defaults["demand_charge_kw_mo"]),
+            peak_coincidence_pct=float(defaults["peak_coincidence_pct"]),
+        )
+
+        assert math.isclose(summary["demand_charge_kw_mo"], defaults["demand_charge_kw_mo"])
+        assert math.isclose(summary["peak_coincidence_pct"], defaults["peak_coincidence_pct"])
+        assert summary["annual_demand_cost"] > 0.0
+        assert math.isclose(summary["annual_noi"], round(float(dossier_pb["annual_noi"]), 2))
+        expected_pb = (
+            round(float(dossier_pb["simple_payback_years"]), 2)
+            if dossier_pb["is_viable"] and dossier_pb["simple_payback_years"] is not None
+            else None
+        )
+        assert summary["simple_payback_years"] == expected_pb
+        assert math.isclose(
+            summary["five_year_roi_pct"], round(float(dossier_pb["five_year_roi_pct"]), 1)
+        )
+
+        # Explicit demand_charge_kw_mo=0.0 override must still evaluate energy-only tariffs
+        energy_only = compute_site_financial_summary(
+            site, assumptions=FinancialAssumptions(demand_charge_kw_mo=0.0)
+        )
+        assert energy_only["demand_charge_kw_mo"] == 0.0
+        assert energy_only["annual_demand_cost"] == 0.0
+        assert energy_only["annual_noi"] > summary["annual_noi"]
