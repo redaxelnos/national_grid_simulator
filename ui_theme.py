@@ -309,6 +309,41 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         margin-left: 0.5rem;
     }
 
+    .catchment-card {
+        background-color: var(--grid-bg-secondary);
+        border: 1px solid var(--grid-border);
+        border-radius: 0.375rem;
+        padding: 0.75rem 0.875rem;
+        margin-top: 0.25rem;
+        margin-bottom: 0.5rem;
+    }
+
+    .catchment-radius {
+        color: var(--grid-accent-primary);
+        font-size: 0.75rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        margin-bottom: 0.25rem;
+    }
+
+    .catchment-kpi {
+        color: var(--grid-text-bright);
+        font-size: 0.9375rem;
+        font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+        margin-bottom: 0.2rem;
+    }
+
+    .catchment-top {
+        color: var(--grid-text-muted);
+        font-size: 0.8125rem;
+        line-height: 1.4;
+        overflow-wrap: break-word;
+    }
+
     .comparison-card {
         background-color: var(--grid-bg-secondary);
         border: 1px solid var(--grid-border);

@@ -39,6 +39,12 @@ URL_PARAM_W_J40 = "w_j40"
 URL_PARAM_FOCUS = "focus"
 URL_PARAM_SITE = "site"
 URL_PARAM_PINS = "pins"
+URL_PARAM_NETWORKS = "net"
+URL_PARAM_MIN_PORTS = "min_ports"
+
+MAX_URL_NETWORKS = 20
+MAX_URL_NETWORK_LENGTH = 100
+MAX_URL_MIN_PORTS = 24
 
 MANAGED_URL_PARAMS: tuple[str, ...] = (
     URL_PARAM_ISO,
@@ -50,6 +56,8 @@ MANAGED_URL_PARAMS: tuple[str, ...] = (
     URL_PARAM_FOCUS,
     URL_PARAM_SITE,
     URL_PARAM_PINS,
+    URL_PARAM_NETWORKS,
+    URL_PARAM_MIN_PORTS,
 )
 
 URL_HYDRATED_STATE_KEY = "_url_query_params_hydrated"
@@ -96,6 +104,10 @@ class ParsedUrlState:
     focus_point: tuple[float, float] | None = None
     selected_site_key: str | None = None
     pinned_site_keys: list[str] = field(default_factory=list)
+    selected_networks: list[str] = field(default_factory=list)
+    networks_explicit: bool = False
+    min_ports: int = 0
+    min_ports_explicit: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -114,15 +126,11 @@ def _extract_single_param(raw_params: Mapping[str, Any], key: str) -> str | None
     return text if text else None
 
 
-def _extract_pin_list(raw_params: Mapping[str, Any]) -> list[str]:
-    """Extract raw pin key tokens from ``pins`` (semicolon-delimited or multi-value)."""
-    if URL_PARAM_PINS not in raw_params:
+def _extract_semicolon_list(raw_params: Mapping[str, Any], key: str) -> list[str]:
+    """Extract raw tokens from a semicolon-delimited or multi-value query parameter."""
+    if key not in raw_params:
         return []
-    raw_val = (
-        raw_params.get_all(URL_PARAM_PINS)
-        if hasattr(raw_params, "get_all")
-        else raw_params[URL_PARAM_PINS]
-    )
+    raw_val = raw_params.get_all(key) if hasattr(raw_params, "get_all") else raw_params[key]
     chunks: list[str] = []
     if isinstance(raw_val, str):
         chunks = [raw_val]
@@ -138,6 +146,11 @@ def _extract_pin_list(raw_params: Mapping[str, Any]) -> list[str]:
             if cleaned:
                 tokens.append(cleaned)
     return tokens
+
+
+def _extract_pin_list(raw_params: Mapping[str, Any]) -> list[str]:
+    """Extract raw pin key tokens from ``pins`` (semicolon-delimited or multi-value)."""
+    return _extract_semicolon_list(raw_params, URL_PARAM_PINS)
 
 
 def _is_valid_site_key(key: str) -> bool:
@@ -297,6 +310,47 @@ def parse_url_query_params(raw_params: Mapping[str, Any] | None) -> ParsedUrlSta
             deduped_pins = deduped_pins[:MAX_COMPARISON_SITES]
         parsed.pinned_site_keys = deduped_pins
 
+    # 8. Competition filter: EV networks (net)
+    raw_networks = _extract_semicolon_list(raw_params, URL_PARAM_NETWORKS)
+    if raw_networks:
+        deduped_nets: list[str] = []
+        seen_nets: set[str] = set()
+        for token in raw_networks:
+            if len(token) > MAX_URL_NETWORK_LENGTH:
+                parsed.warnings.append("Ignored overly long EV network filter value in URL.")
+                continue
+            key = token.lower()
+            if key not in seen_nets:
+                seen_nets.add(key)
+                deduped_nets.append(token)
+        if len(deduped_nets) > MAX_URL_NETWORKS:
+            parsed.warnings.append(
+                f"URL contained {len(deduped_nets)} EV networks; loaded the first {MAX_URL_NETWORKS}."
+            )
+            deduped_nets = deduped_nets[:MAX_URL_NETWORKS]
+        if deduped_nets:
+            parsed.selected_networks = deduped_nets
+            parsed.networks_explicit = True
+
+    # 9. Competition filter: minimum fast-charging ports (min_ports)
+    raw_min_ports = _extract_single_param(raw_params, URL_PARAM_MIN_PORTS)
+    if raw_min_ports is not None:
+        try:
+            mp_val = float(raw_min_ports)
+        except ValueError:
+            parsed.warnings.append(
+                f"Malformed minimum ports `min_ports={raw_min_ports}` ignored; using default (0)."
+            )
+        else:
+            if not math.isfinite(mp_val) or mp_val < 0 or mp_val > MAX_URL_MIN_PORTS:
+                parsed.warnings.append(
+                    f"Out-of-range minimum ports `min_ports={raw_min_ports}` "
+                    f"(expected 0-{MAX_URL_MIN_PORTS}) ignored; using default (0)."
+                )
+            else:
+                parsed.min_ports = round(mp_val)
+                parsed.min_ports_explicit = True
+
     return parsed
 
 
@@ -309,6 +363,8 @@ def build_share_query_params(
     focus_point: tuple[float, float] | None = None,
     selected_site_key: str | None = None,
     pinned_site_keys: Sequence[str] | None = None,
+    selected_networks: Sequence[str] | None = None,
+    min_ports: int = 0,
     include_iso: bool = True,
 ) -> dict[str, str]:
     """Serialize active analysis controls into compact URL query parameters."""
@@ -357,6 +413,26 @@ def build_share_query_params(
                 break
         if clean_pins:
             params[URL_PARAM_PINS] = ";".join(clean_pins)
+
+    if selected_networks:
+        clean_nets: list[str] = []
+        seen_nets: set[str] = set()
+        for net in selected_networks:
+            text = str(net or "").strip()
+            if not text or len(text) > MAX_URL_NETWORK_LENGTH:
+                continue
+            key = text.lower()
+            if key not in seen_nets:
+                seen_nets.add(key)
+                clean_nets.append(text)
+            if len(clean_nets) >= MAX_URL_NETWORKS:
+                break
+        if clean_nets:
+            params[URL_PARAM_NETWORKS] = ";".join(clean_nets)
+
+    safe_min_ports = max(0, min(MAX_URL_MIN_PORTS, round(_safe_float(min_ports, 0.0))))
+    if safe_min_ports > 0:
+        params[URL_PARAM_MIN_PORTS] = str(safe_min_ports)
 
     return _enforce_url_length_budget(params)
 
@@ -441,6 +517,10 @@ def hydrate_session_from_query_params(
         session_state[PENDING_URL_SITE_STATE_KEY] = parsed.selected_site_key
     if parsed.pinned_site_keys:
         session_state[PENDING_URL_PINS_STATE_KEY] = list(parsed.pinned_site_keys)
+    if parsed.networks_explicit:
+        session_state["competition_ev_networks"] = list(parsed.selected_networks)
+    if parsed.min_ports_explicit:
+        session_state["competition_min_ports"] = int(parsed.min_ports)
 
     session_state[URL_WARNINGS_STATE_KEY] = list(parsed.warnings)
     return parsed

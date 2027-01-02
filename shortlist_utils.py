@@ -51,10 +51,34 @@ FINANCIAL_EXPORT_COLUMN_LABELS: dict[str, str] = {
     "simple_payback_years": "Simple Payback (yrs)",
     "five_year_roi_pct": "5-Year ROI (%)",
 }
+CATCHMENT_EXPORT_COLUMNS: tuple[str, ...] = (
+    "nearest_charger_network",
+    "nearest_charger_ports",
+    "hubs_5mi",
+    "ports_5mi",
+    "top_network_5mi",
+    "hubs_10mi",
+    "ports_10mi",
+    "top_network_10mi",
+)
+CATCHMENT_EXPORT_COLUMN_LABELS: dict[str, str] = {
+    "nearest_charger_network": "Nearest Charger Network",
+    "nearest_charger_ports": "Nearest Charger Ports",
+    "hubs_5mi": "5-mi Competing Hubs",
+    "ports_5mi": "5-mi Competing Ports",
+    "top_network_5mi": "5-mi Top Network",
+    "hubs_10mi": "10-mi Competing Hubs",
+    "ports_10mi": "10-mi Competing Ports",
+    "top_network_10mi": "10-mi Top Network",
+}
 
 DEFAULT_WEIGHTS = _impl.NATIONAL_DEFAULT_WEIGHTS
 SHORTLIST_DISPLAY_COLUMNS = _impl.NATIONAL_SHORTLIST_DISPLAY_COLUMNS
-EXPORT_COLUMN_LABELS = {**_impl.NATIONAL_EXPORT_COLUMN_LABELS, **FINANCIAL_EXPORT_COLUMN_LABELS}
+EXPORT_COLUMN_LABELS = {
+    **_impl.NATIONAL_EXPORT_COLUMN_LABELS,
+    **CATCHMENT_EXPORT_COLUMN_LABELS,
+    **FINANCIAL_EXPORT_COLUMN_LABELS,
+}
 min_max_normalize = _impl.min_max_normalize
 _sanitize_json_value = _impl._sanitize_json_value
 
@@ -321,6 +345,9 @@ def export_shortlist_csv(
     """Export ranked shortlist as UTF-8 CSV bytes with human-readable sanitized headers."""
     enriched_df = _ensure_financial_columns(ranked_df, financial_assumptions=financial_assumptions)
     cols = list(SHORTLIST_DISPLAY_COLUMNS if display_columns is None else display_columns)
+    for catch_col in CATCHMENT_EXPORT_COLUMNS:
+        if catch_col not in cols:
+            cols.append(catch_col)
     for fin_col in FINANCIAL_EXPORT_COLUMNS:
         if fin_col not in cols:
             cols.append(fin_col)
@@ -344,6 +371,9 @@ def export_shortlist_geojson(
 ) -> bytes:
     enriched_df = _ensure_financial_columns(ranked_df, financial_assumptions=financial_assumptions)
     cols = list(SHORTLIST_DISPLAY_COLUMNS if display_columns is None else display_columns)
+    for catch_col in CATCHMENT_EXPORT_COLUMNS:
+        if catch_col not in cols:
+            cols.append(catch_col)
     for fin_col in FINANCIAL_EXPORT_COLUMNS:
         if fin_col not in cols:
             cols.append(fin_col)

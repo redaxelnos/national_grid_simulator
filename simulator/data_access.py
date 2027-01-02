@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -150,14 +150,24 @@ try:
     from tract_eligibility import (
         DEFAULT_VINTAGE,
         build_candidates_query,
+        build_candidates_query_params,
+        build_catchment_lateral_join,
+        build_charger_filter_clauses,
         build_custom_sites_query,
+        build_custom_sites_query_params,
         load_tract_metadata,
+        normalize_selected_networks,
         normalize_tract_eligibility,
     )
 except ImportError:
     DEFAULT_VINTAGE = "CEJST v1.0 / IRS 30C (2020 Tracts)"
     build_candidates_query = None
+    build_candidates_query_params = None
+    build_catchment_lateral_join = None
+    build_charger_filter_clauses = None
     build_custom_sites_query = None
+    build_custom_sites_query_params = None
+    normalize_selected_networks = None
 
     def load_tract_metadata() -> dict[str, str]:
         return {"dataset_vintage": DEFAULT_VINTAGE}
@@ -646,14 +656,21 @@ SELECT
     ST_X(e.geom) AS target_lon,
     ST_Y(e.geom) AS target_lat,
     ROUND((ST_Distance(c.geom::geography, e.geom::geography) / 1609.34)::numeric, 2)::double precision AS dist_miles,
-    ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles
+    ROUND((ST_Distance(c.geom::geography, t.geom::geography) / 1609.34)::numeric, 2)::double precision AS trans_dist_miles,
+    COALESCE(catch.hubs_5mi, 0) AS hubs_5mi,
+    catch.ports_5mi,
+    catch.top_network_5mi,
+    COALESCE(catch.hubs_10mi, 0) AS hubs_10mi,
+    catch.ports_10mi,
+    catch.top_network_10mi
 FROM regional_candidates c
-CROSS JOIN LATERAL (
+LEFT JOIN LATERAL (
     SELECT e_sub.station_name, {sub_ports_expr}, {sub_network_expr}, e_sub.geom AS geom
-    FROM ev_chargers e_sub
+    FROM ev_chargers e_sub{charger_where_clause}
     ORDER BY c.geom <-> e_sub.geom
     LIMIT 1
-) e
+) e ON TRUE
+{catchment_join}
 CROSS JOIN LATERAL (
     SELECT t_sub.geometry AS geom
     FROM transmission_lines t_sub
@@ -704,8 +721,39 @@ def _build_chargers_query(charger_columns: set[str]) -> str:
     """
 
 
-def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
+def _build_fallback_candidates_query(
+    charger_columns: set[str],
+    *,
+    selected_networks: Sequence[str] | None = None,
+    min_ports: int = 0,
+) -> str:
     has_ports, has_network = _charger_column_flags(charger_columns)
+    filter_sql = ""
+    if callable(build_charger_filter_clauses):
+        filter_sql, _ = build_charger_filter_clauses(
+            charger_columns,
+            selected_networks=selected_networks,
+            min_ports=min_ports,
+            alias="e_sub",
+        )
+    charger_where_clause = f"\n    WHERE {filter_sql}" if filter_sql else ""
+    catchment_join = (
+        build_catchment_lateral_join(
+            charger_columns=charger_columns,
+            selected_networks=selected_networks,
+            min_ports=min_ports,
+        )
+        if callable(build_catchment_lateral_join)
+        else """LEFT JOIN LATERAL (
+    SELECT
+        0::integer AS hubs_5mi,
+        NULL::integer AS ports_5mi,
+        NULL::text AS top_network_5mi,
+        0::integer AS hubs_10mi,
+        NULL::integer AS ports_10mi,
+        NULL::text AS top_network_10mi
+) catch ON TRUE"""
+    )
     return DEFAULT_CANDIDATES_QUERY.format(
         sub_ports_col="e.nearest_charger_ports",
         sub_network_col="e.nearest_charger_network",
@@ -715,6 +763,8 @@ def _build_fallback_candidates_query(charger_columns: set[str]) -> str:
         sub_network_expr="e_sub.ev_network AS nearest_charger_network"
         if has_network
         else "NULL::text AS nearest_charger_network",
+        charger_where_clause=charger_where_clause,
+        catchment_join=catchment_join,
     )
 
 
@@ -854,7 +904,14 @@ def _merge_target_chargers(df: pd.DataFrame, chargers_df: pd.DataFrame) -> pd.Da
         target_cols.append("nearest_charger_ports")
     if "nearest_charger_network" in df.columns:
         target_cols.append("nearest_charger_network")
-    target_chargers = df[target_cols].drop_duplicates(subset=["target_lon", "target_lat"]).copy()
+    target_chargers = (
+        df[target_cols]
+        .dropna(subset=["target_lon", "target_lat"])
+        .drop_duplicates(subset=["target_lon", "target_lat"])
+        .copy()
+    )
+    if target_chargers.empty:
+        return chargers_df
     target_chargers = target_chargers.rename(
         columns={
             "nearest_charger": "station_name",
@@ -908,8 +965,16 @@ def _execute_regional_dataset(
     show_transmission: bool = True,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
     query_label: str = "regional",
+    selected_networks: tuple[str, ...] = (),
+    min_ports: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
     tolerance = max(0.0, float(simplify_tolerance))
+    norm_networks = (
+        normalize_selected_networks(selected_networks)
+        if callable(normalize_selected_networks)
+        else tuple(str(n).strip() for n in selected_networks if str(n).strip())
+    )
+    safe_min_ports = max(0, int(min_ports or 0))
 
     def _execute() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
         pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
@@ -917,18 +982,54 @@ def _execute_regional_dataset(
             "get_ev_chargers_columns", get_ev_chargers_columns, _ORIG_GET_EV_CHARGERS_COLUMNS
         )()
         chargers_sql = _build_chargers_query(charger_cols)
-        fallback_sql = _build_fallback_candidates_query(charger_cols)
-        fallback_params = (polygon_geojson, candidate_cap + 1)
+        filter_params: tuple[Any, ...] = ()
+        if callable(build_charger_filter_clauses):
+            _, filter_params = build_charger_filter_clauses(
+                charger_cols,
+                selected_networks=norm_networks,
+                min_ports=safe_min_ports,
+            )
+        fallback_sql = _build_fallback_candidates_query(
+            charger_cols,
+            selected_networks=norm_networks,
+            min_ports=safe_min_ports,
+        )
+        fallback_params: tuple[Any, ...] = (
+            polygon_geojson,
+            candidate_cap + 1,
+            *filter_params,
+            *filter_params,
+        )
 
         has_tract_query = callable(build_candidates_query)
         if has_tract_query:
-            tract_sql = build_candidates_query(include_tracts=True).strip().rstrip(";")
-            if tract_sql.count("%s") == 1:
+            tract_sql = (
+                build_candidates_query(
+                    include_tracts=True,
+                    charger_columns=charger_cols,
+                    selected_networks=norm_networks,
+                    min_ports=safe_min_ports,
+                )
+                .strip()
+                .rstrip(";")
+            )
+            expected_inner_placeholders = 1 + (2 * len(filter_params))
+            if tract_sql.count("%s") == expected_inner_placeholders:
                 candidates_sql = f"SELECT * FROM ({tract_sql}) AS _q LIMIT %s;"
-                candidates_params: tuple[Any, ...] = (polygon_geojson, candidate_cap + 1)
+                candidates_params: tuple[Any, ...] = (
+                    build_candidates_query_params(
+                        polygon_geojson,
+                        candidate_limit=candidate_cap + 1,
+                        charger_columns=charger_cols,
+                        selected_networks=norm_networks,
+                        min_ports=safe_min_ports,
+                    )
+                    if callable(build_candidates_query_params)
+                    else (polygon_geojson, *filter_params, *filter_params, candidate_cap + 1)
+                )
             else:
                 candidates_sql = tract_sql
-                candidates_params = (polygon_geojson,)
+                candidates_params = (polygon_geojson, *filter_params, *filter_params)
             active_fallback_sql: str | None = fallback_sql
         else:
             candidates_sql = fallback_sql
@@ -1014,6 +1115,8 @@ def fetch_regional_dataset(
     transmission_cap: int = MAX_TRANSMISSION_ROWS,
     show_transmission: bool = True,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+    selected_networks: tuple[str, ...] = (),
+    min_ports: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
     return _execute_regional_dataset(
         polygon_geojson=polygon_geojson,
@@ -1023,6 +1126,8 @@ def fetch_regional_dataset(
         show_transmission=show_transmission,
         simplify_tolerance=simplify_tolerance,
         query_label="regional",
+        selected_networks=selected_networks,
+        min_ports=min_ports,
     )
 
 
@@ -1031,6 +1136,8 @@ def fetch_iso_full_dataset(
     polygon_geojson: str,
     candidate_cap: int = MAX_CANDIDATE_ROWS,
     charger_cap: int = MAX_CHARGER_ROWS,
+    selected_networks: tuple[str, ...] = (),
+    min_ports: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, bool, list[str]]:
     df, chargers_df, _, tract_table_available, site_truncated, _ = _execute_regional_dataset(
         polygon_geojson=polygon_geojson,
@@ -1038,6 +1145,8 @@ def fetch_iso_full_dataset(
         charger_cap=charger_cap,
         show_transmission=False,
         query_label="site",
+        selected_networks=selected_networks,
+        min_ports=min_ports,
     )
     return df, chargers_df, tract_table_available, site_truncated
 
@@ -1243,6 +1352,12 @@ def enrich_custom_sites_offline(
                 "nearest_charger": OFFLINE_UNAVAILABLE_LABEL,
                 "nearest_charger_ports": None,
                 "nearest_charger_network": None,
+                "hubs_5mi": None,
+                "ports_5mi": None,
+                "top_network_5mi": None,
+                "hubs_10mi": None,
+                "ports_10mi": None,
+                "top_network_10mi": None,
                 "target_lon": float("nan"),
                 "target_lat": float("nan"),
                 "dist_miles": float("nan"),
@@ -1279,10 +1394,18 @@ def fetch_custom_sites_dataset(
     transmission_cap: int = MAX_TRANSMISSION_ROWS,
     show_transmission: bool = False,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+    selected_networks: tuple[str, ...] = (),
+    min_ports: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
     """Enrich uploaded custom points via PostGIS CTE or local federal datasets when offline."""
     safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
     tolerance = max(0.0, float(simplify_tolerance))
+    norm_networks = (
+        normalize_selected_networks(selected_networks)
+        if callable(normalize_selected_networks)
+        else tuple(str(n).strip() for n in selected_networks if str(n).strip())
+    )
+    safe_min_ports = max(0, int(min_ports or 0))
 
     pool_hook = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)
     if pool_hook is _ORIG_GET_DB_POOL:
@@ -1309,12 +1432,26 @@ def fetch_custom_sites_dataset(
         custom_sql = build_custom_sites_query(
             include_tracts=True,
             charger_columns=charger_cols,
+            selected_networks=norm_networks,
+            min_ports=safe_min_ports,
         )
         fallback_sql = build_custom_sites_query(
             include_tracts=False,
             charger_columns=charger_cols,
+            selected_networks=norm_networks,
+            min_ports=safe_min_ports,
         )
-        custom_params = (points_json, safe_candidate_cap)
+        custom_params = (
+            build_custom_sites_query_params(
+                points_json,
+                safe_candidate_cap,
+                charger_columns=charger_cols,
+                selected_networks=norm_networks,
+                min_ports=safe_min_ports,
+            )
+            if callable(build_custom_sites_query_params)
+            else (points_json, safe_candidate_cap)
+        )
         truncated: list[str] = []
         trans_truncated: list[str] = []
         query_metadata: dict[str, Any] = {}
@@ -1596,6 +1733,31 @@ def enrich_candidate_sites(
     enriched["arc_target_color"] = [list(palette["arc_target_rgba"])] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
 
+    if "nearest_charger_network" in enriched.columns:
+        enriched["nearest_charger_network"] = enriched["nearest_charger_network"].map(
+            lambda v: normalize_text_field(v, "Unspecified Network")
+        )
+    else:
+        enriched["nearest_charger_network"] = "Unspecified Network"
+
+    if "nearest_charger_ports" not in enriched.columns:
+        enriched["nearest_charger_ports"] = None
+    enriched["nearest_charger_ports_display"] = enriched["nearest_charger_ports"].map(
+        lambda v: (
+            "Ports Unreported"
+            if format_ports_display(v) == "Unknown"
+            else (
+                "1 port" if format_ports_display(v) == "1" else f"{format_ports_display(v)} ports"
+            )
+        )
+    )
+
+    for net_col in ("top_network_5mi", "top_network_10mi"):
+        if net_col in enriched.columns:
+            enriched[net_col] = enriched[net_col].map(
+                lambda v: normalize_text_field(v, "") if pd.notna(v) else None
+            )
+
     if "data_mode" in enriched.columns and (enriched["data_mode"] == "offline").any():
         offline_mask = enriched["data_mode"] == "offline"
         if "dist_miles_str" in enriched.columns:
@@ -1681,6 +1843,59 @@ def enrich_active_chargers(
     out["color_core"] = [list(palette["hub_rgba"])] * len(out)
     out["color_halo"] = [list(palette["hub_halo_rgba"])] * len(out)
     return out
+
+
+def extract_available_ev_networks(chargers_df: pd.DataFrame | None) -> tuple[list[str], bool]:
+    """Return sorted normalized ``ev_network`` values and whether real network metadata exists."""
+    if chargers_df is None or chargers_df.empty or "ev_network" not in chargers_df.columns:
+        return [], False
+    normalized = [
+        normalize_text_field(v, "Unspecified Network") for v in chargers_df["ev_network"].tolist()
+    ]
+    real_networks = sorted({n for n in normalized if n != "Unspecified Network"})
+    if not real_networks:
+        return [], False
+    return real_networks, True
+
+
+def filter_active_chargers(
+    chargers_df: pd.DataFrame | None,
+    *,
+    selected_networks: Sequence[str] = (),
+    min_ports: int = 0,
+) -> pd.DataFrame:
+    """Filter active EV charging hubs by normalized ``ev_network`` and minimum port count."""
+    if chargers_df is None or chargers_df.empty:
+        return pd.DataFrame() if chargers_df is None else chargers_df.copy()
+
+    networks = (
+        normalize_selected_networks(selected_networks)
+        if callable(normalize_selected_networks)
+        else tuple(str(n).strip() for n in selected_networks if str(n).strip())
+    )
+    safe_min_ports = max(0, int(min_ports or 0))
+    if not networks and safe_min_ports <= 0:
+        return chargers_df.copy()
+
+    mask = pd.Series(True, index=chargers_df.index, dtype=bool)
+    if networks:
+        allowed = {n.lower() for n in networks}
+        if "ev_network" in chargers_df.columns:
+            net_series = chargers_df["ev_network"].map(
+                lambda v: normalize_text_field(v, "Unspecified Network").lower()
+            )
+            mask &= net_series.isin(allowed)
+        else:
+            mask &= "unspecified network" in allowed
+
+    if safe_min_ports > 0:
+        if "ports" in chargers_df.columns:
+            ports_num = pd.to_numeric(chargers_df["ports"], errors="coerce")
+            mask &= ports_num.notna() & (ports_num >= safe_min_ports)
+        else:
+            mask &= False
+
+    return chargers_df.loc[mask].copy()
 
 
 def snapshot_iso_loads_key(
