@@ -800,6 +800,39 @@ def lookup_ranked_rows_by_keys(
     return result
 
 
+def lookup_row_with_index_by_key(
+    df: pd.DataFrame | None,
+    target_key: str,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Locate the first row in ``df`` matching ``target_key`` via vectorized pre-filtering.
+
+    Returns ``(index_label, row_dict)`` for the first matching row, or ``None`` if no row
+    matches. Only key columns are probed before converting the single matched row to a dict.
+    """
+    if df is None or df.empty or not isinstance(target_key, str):
+        return None
+    normalized_key = target_key.strip()
+    if not normalized_key:
+        return None
+
+    candidate_positions = _prefilter_candidate_positions(df, {normalized_key})
+    if len(candidate_positions) == 0:
+        return None
+
+    present_key_cols = [col for col in _KEY_PROBE_COLUMNS if col in df.columns]
+    probe_lists = {col: df[col].iloc[candidate_positions].tolist() for col in present_key_cols}
+
+    for idx in range(len(candidate_positions)):
+        probe = {col: probe_lists[col][idx] for col in present_key_cols}
+        if make_site_key(probe) == target_key:
+            pos = int(candidate_positions[idx])
+            col_names = list(df.columns)
+            row_dict = {col_names[c]: df.iloc[[pos], c].tolist()[0] for c in range(len(col_names))}
+            return df.index[pos], row_dict
+
+    return None
+
+
 def sync_basket_with_ranked_df(
     basket: Sequence[Mapping[str, Any]],
     ranked_df: pd.DataFrame | None,

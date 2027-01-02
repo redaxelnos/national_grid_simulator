@@ -22,7 +22,8 @@ from shortlist_utils import (
     COMPARISON_BASKET_STATE_KEY,
     DEFAULT_WEIGHTS,
     MAX_COMPARISON_SITES,
-    make_site_key,
+    lookup_ranked_rows_by_keys,
+    lookup_row_with_index_by_key,
     pin_site_to_basket,
 )
 from simulator.data_access import _safe_float, normalize_text_field
@@ -526,6 +527,21 @@ def hydrate_session_from_query_params(
     return parsed
 
 
+def _first_present(primary: Any, secondary: Any) -> Any:
+    """Return ``primary`` when non-empty and non-NA, otherwise ``secondary``."""
+    if primary is None or primary == "":
+        return secondary
+    try:
+        if pd.isna(primary):
+            return secondary
+    except TypeError:
+        pass
+    try:
+        return primary if primary else secondary
+    except TypeError:
+        return secondary
+
+
 def resolve_pending_url_selections(
     session_state: MutableMapping[str, Any],
     ranked_df: pd.DataFrame | None,
@@ -536,10 +552,7 @@ def resolve_pending_url_selections(
 
     pending_pins = session_state.pop(PENDING_URL_PINS_STATE_KEY, None)
     if pending_pins:
-        candidate_lookup: dict[str, dict[str, Any]] = {}
-        if ranked_df is not None and not ranked_df.empty:
-            for record in ranked_df.to_dict(orient="records"):
-                candidate_lookup[make_site_key(record)] = record
+        candidate_lookup = lookup_ranked_rows_by_keys(ranked_df, pending_pins, keep="last")
 
         basket = list(session_state.get(COMPARISON_BASKET_STATE_KEY, []))
         missing_pins = 0
@@ -560,31 +573,28 @@ def resolve_pending_url_selections(
     pending_site = session_state.pop(PENDING_URL_SITE_STATE_KEY, None)
     if pending_site:
         matched_catalog_id: str | None = None
-        if ranked_df is not None and not ranked_df.empty:
-            for idx, row in ranked_df.iterrows():
-                row_dict = row.to_dict()
-                if make_site_key(row_dict) == pending_site:
-                    s_title = normalize_text_field(
-                        row_dict.get("site_title") or row_dict.get("site_name"),
-                        f"Candidate Site #{idx}",
-                    )
-                    s_lat = _safe_float(row_dict.get("source_lat"), 0.0)
-                    s_lon = _safe_float(row_dict.get("source_lon"), 0.0)
-                    matched_catalog_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
-                    break
+        matched_candidate = lookup_row_with_index_by_key(ranked_df, pending_site)
+        if matched_candidate is not None:
+            idx, row_dict = matched_candidate
+            s_title = normalize_text_field(
+                _first_present(row_dict.get("site_title"), row_dict.get("site_name")),
+                f"Candidate Site #{idx}",
+            )
+            s_lat = _safe_float(row_dict.get("source_lat"), 0.0)
+            s_lon = _safe_float(row_dict.get("source_lon"), 0.0)
+            matched_catalog_id = f"candidate:{s_title}:{s_lat:.5f}:{s_lon:.5f}"
 
-        if matched_catalog_id is None and chargers_df is not None and not chargers_df.empty:
-            for idx, row in chargers_df.iterrows():
-                row_dict = row.to_dict()
-                if make_site_key(row_dict) == pending_site:
-                    c_title = normalize_text_field(
-                        row_dict.get("site_title") or row_dict.get("station_name"),
-                        f"Active Hub #{idx}",
-                    )
-                    c_lat = _safe_float(row_dict.get("lat"), 0.0)
-                    c_lon = _safe_float(row_dict.get("lon"), 0.0)
-                    matched_catalog_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
-                    break
+        if matched_catalog_id is None:
+            matched_charger = lookup_row_with_index_by_key(chargers_df, pending_site)
+            if matched_charger is not None:
+                idx, row_dict = matched_charger
+                c_title = normalize_text_field(
+                    _first_present(row_dict.get("site_title"), row_dict.get("station_name")),
+                    f"Active Hub #{idx}",
+                )
+                c_lat = _safe_float(row_dict.get("lat"), 0.0)
+                c_lon = _safe_float(row_dict.get("lon"), 0.0)
+                matched_catalog_id = f"charger:{c_title}:{c_lat:.5f}:{c_lon:.5f}"
 
         if matched_catalog_id is not None:
             session_state["nat_keyboard_site_selector"] = matched_catalog_id
