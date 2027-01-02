@@ -685,6 +685,11 @@ def render_app() -> None:
                     "👆 Upload a CSV or GeoJSON file of candidate sites in the sidebar "
                     "(or download the sample CSV template) to enrich and rank your portfolio."
                 )
+            elif custom_validation_result is None:
+                st.info(
+                    f"📍 `{custom_upload_filename}` is ready for address geocoding. "
+                    "Verify the address column mapping and click **Geocode Sites** in the sidebar."
+                )
             else:
                 st.warning(
                     f"⚠️ No valid continental U.S. candidate sites were found in `{custom_upload_filename}`. "
