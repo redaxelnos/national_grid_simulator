@@ -1,0 +1,46 @@
+name: Data Contract & Freshness Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-data-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install portfolio-data-contract CLI
+        run: pip install --no-deps "portfolio-data-contract @ git+https://github.com/redaxelnos/econ_dev.git@dc1db28d599a933355a3b16d432761d6ef65a49f#subdirectory=packages/portfolio-data-contract"
+
+      - name: Validate data_manifest.json v2 schema, SHA-256 digests, freshness SLAs, and PostGIS gates
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$REF_NAME" = "main" ]; then
+            EXTRA_ARGS="--require-secrets"
+          fi
+          validate-data-contract --manifest data_manifest.json --repo-root . --check-postgis $EXTRA_ARGS

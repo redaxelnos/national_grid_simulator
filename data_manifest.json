@@ -1,31 +1,127 @@
 {
+  "schema_version": 2,
+  "contract_version": "2.0",
   "repository": "redaxelnos/national_grid_simulator",
-  "generated_at": "2026-12-28T16:50:12.224872+00:00",
-  "sources_checked": 3,
-  "sources_healthy": 1,
+  "generated_at": "2027-01-02T06:36:00Z",
+  "generated_at_utc": "2027-01-02T06:36:00Z",
+  "sources_checked": 7,
+  "sources_healthy": 5,
   "datasets": [
     {
-      "source": "carto_basemap_tiles",
-      "url": "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png",
-      "checked_at": "2026-12-28T16:50:12.110126+00:00",
-      "status": "ok",
-      "record_count": 3,
-      "http_status": 200
+      "dataset_id": "county_cost_indices",
+      "source": "county_cost_indices",
+      "source_name": "BLS QCEW Electrical Contractor Wages & BLS PPI Cost Indices",
+      "upstream_url": "https://data.bls.gov/cew/data/api/",
+      "vintage": "2026 Q2 QCEW / 2026-11 PPI",
+      "file": "data/county_cost_indices.csv.gz",
+      "record_count": 3115,
+      "sha256": "b65b9973df3309a6cea1955b9555e5439931578a7ed2137891c41a62ee358261",
+      "refreshed_at_utc": "2027-01-01T06:36:00Z",
+      "max_age_days": 90,
+      "provenance_status": "verified",
+      "status": "ok"
     },
     {
-      "source": "eia_930_hourly_grid_load",
-      "url": "https://api.eia.gov/v2/electricity/rto/region-data/data/",
-      "checked_at": "2026-12-28T16:50:12.224823+00:00",
-      "status": "skipped_missing_secret",
-      "record_count": null,
-      "note": "Set EIA_API_KEY secret to validate live EIA-930 hourly records."
+      "dataset_id": "state_commercial_rates",
+      "source": "state_commercial_rates",
+      "source_name": "EIA Monthly Commercial Retail Electricity Prices by State",
+      "upstream_url": "https://api.eia.gov/v2/electricity/retail-sales/data/",
+      "vintage": "2026-10 (EIA Form 861M)",
+      "file": "data/state_commercial_rates.json",
+      "record_count": 51,
+      "sha256": "2fc154bf4640da71b2a1eb0dd81b7c2ea319ecf7f3505b0747d8224ecdc616a7",
+      "refreshed_at_utc": "2027-01-01T06:36:00Z",
+      "max_age_days": 60,
+      "provenance_status": "verified",
+      "status": "ok"
     },
     {
+      "dataset_id": "tract_eligibility",
+      "source": "tract_eligibility",
+      "source_name": "CEJST v1.0 & IRS Notice 2024-20 Section 30C Eligible Census Tracts",
+      "upstream_url": "https://services3.arcgis.com/iG55tqjCD4FDcr5N/arcgis/rest/services/30C_Portal_April_Update/FeatureServer",
+      "vintage": "CEJST v1.0 (Nov 2022) | IRS Notice 2024-20 (2020 Tracts)",
+      "refresh_policy": "static_archive",
+      "file": "data/tract_eligibility.csv.gz",
+      "record_count": 60993,
+      "sha256": "cb73b4f18a98457cf1d285f3644386bb25f744a73dce4b49c5d63b7a1bb941f3",
+      "refreshed_at_utc": "2024-04-01T00:00:00Z",
+      "last_verified_utc": "2027-01-01T06:36:00Z",
+      "max_age_days": 180,
+      "provenance_status": "verified",
+      "status": "ok"
+    },
+    {
+      "dataset_id": "transmission_lines",
       "source": "supabase_postgis_transmission_lines",
-      "checked_at": "2026-12-28T16:50:12.224861+00:00",
-      "status": "skipped_missing_secret",
-      "record_count": null,
-      "note": "Set DATABASE_URL secret to verify PostGIS transmission_lines row counts."
+      "source_name": "HIFLD Electric Power Transmission Lines (Supabase PostGIS)",
+      "upstream_url": "https://hifld-geoplatform.hub.arcgis.com/datasets/electric-power-transmission-lines",
+      "vintage": "2018-10-31 (max SOURCEDATE in Supabase project qyiiumyqcfkyonfeanbg)",
+      "record_count": 94619,
+      "refreshed_at_utc": "2018-10-31T00:00:00Z",
+      "last_verified_utc": "2027-01-02T06:36:00Z",
+      "max_age_days": 365,
+      "postgis_check": {
+        "table": "public.transmission_lines",
+        "min_rows": 1,
+        "source_date_column": "SOURCEDATE",
+        "max_source_age_days": 365,
+        "voltage_column": "VOLTAGE",
+        "max_invalid_voltage_ratio": 0.05
+      },
+      "provenance_status": "degraded",
+      "degraded_reason": "Supabase PostGIS table public.transmission_lines has 2018-10-31 max(SOURCEDATE) and 14,248 of 94,619 rows (15.06%) with NULL or <= 0 VOLTAGE.",
+      "status": "degraded"
+    },
+    {
+      "dataset_id": "cejst_tracts",
+      "source": "supabase_postgis_cejst_tracts",
+      "source_name": "CEJST Disadvantaged Community Tracts (Supabase PostGIS)",
+      "upstream_url": "https://services.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/usa_november_2022/FeatureServer/0/query",
+      "vintage": "CEJST v1.0 (Nov 2022)",
+      "record_count": 0,
+      "refreshed_at_utc": null,
+      "last_verified_utc": "2027-01-02T06:36:00Z",
+      "max_age_days": 365,
+      "postgis_check": {
+        "table": "public.cejst_tracts",
+        "min_rows": 1
+      },
+      "provenance_status": "missing",
+      "degraded_reason": "Supabase PostGIS table public.cejst_tracts contains 0 rows in project qyiiumyqcfkyonfeanbg.",
+      "status": "missing"
+    },
+    {
+      "dataset_id": "fuel_stations",
+      "source": "supabase_postgis_fuel_stations",
+      "source_name": "NREL/AFDC Alternative Fuel & Corridor Host Stations (Supabase PostGIS)",
+      "upstream_url": "https://developer.nlr.gov/api/alt-fuel-stations/v1",
+      "vintage": "2026-12 AFDC Extract",
+      "record_count": 1,
+      "refreshed_at_utc": "2026-12-28T16:50:12Z",
+      "max_age_days": 60,
+      "postgis_check": {
+        "table": "public.fuel_stations",
+        "min_rows": 1
+      },
+      "provenance_status": "verified",
+      "status": "ok"
+    },
+    {
+      "dataset_id": "ev_chargers",
+      "source": "supabase_postgis_ev_chargers",
+      "source_name": "NREL/AFDC Public DC Fast EV Chargers (Supabase PostGIS)",
+      "upstream_url": "https://developer.nlr.gov/api/alt-fuel-stations/v1",
+      "vintage": "2026-12 AFDC Extract",
+      "record_count": 1,
+      "refreshed_at_utc": "2026-12-28T16:50:12Z",
+      "max_age_days": 60,
+      "postgis_check": {
+        "table": "public.ev_chargers",
+        "min_rows": 1
+      },
+      "provenance_status": "verified",
+      "status": "ok"
     }
   ]
 }
