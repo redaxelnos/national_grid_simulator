@@ -1,4 +1,4 @@
-"""Unconditional sidebar spatial, rendering, overlay, equity, and ranking controls."""
+"""Domain-ordered sidebar spatial, equity, ranking, display, and advanced controls."""
 
 from __future__ import annotations
 
@@ -79,7 +79,15 @@ from simulator.map_rendering import (
     RENDER_MODES,
     clear_focus_state,
     compute_zoom_for_bounds,
+    resolve_effective_render_mode,
 )
+
+RENDER_MODE_LABELS: dict[str, str] = {
+    "Bucketed LOD Columns (Fastest)": "3D Columns (Balanced, Fastest)",
+    "Uncapped Scatter / Columns (All Points)": "All Sites Uncapped (High Detail)",
+    "HexagonLayer (All Points)": "3D Density Hexagons (All Sites)",
+    "HeatmapLayer (All Points)": "Density Heatmap (All Sites)",
+}
 
 CUSTOM_UPLOAD_PARSE_CACHE_KEY = "_custom_upload_parse_cache"
 CUSTOM_UPLOAD_VALIDATION_CACHE_KEY = "_custom_upload_validation_cache"
@@ -333,15 +341,16 @@ reset_drawn_boundary = reset_drawn_boundary_state
 
 
 def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarState:
-    """Render all sidebar controls unconditionally across live and fallback telemetry modes."""
+    """Render domain-ordered sidebar controls with conditional disclosure."""
     s = st if st_mod is None else st_mod
     s.session_state.setdefault("draw_map_center", list(DEFAULT_MAP_CENTER))
     s.session_state.setdefault("draw_map_zoom", DEFAULT_MAP_ZOOM)
     s.session_state.setdefault("draw_search_label", None)
     s.session_state.setdefault("draw_reset_nonce", 0)
 
+    # 1. Study Area
     render_heading(
-        "Spatial Boundary Tool",
+        "Study Area",
         level=2,
         visual_level=3,
         emoji="🎯",
@@ -886,195 +895,16 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                                 width="stretch",
                             )
 
-    full_iso_mode = s.sidebar.checkbox(
-        "Full ISO / Power-Pool Dataset (Ranking & Export)",
-        value=True,
-        help="Fetch all regional ISO records for ranking, filtering, and export.",
-    )
-
-    s.sidebar.markdown("---")
-    render_heading(
-        "Map Rendering Mode",
-        level=2,
-        visual_level=3,
-        emoji="🌐",
-        container=s.sidebar,
-    )
-    render_mode = s.sidebar.radio(
-        "Layer Mode",
-        RENDER_MODES,
-        index=0,
-        help="Bucketed LOD Columns preserves 3D gas station pillars, active hub markers, and impact arcs on load.",
-    )
-    hex_radius_m = s.sidebar.slider(
-        "Hexagon Bin Radius (m)",
-        min_value=350,
-        max_value=5000,
-        value=1800,
-        step=150,
-    )
-    hex_elevation_scale = s.sidebar.slider(
-        "Hexagon Elevation Scale",
-        min_value=1.0,
-        max_value=25.0,
-        value=8.0,
-        step=1.0,
-    )
-    top_n_arcs = s.sidebar.slider(
-        "Top-N Impact Arcs",
-        min_value=50,
-        max_value=MAX_FORCED_ARCS,
-        value=DEFAULT_TOP_N_ARCS,
-        step=100,
-        help="Draws the highest-priority corridors first (up to feasible WebGL cap of 5,000).",
-    )
-    uncapped_all_points = s.sidebar.checkbox(
-        "Uncapped All-Points Map Toggle (Bypass LOD Bucketing)",
-        value=False,
-        help="Pass every candidate site and hub directly to WebGL without bucketing.",
-    )
-    force_arcs = s.sidebar.checkbox(
-        f"Force Arcs Above {MAX_SAFE_ARCS:,} Candidates",
-        value=False,
-        help=f"Overrides the safe ArcLayer guard up to {MAX_FORCED_ARCS:,} top-impact arcs.",
-    )
-    if uncapped_all_points and force_arcs:
-        s.sidebar.caption(
-            "WebGL safety guard active: high-density uncapped views cap transmission "
-            "polylines and impact arcs automatically to prevent mobile canvas loss."
-        )
-
-    s.sidebar.markdown("---")
-    render_heading(
-        "Infrastructure Layer Focus",
-        level=2,
-        visual_level=3,
-        emoji="📊",
-        container=s.sidebar,
-    )
-    layer_focus = s.sidebar.radio(
-        "Comparative View Mode",
-        [
-            "Comparative (Both Layers)",
-            "Candidate Gas Station Retrofits Only",
-            "Existing EV Charging Hubs Only",
-        ],
-        key="comparative_view_mode",
-    )
-
-    s.sidebar.markdown("---")
-    render_heading(
-        "Competition Filters",
-        level=2,
-        visual_level=3,
-        emoji="🎛️",
-        container=s.sidebar,
-    )
-    network_col_available = s.session_state.get("_ev_network_column_available", True)
-    has_multiselect = hasattr(s.sidebar, "multiselect")
-    if network_col_available is False:
-        s.session_state["competition_ev_networks"] = []
-        if has_multiselect:
-            selected_networks_list = s.sidebar.multiselect(
-                "EV Network",
-                options=[],
-                key="competition_ev_networks",
-                disabled=True,
-                help="EV network metadata is unavailable for the active dataset (Unspecified Network).",
-            )
-        else:
-            selected_networks_list = []
-        s.sidebar.caption(
-            "EV network metadata is absent or unreported for this dataset; "
-            "falling back to Unspecified Network."
+    if input_mode != CONTROL_UPLOAD_CUSTOM_SITES:
+        full_iso_mode = s.sidebar.checkbox(
+            "Full ISO / Power-Pool Dataset (Ranking & Export)",
+            value=True,
+            help="Fetch all regional ISO records for ranking, filtering, and export.",
         )
     else:
-        raw_available = s.session_state.get("_available_ev_networks")
-        base_network_options = (
-            [str(n).strip() for n in raw_available if str(n).strip()]
-            if isinstance(raw_available, (list, tuple)) and raw_available
-            else list(DEFAULT_EV_NETWORK_OPTIONS)
-        )
-        existing_selected_raw = s.session_state.get("competition_ev_networks")
-        existing_selected = (
-            [str(n).strip() for n in existing_selected_raw if str(n).strip()]
-            if isinstance(existing_selected_raw, (list, tuple))
-            else []
-        )
-        if "competition_ev_networks" in s.session_state:
-            s.session_state["competition_ev_networks"] = existing_selected
-        network_options = sorted(set(base_network_options) | set(existing_selected))
-        if has_multiselect:
-            selected_networks_list = s.sidebar.multiselect(
-                "EV Network",
-                options=network_options,
-                key="competition_ev_networks",
-                placeholder="All EV networks",
-                help=(
-                    "Filter active DC fast-charging hubs and candidate 5-mi / 10-mi catchment "
-                    "totals to selected networks. Leave empty to include all networks."
-                ),
-            )
-        else:
-            selected_networks_list = list(existing_selected)
+        full_iso_mode = True
 
-    if "competition_min_ports" in s.session_state:
-        try:
-            s.session_state["competition_min_ports"] = max(
-                0, min(MAX_MIN_PORTS_FILTER, round(float(s.session_state["competition_min_ports"])))
-            )
-        except (TypeError, ValueError):
-            s.session_state["competition_min_ports"] = 0
-    min_ports_kwargs: dict[str, Any] = (
-        {} if "competition_min_ports" in s.session_state else {"value": 0}
-    )
-    min_ports = s.sidebar.slider(
-        "Minimum Fast-Charging Ports",
-        min_value=0,
-        max_value=MAX_MIN_PORTS_FILTER,
-        step=1,
-        key="competition_min_ports",
-        help=(
-            "Isolate larger DC fast-charging hubs by minimum port count "
-            "(0 includes all hubs, including unreported port counts)."
-        ),
-        **min_ports_kwargs,
-    )
-
-    s.sidebar.markdown("---")
-    render_heading(
-        "Map Overlays",
-        level=2,
-        visual_level=3,
-        emoji="🗺️",
-        container=s.sidebar,
-    )
-    show_transmission = s.sidebar.checkbox(
-        CONTROL_SHOW_TRANSMISSION,
-        value=True,
-        key="show_transmission",
-    )
-    basemap_style = s.sidebar.selectbox(
-        "Basemap Style",
-        ["Dark Matter", "Voyager", "Positron"],
-        index=0,
-        key="basemap_style_selector",
-    )
-
-    s.sidebar.markdown("---")
-    render_heading(
-        "Visual Engine Modes",
-        level=2,
-        visual_level=3,
-        emoji="🕹️",
-        container=s.sidebar,
-    )
-    visual_mode = s.sidebar.radio(
-        "3D Map Visualization Mode",
-        VISUAL_MODES,
-        key="visual_engine_mode",
-    )
-
+    # 2. Equity & Policy Filters
     s.sidebar.markdown("---")
     render_heading(
         "Equity & Policy Filters",
@@ -1098,6 +928,7 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         **j40_kwargs,
     )
 
+    # 3. Suitability Ranking Weights
     s.sidebar.markdown("---")
     render_heading(
         "Suitability Ranking Weights",
@@ -1162,17 +993,193 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         "justice40": float(w_justice40),
     }
 
+    # 4. Map Display
     s.sidebar.markdown("---")
     render_heading(
-        "Spatial Parameters",
+        "Map Display",
         level=2,
         visual_level=3,
-        emoji="📐",
+        emoji="🗺️",
         container=s.sidebar,
     )
+    basemap_style = s.sidebar.selectbox(
+        "Basemap Style",
+        ["Dark Matter", "Voyager", "Positron"],
+        index=0,
+        key="basemap_style_selector",
+    )
+    visual_mode = s.sidebar.radio(
+        "3D Map Visualization Mode",
+        VISUAL_MODES,
+        key="visual_engine_mode",
+    )
+    layer_focus = s.sidebar.radio(
+        "Comparative View Mode",
+        [
+            "Comparative (Both Layers)",
+            "Candidate Gas Station Retrofits Only",
+            "Existing EV Charging Hubs Only",
+        ],
+        key="comparative_view_mode",
+    )
+    show_transmission = s.sidebar.checkbox(
+        CONTROL_SHOW_TRANSMISSION,
+        value=True,
+        key="show_transmission",
+    )
     show_arcs = s.sidebar.checkbox(CONTROL_SHOW_ARCS, value=True)
-    camera_pitch = s.sidebar.slider("Camera Pitch", 30, 60, 52, step=1)
-    camera_bearing = s.sidebar.slider("Camera Rotation", -180, 180, -22, step=2)
+    candidates_enabled = layer_focus != "Existing EV Charging Hubs Only"
+    if show_arcs and candidates_enabled:
+        top_n_arcs = s.sidebar.slider(
+            "Top-N Impact Arcs",
+            min_value=50,
+            max_value=MAX_FORCED_ARCS,
+            value=DEFAULT_TOP_N_ARCS,
+            step=100,
+            help=(f"Draws the highest-priority corridors first (up to {MAX_FORCED_ARCS:,} arcs)."),
+        )
+        force_arcs = s.sidebar.checkbox(
+            f"Force Arcs Above {MAX_SAFE_ARCS:,} Candidates",
+            value=False,
+            help=(
+                f"Draw up to {MAX_FORCED_ARCS:,} top-priority impact arcs even when "
+                f"more than {MAX_SAFE_ARCS:,} candidates are loaded."
+            ),
+        )
+    else:
+        top_n_arcs = DEFAULT_TOP_N_ARCS
+        force_arcs = False
+
+    expander_ui = s if (hasattr(s, "slider") and hasattr(s, "radio")) else s.sidebar
+
+    s.sidebar.markdown("---")
+    with s.sidebar.expander("Competition Filters", expanded=False):
+        network_col_available = s.session_state.get("_ev_network_column_available", True)
+        has_multiselect = hasattr(expander_ui, "multiselect")
+        if network_col_available is False:
+            s.session_state["competition_ev_networks"] = []
+            if has_multiselect:
+                selected_networks_list = expander_ui.multiselect(
+                    "EV Network",
+                    options=[],
+                    key="competition_ev_networks",
+                    disabled=True,
+                    help="EV network metadata is unavailable for the active dataset (Unspecified Network).",
+                )
+            else:
+                selected_networks_list = []
+            expander_ui.caption(
+                "EV network metadata is absent or unreported for this dataset; "
+                "falling back to Unspecified Network."
+            )
+        else:
+            raw_available = s.session_state.get("_available_ev_networks")
+            base_network_options = (
+                [str(n).strip() for n in raw_available if str(n).strip()]
+                if isinstance(raw_available, (list, tuple)) and raw_available
+                else list(DEFAULT_EV_NETWORK_OPTIONS)
+            )
+            existing_selected_raw = s.session_state.get("competition_ev_networks")
+            existing_selected = (
+                [str(n).strip() for n in existing_selected_raw if str(n).strip()]
+                if isinstance(existing_selected_raw, (list, tuple))
+                else []
+            )
+            if "competition_ev_networks" in s.session_state:
+                s.session_state["competition_ev_networks"] = existing_selected
+            network_options = sorted(set(base_network_options) | set(existing_selected))
+            if has_multiselect:
+                selected_networks_list = expander_ui.multiselect(
+                    "EV Network",
+                    options=network_options,
+                    key="competition_ev_networks",
+                    placeholder="All EV networks",
+                    help=(
+                        "Filter active DC fast-charging hubs and candidate 5-mi / 10-mi catchment "
+                        "totals to selected networks. Leave empty to include all networks."
+                    ),
+                )
+            else:
+                selected_networks_list = list(existing_selected)
+
+        if "competition_min_ports" in s.session_state:
+            try:
+                s.session_state["competition_min_ports"] = max(
+                    0,
+                    min(
+                        MAX_MIN_PORTS_FILTER,
+                        round(float(s.session_state["competition_min_ports"])),
+                    ),
+                )
+            except (TypeError, ValueError):
+                s.session_state["competition_min_ports"] = 0
+        min_ports_kwargs: dict[str, Any] = (
+            {} if "competition_min_ports" in s.session_state else {"value": 0}
+        )
+        min_ports = expander_ui.slider(
+            "Minimum Fast-Charging Ports",
+            min_value=0,
+            max_value=MAX_MIN_PORTS_FILTER,
+            step=1,
+            key="competition_min_ports",
+            help=(
+                "Isolate larger DC fast-charging hubs by minimum port count "
+                "(0 includes all hubs, including unreported port counts)."
+            ),
+            **min_ports_kwargs,
+        )
+
+    with s.sidebar.expander("Advanced Map & Performance", expanded=False):
+        render_mode = expander_ui.radio(
+            "Layer Mode",
+            RENDER_MODES,
+            index=0,
+            format_func=lambda mode: RENDER_MODE_LABELS.get(mode, mode),
+            key="render_mode_radio",
+            help=(
+                "Balanced 3D Columns keeps candidate pillars, active hub markers, "
+                "and impact arcs responsive on load."
+            ),
+        )
+        effective_render_mode = resolve_effective_render_mode(
+            render_mode=render_mode,
+            focus_point=s.session_state.get("lod_focus_point"),
+            focus_render_mode=s.session_state.get("lod_focus_render_mode"),
+        )
+        uncapped_all_points = effective_render_mode == "Uncapped Scatter / Columns (All Points)"
+
+        if effective_render_mode == "HexagonLayer (All Points)":
+            hex_radius_m = expander_ui.slider(
+                "Hexagon Bin Radius (m)",
+                min_value=350,
+                max_value=5000,
+                value=1800,
+                step=150,
+            )
+            hex_elevation_scale = expander_ui.slider(
+                "Hexagon Elevation Scale",
+                min_value=1.0,
+                max_value=25.0,
+                value=8.0,
+                step=1.0,
+            )
+        else:
+            hex_radius_m = 1800
+            hex_elevation_scale = 8.0
+            if render_mode == "HexagonLayer (All Points)":
+                expander_ui.caption(
+                    "Zoom-to-Bin focus is temporarily showing individual clickable sites. "
+                    "Reset ISO View to adjust hexagon bin settings."
+                )
+
+        if uncapped_all_points and force_arcs:
+            expander_ui.caption(
+                "High-density safety guard active: uncapped views cap transmission "
+                "polylines and impact arcs automatically to prevent browser canvas loss."
+            )
+
+        camera_pitch = expander_ui.slider("Camera Pitch", 30, 60, 52, step=1)
+        camera_bearing = expander_ui.slider("Camera Rotation", -180, 180, -22, step=2)
 
     with s.sidebar.expander("Methodology & Critical Context", expanded=False):
         for heading, bullets in SHARED_METHODOLOGY_SECTIONS:
@@ -1186,7 +1193,7 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         )
         render_semantic_list(
             [
-                "Default `Bucketed LOD Columns` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
+                "Default `3D Columns (Balanced, Fastest)` keeps candidate pillars, active DCFC hubs, and top-N impact arcs distinct while preserving 100% of fetched ISO rows in the shortlist table and exports.",
                 f"Arcs are filtered for finite non-zero endpoints within {MAX_ARC_SPAN_MILES:.0f} mi and kept non-pickable so mobile taps hit pillars and hubs cleanly.",
             ],
             container=s,

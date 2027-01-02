@@ -608,10 +608,10 @@ def test_sidebar_upload_validation_announces_and_renders_issues_companion_table(
     fake_st.markdown.side_effect = lambda body, **kw: markdown_outputs.append(str(body))
     fake_st.sidebar.radio.side_effect = [
         CONTROL_UPLOAD_CUSTOM_SITES,
-        "Bucketed LOD Columns (Fastest)",
-        "Comparative (Both Layers)",
         "Grid Stress & Substation Deficit",
+        "Comparative (Both Layers)",
     ]
+    fake_st.radio.side_effect = lambda label, options, index=0, **kw: options[index]
     fake_st.sidebar.file_uploader.return_value = uploaded
     fake_st.sidebar.selectbox.side_effect = lambda label, options, index=0, **kw: options[index]
     fake_st.selectbox.side_effect = lambda label, options, index=0, **kw: options[index]
@@ -620,7 +620,12 @@ def test_sidebar_upload_validation_announces_and_renders_issues_companion_table(
     fake_st.sidebar.slider.side_effect = lambda label, *args, **kw: kw.get(
         "value", args[2] if len(args) >= 3 else 50
     )
+    fake_st.slider.side_effect = lambda label, *args, **kw: kw.get(
+        "value", args[2] if len(args) >= 3 else 50
+    )
     fake_st.sidebar.checkbox.side_effect = lambda label, **kw: kw.get("value", False)
+    fake_st.checkbox.side_effect = lambda label, **kw: kw.get("value", False)
+    fake_st.multiselect.return_value = []
 
     fake_container = MagicMock()
     fake_container.empty.side_effect = lambda: MagicMock()

@@ -836,9 +836,13 @@ def build_viewport_deck_layers(
         "mode": render_mode,
     }
 
+    is_uncapped_point_mode = bool(
+        uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)"
+    )
+
     if show_transmission and not trans_df.empty:
         trans_render = trans_df
-        if zoom < 6.5 and not uncapped_all_points and "voltage" in trans_render.columns:
+        if zoom < 6.5 and not is_uncapped_point_mode and "voltage" in trans_render.columns:
             backbone = trans_render[trans_render["voltage"] >= 230]
             if not backbone.empty:
                 trans_render = backbone
@@ -936,7 +940,7 @@ def build_viewport_deck_layers(
         return layers, lod_notes
 
     # Point/Column views (bucketed LOD default or uncapped all points)
-    if uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)":
+    if is_uncapped_point_mode:
         cand_render = candidates_df
         charger_render = chargers_df
         lod_notes["bucketed"] = False
@@ -971,7 +975,7 @@ def build_viewport_deck_layers(
 
     effective_top_n_arcs = (
         min(int(top_n_arcs), 350)
-        if (uncapped_all_points and cand_render is not None and len(cand_render) > 5000)
+        if (is_uncapped_point_mode and cand_render is not None and len(cand_render) > 5000)
         else int(top_n_arcs)
     )
 

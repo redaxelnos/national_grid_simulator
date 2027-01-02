@@ -487,16 +487,18 @@ def test_apptest_view_only_reruns_hit_staged_caches_with_zero_recomputations():
         assert counts["enrich_active_chargers"] == 1
         assert counts["compute_suitability_scores"] == 1
 
-        # Pure view reruns: camera pitch, camera rotation, basemap, hex radius, top-N arcs
+        # Pure view reruns: camera pitch, camera rotation, basemap, top-N arcs, and hexagon radius
         _find_slider(at, "Camera Pitch").set_value(45).run()
         assert not at.exception
         _find_slider(at, "Camera Rotation").set_value(20).run()
         assert not at.exception
         at.sidebar.selectbox(key="basemap_style_selector").select("Dark Matter").run()
         assert not at.exception
-        _find_slider(at, "Hexagon Bin Radius (m)").set_value(2400).run()
-        assert not at.exception
         _find_slider(at, "Top-N Impact Arcs").set_value(500).run()
+        assert not at.exception
+        _find_radio(at, "Layer Mode").set_value("HexagonLayer (All Points)").run()
+        assert not at.exception
+        _find_slider(at, "Hexagon Bin Radius (m)").set_value(2400).run()
         assert not at.exception
 
         assert counts == {
