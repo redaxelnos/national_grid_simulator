@@ -456,6 +456,175 @@ def test_html_briefs_include_responsive_reflow_and_semantic_primitives():
     assert best_cell_count > 0
     assert best_sr_count == best_cell_count
 
+    # Accessible SVG text alternatives & hidden decorative swatches (WCAG 2.2 SC 1.1.1)
+    assert 'aria-label="Capital stack bar chart"' not in site_html
+    assert 'aria-label="Capital stack comparison chart"' not in comp_html
+    assert 'aria-label="Five-year ROI comparison chart"' not in comp_html
+
+    assert 'aria-describedby="site-capex-chart-summary"' in site_html
+    assert '<p id="site-capex-chart-summary" class="sr-only">' in site_html
+    assert "<title>Capital Stack Allocation for Corridor Hub A</title>" in site_html
+    assert "<desc>Capital stack allocation for Corridor Hub A:" in site_html
+
+    assert 'aria-describedby="comparison-capex-chart-summary"' in comp_html
+    assert '<ul id="comparison-capex-chart-summary" class="sr-only">' in comp_html
+    assert 'aria-describedby="comparison-roi-chart-summary"' in comp_html
+    assert '<ul id="comparison-roi-chart-summary" class="sr-only">' in comp_html
+    assert "<title>Capital Stack by Finalist (2 Sites)</title>" in comp_html
+    assert "<title>5-Year Cumulative ROI and Simple Payback (2 Sites)</title>" in comp_html
+
+    swatch_tags = re.findall(r'<i\b[^>]*class="[^"]*\bchart-swatch\b[^"]*"[^>]*>', comp_html)
+    assert len(swatch_tags) == 4
+    for swatch_tag in swatch_tags:
+        assert 'aria-hidden="true"' in swatch_tag
+
+
+def test_html_briefs_svg_accessibility_edge_cases_and_escaping():
+    import re
+
+    # 1. Site brief: zero Gross CAPEX, zero Section 30C credit, and malicious site_title escaping
+    zero_capex_site = {
+        "site_title": 'Zero <script>alert("x")</script> & Site',
+        "status": "EV Desert (>2.0 mi)",
+        "dist_miles": 3.5,
+        "trans_dist_miles": 0.4,
+        "real_grid_stress": 45.0,
+        "is_j40_dac": False,
+        "is_30c_eligible": False,
+        "source_lat": 40.0,
+        "source_lon": -80.0,
+    }
+    zero_fin = {
+        "hardware_cost": 0.0,
+        "make_ready_cost": 0.0,
+        "civil_cost": 0.0,
+        "gross_capex": 0.0,
+        "section_30c_credit": 0.0,
+        "net_capex": 0.0,
+        "annual_noi": 0.0,
+        "five_year_net_profit": 0.0,
+        "is_viable": False,
+        "apply_30c": False,
+        "ports": 4,
+        "power_kw": 150,
+    }
+    zero_site_html = render_site_brief_html(
+        zero_capex_site,
+        financials=zero_fin,
+        generated_at="2026-12-30 20:00 UTC",
+    )
+    escaped_title = "Zero &lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt; &amp; Site"
+    assert "<script>" not in zero_site_html
+    assert f"<title>Capital Stack Allocation for {escaped_title}</title>" in zero_site_html
+    assert f"Capital stack allocation for {escaped_title}:" in zero_site_html
+    assert "Hardware $0 (0%)" in zero_site_html
+    assert "Make-Ready $0 (0%)" in zero_site_html
+    assert "Civil $0 (0%)" in zero_site_html
+    assert "Section 30C credit $0 (no credit offset applied)" in zero_site_html
+
+    # 2. Site brief with non-zero CAPEX exposes hw_pct, mr_pct, civ_pct in sr-only summary
+    ranked = compute_suitability_scores(_sample_candidates_df(), DEFAULT_WEIGHTS)
+    sites = ranked.to_dict(orient="records")
+    normal_site_html = render_site_brief_html(sites[0], generated_at="2026-12-30 20:00 UTC")
+    sr_match = re.search(
+        r'<p id="site-capex-chart-summary" class="sr-only">([^<]+)</p>',
+        normal_site_html,
+    )
+    assert sr_match is not None
+    sr_text = sr_match.group(1)
+    assert re.search(r"Hardware \$[\d,]+ \(\d+%\)", sr_text)
+    assert re.search(r"Make-Ready \$[\d,]+ \(\d+%\)", sr_text)
+    assert re.search(r"Civil \$[\d,]+ \(\d+%\)", sr_text)
+    assert "Net CAPEX is $" in sr_text
+    assert "Section 30C credit $" in sr_text
+
+    # 3. Comparison brief: long untruncated site_title, malicious escaping, zero 30C credit,
+    #    and non-viable finalist (payback_str == "Not viable", roi_str == "N/A")
+    long_title = 'Very Long Interstate Corridor Hub <script>"&</script> Alpha'
+    escaped_long_title = (
+        "Very Long Interstate Corridor Hub &lt;script&gt;&#34;&amp;&lt;/script&gt; Alpha"
+    )
+    non_viable_title = "Unviable Remote Substation Corridor Beta"
+    sites[0]["site_title"] = long_title
+    sites[1]["site_title"] = non_viable_title
+
+    custom_fins = [
+        {
+            "hardware_cost": 200000.0,
+            "make_ready_cost": 100000.0,
+            "civil_cost": 50000.0,
+            "gross_capex": 350000.0,
+            "section_30c_credit": 100000.0,
+            "net_capex": 250000.0,
+            "annual_noi": 80000.0,
+            "five_year_net_profit": 150000.0,
+            "simple_payback_years": 3.125,
+            "five_year_roi_pct": 60.0,
+            "is_viable": True,
+        },
+        {
+            "hardware_cost": 200000.0,
+            "make_ready_cost": 150000.0,
+            "civil_cost": 50000.0,
+            "gross_capex": 400000.0,
+            "section_30c_credit": 0.0,
+            "net_capex": 400000.0,
+            "annual_noi": -12000.0,
+            "five_year_net_profit": -460000.0,
+            "simple_payback_years": None,
+            "five_year_roi_pct": None,
+            "is_viable": False,
+        },
+    ]
+    comp_html = render_comparison_brief_html(
+        sites,
+        financials_list=custom_fins,
+        primary_iso_code="PJM",
+        site_key_fn=make_site_key,
+        generated_at="2026-12-30 20:00 UTC",
+    )
+    assert "<script>" not in comp_html
+
+    capex_list_match = re.search(
+        r'<ul id="comparison-capex-chart-summary" class="sr-only">(.*?)</ul>',
+        comp_html,
+        flags=re.DOTALL,
+    )
+    assert capex_list_match is not None
+    capex_list_html = capex_list_match.group(1)
+    assert (
+        f"<li>{escaped_long_title}: Net CAPEX $250,000, Section 30C credit $100,000, Gross CAPEX $350,000.</li>"
+        in capex_list_html
+    )
+    assert (
+        f"<li>{non_viable_title}: Net CAPEX $400,000, Section 30C credit $0 (none applied), Gross CAPEX $400,000.</li>"
+        in capex_list_html
+    )
+
+    roi_list_match = re.search(
+        r'<ul id="comparison-roi-chart-summary" class="sr-only">(.*?)</ul>',
+        comp_html,
+        flags=re.DOTALL,
+    )
+    assert roi_list_match is not None
+    roi_list_html = roi_list_match.group(1)
+    assert (
+        f"<li>{escaped_long_title}: 5-year ROI +60.0%, simple payback 3.12 yrs, status: Viable, positive 5-year ROI.</li>"
+        in roi_list_html
+    )
+    assert (
+        f"<li>{non_viable_title}: 5-year ROI N/A, simple payback Not viable, status: Non-viable.</li>"
+        in roi_list_html
+    )
+
+    # Confirm <desc> nodes also include full untruncated escaped titles
+    desc_matches = re.findall(r"<desc>(.*?)</desc>", comp_html, flags=re.DOTALL)
+    assert len(desc_matches) == 2
+    assert escaped_long_title in desc_matches[0]
+    assert non_viable_title in desc_matches[0]
+    assert escaped_long_title in desc_matches[1]
+    assert non_viable_title in desc_matches[1]
+
 
 # ---------------------------------------------------------
 # 4. Streamlit AppTest UI Contract Tests

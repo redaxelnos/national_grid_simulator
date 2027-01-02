@@ -954,7 +954,9 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
       <section class="chart-card avoid-break">
         <div class="chart-title">Capital Stack Allocation (Gross CAPEX Components &amp; 30C Offset)</div>
         <div class="chart-subtitle">Proportional capital exposure across hardware, make-ready interconnection, civil works, and federal tax credit offset</div>
-        <svg viewBox="0 0 720 74" width="100%" height="74" role="img" aria-label="Capital stack bar chart">
+        <svg viewBox="0 0 720 74" width="100%" height="74" role="img" aria-label="{{ capex_chart_a11y.aria_label }}" aria-describedby="site-capex-chart-summary">
+          <title>{{ capex_chart_a11y.title }}</title>
+          <desc>{{ capex_chart_a11y.summary }}</desc>
           <rect x="0" y="10" width="{{ capex_bars.hw_w }}" height="24" rx="3" fill="#0f172a" />
           <rect x="{{ capex_bars.mr_x }}" y="10" width="{{ capex_bars.mr_w }}" height="24" fill="#0284c7" />
           <rect x="{{ capex_bars.civ_x }}" y="10" width="{{ capex_bars.civ_w }}" height="24" rx="3" fill="#64748b" />
@@ -966,6 +968,7 @@ _SITE_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           {% endif %}
           <text x="4" y="70" font-size="10.5" fill="#475569">Hardware {{ hardware_cost_str }} ({{ capex_bars.hw_pct }}%) · Make-Ready {{ make_ready_cost_str }} ({{ capex_bars.mr_pct }}%) · Civil {{ civil_cost_str }} ({{ capex_bars.civ_pct }}%) | Net CAPEX {{ net_capex_str }} vs. 30C Credit {{ credit_str }}</text>
         </svg>
+        <p id="site-capex-chart-summary" class="sr-only">{{ capex_chart_a11y.summary }}</p>
       </section>
 
       {% if site_rfp %}
@@ -1154,10 +1157,12 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
           <div class="chart-title">Capital Stack by Finalist (Net CAPEX + 30C Credit)</div>
           <div class="chart-subtitle">Full bar width reflects Gross CAPEX; emerald segment shows IRS Section 30C offset</div>
           <div class="chart-legend">
-            <span><i class="chart-swatch" style="background:#0f172a;"></i>Net CAPEX</span>
-            <span><i class="chart-swatch" style="background:#059669;"></i>Section 30C Credit</span>
+            <span><i class="chart-swatch" aria-hidden="true" style="background:#0f172a;"></i>Net CAPEX</span>
+            <span><i class="chart-swatch" aria-hidden="true" style="background:#059669;"></i>Section 30C Credit</span>
           </div>
-          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="Capital stack comparison chart">
+          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="{{ capex_chart_a11y.aria_label }}" aria-describedby="comparison-capex-chart-summary">
+            <title>{{ capex_chart_a11y.title }}</title>
+            <desc>{{ capex_chart_a11y.desc }}</desc>
             {% for row in rows %}
             <text x="0" y="{{ row.svg_y + 13 }}" font-size="10.5" font-weight="600" fill="#0f172a">{{ row.short_title }}</text>
             <rect x="135" y="{{ row.svg_y + 2 }}" width="{{ row.svg_net_w }}" height="16" rx="2" fill="#0f172a" />
@@ -1167,22 +1172,34 @@ _COMPARISON_BRIEF_TEMPLATE = _JINJA_ENV.from_string(
             <text x="{{ 141 + row.svg_net_w + row.svg_credit_w }}" y="{{ row.svg_y + 13 }}" font-size="10" fill="#334155">{{ row.net_capex_str }} net</text>
             {% endfor %}
           </svg>
+          <ul id="comparison-capex-chart-summary" class="sr-only">
+            {% for item in capex_chart_a11y.summary_items %}
+            <li>{{ item }}</li>
+            {% endfor %}
+          </ul>
         </div>
 
         <div class="chart-card">
           <div class="chart-title">5-Year Cumulative ROI &amp; Simple Payback</div>
           <div class="chart-subtitle">Relative return profile across modeled finalists under active tariff &amp; utilization settings</div>
           <div class="chart-legend">
-            <span><i class="chart-swatch" style="background:#0d9488;"></i>Positive 5-Yr ROI</span>
-            <span><i class="chart-swatch" style="background:#be123c;"></i>Negative / Non-Viable</span>
+            <span><i class="chart-swatch" aria-hidden="true" style="background:#0d9488;"></i>Positive 5-Yr ROI</span>
+            <span><i class="chart-swatch" aria-hidden="true" style="background:#be123c;"></i>Negative / Non-Viable</span>
           </div>
-          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="Five-year ROI comparison chart">
+          <svg viewBox="0 0 470 {{ chart_height }}" width="100%" height="{{ chart_height }}" role="img" aria-label="{{ roi_chart_a11y.aria_label }}" aria-describedby="comparison-roi-chart-summary">
+            <title>{{ roi_chart_a11y.title }}</title>
+            <desc>{{ roi_chart_a11y.desc }}</desc>
             {% for row in rows %}
             <text x="0" y="{{ row.svg_y + 13 }}" font-size="10.5" font-weight="600" fill="#0f172a">{{ row.short_title }}</text>
             <rect x="135" y="{{ row.svg_y + 2 }}" width="{{ row.svg_roi_w }}" height="16" rx="2" fill="{{ row.svg_roi_color }}" />
             <text x="{{ 141 + row.svg_roi_w }}" y="{{ row.svg_y + 13 }}" font-size="10" fill="#334155">{{ row.roi_str }} ({{ row.payback_str }})</text>
             {% endfor %}
           </svg>
+          <ul id="comparison-roi-chart-summary" class="sr-only">
+            {% for item in roi_chart_a11y.summary_items %}
+            <li>{{ item }}</li>
+            {% endfor %}
+          </ul>
         </div>
       </section>
       {% endif %}
@@ -1943,12 +1960,43 @@ def render_site_brief_html(
         "civ_pct": round((civ_val / denom) * 100.0),
     }
 
+    hardware_cost_str = _fmt_currency(hw_val)
+    make_ready_cost_str = _fmt_currency(mr_val)
+    civil_cost_str = _fmt_currency(civ_val)
+    gross_capex_str = _fmt_currency(gross_val)
+    net_capex_str = _fmt_currency(net_val)
+    credit_str = _fmt_currency(credit_val)
+
     if credit_val > 0:
         credit_note = "30% PWA" if fin.get("pwa_met", True) else "6% Base"
     elif not fin.get("apply_30c", True):
         credit_note = "Not Applied"
     else:
         credit_note = "Ineligible / Unverified"
+
+    credit_summary = (
+        f"Section 30C credit {credit_str} ({credit_note})"
+        if cred_w > 0
+        else f"Section 30C credit {credit_str} (no credit offset applied)"
+    )
+    capex_chart_summary = (
+        f"Capital stack allocation for {site_title}: Gross CAPEX {gross_capex_str}, "
+        f"comprising Hardware {hardware_cost_str} ({capex_bars['hw_pct']}%), "
+        f"Make-Ready {make_ready_cost_str} ({capex_bars['mr_pct']}%), and "
+        f"Civil {civil_cost_str} ({capex_bars['civ_pct']}%). "
+        f"Net CAPEX is {net_capex_str} with {credit_summary}."
+    )
+    capex_chart_a11y = {
+        "title": f"Capital Stack Allocation for {site_title}",
+        "aria_label": (
+            f"Capital stack allocation for {site_title}: "
+            f"Hardware {hardware_cost_str} ({capex_bars['hw_pct']}%), "
+            f"Make-Ready {make_ready_cost_str} ({capex_bars['mr_pct']}%), "
+            f"Civil {civil_cost_str} ({capex_bars['civ_pct']}%), "
+            f"Net CAPEX {net_capex_str}, Section 30C credit {credit_str}."
+        ),
+        "summary": capex_chart_summary,
+    }
 
     return _SITE_BRIEF_TEMPLATE.render(
         common_css=_COMMON_CSS,
@@ -1961,8 +2009,8 @@ def render_site_brief_html(
         generated_at=_default_timestamp(generated_at),
         coords_label=_fmt_coords(lat, lon),
         tract_geoid=tract_geoid,
-        net_capex_str=_fmt_currency(net_val),
-        credit_str=_fmt_currency(credit_val),
+        net_capex_str=net_capex_str,
+        credit_str=credit_str,
         annual_noi_str=_fmt_currency(annual_noi_val),
         five_year_profit_str=_fmt_currency(five_year_profit_val),
         payback_str=payback_str,
@@ -1983,10 +2031,10 @@ def render_site_brief_html(
         power_kw=int(fin.get("power_kw", 150)),
         total_mw_str=f"{_safe_float(fin.get('total_mw'), 0.6):.2f}",
         architecture=_clean_text(fin.get("architecture"), "Modular"),
-        civil_cost_str=_fmt_currency(civ_val),
-        make_ready_cost_str=_fmt_currency(mr_val),
-        hardware_cost_str=_fmt_currency(hw_val),
-        gross_capex_str=_fmt_currency(gross_val),
+        civil_cost_str=civil_cost_str,
+        make_ready_cost_str=make_ready_cost_str,
+        hardware_cost_str=hardware_cost_str,
+        gross_capex_str=gross_capex_str,
         credit_note=credit_note,
         util_pct_str=f"{_safe_float(fin.get('utilization_pct'), 15.0):.1f}",
         retail_price_str=f"{_safe_float(fin.get('retail_price_kwh'), 0.45):.2f}",
@@ -2012,6 +2060,7 @@ def render_site_brief_html(
         sens_rows=sens_rows,
         sens_summary=sens_summary,
         capex_bars=capex_bars,
+        capex_chart_a11y=capex_chart_a11y,
         site_rfp=_format_rfp_intel_row(site_title, rfp_intel)[0] if rfp_intel is not None else None,
     )
 
@@ -2421,6 +2470,54 @@ def render_comparison_brief_html(
     )
     region_label = _clean_text(primary_iso_code, "National Portfolio").upper()
     chart_height = max(54, site_count * 28 + 12)
+    site_noun = "site" if site_count == 1 else "sites"
+    finalist_noun = "finalist" if site_count == 1 else "finalists"
+
+    capex_summary_items: list[str] = []
+    roi_summary_items: list[str] = []
+    for row in rows:
+        credit_detail = (
+            f"Section 30C credit {row['credit_str']}"
+            if row["svg_credit_w"] > 0
+            else f"Section 30C credit {row['credit_str']} (none applied)"
+        )
+        capex_summary_items.append(
+            f"{row['site_title']}: Net CAPEX {row['net_capex_str']}, "
+            f"{credit_detail}, Gross CAPEX {row['gross_capex_str']}."
+        )
+        if not row["is_viable"]:
+            viability_status = "Non-viable"
+        elif row["roi_val"] is None:
+            viability_status = "Viable (ROI unavailable)"
+        elif row["roi_val"] < 0:
+            viability_status = "Viable, negative 5-year ROI"
+        else:
+            viability_status = "Viable, positive 5-year ROI"
+        roi_summary_items.append(
+            f"{row['site_title']}: 5-year ROI {row['roi_str']}, "
+            f"simple payback {row['payback_str']}, status: {viability_status}."
+        )
+
+    capex_chart_a11y = {
+        "title": f"Capital Stack by Finalist ({site_count} {site_noun.title()})",
+        "aria_label": (
+            f"Capital stack comparison across {site_count} {finalist_noun}: "
+            f"portfolio Net CAPEX {portfolio['net_capex_str']} and "
+            f"Section 30C credits {portfolio['credit_str']}."
+        ),
+        "desc": " ".join(capex_summary_items),
+        "summary_items": capex_summary_items,
+    }
+    roi_chart_a11y = {
+        "title": f"5-Year Cumulative ROI and Simple Payback ({site_count} {site_noun.title()})",
+        "aria_label": (
+            f"Five-year ROI and simple payback comparison across {site_count} {finalist_noun}: "
+            f"{viable_count} of {site_count} viable, blended 5-year ROI {portfolio['roi_str']}, "
+            f"blended payback {portfolio['payback_str']}."
+        ),
+        "desc": " ".join(roi_summary_items),
+        "summary_items": roi_summary_items,
+    }
 
     rfp_rows: list[dict[str, Any]] = []
     rfp_justifications: list[dict[str, str]] = []
@@ -2458,6 +2555,8 @@ def render_comparison_brief_html(
         recommendation=recommendation,
         portfolio=portfolio,
         chart_height=chart_height,
+        capex_chart_a11y=capex_chart_a11y,
+        roi_chart_a11y=roi_chart_a11y,
         rows=rows,
         rfp_rows=rfp_rows,
         rfp_justifications=rfp_justifications,
