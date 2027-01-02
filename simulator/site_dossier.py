@@ -735,6 +735,10 @@ def _build_comparative_analysis_dataframes(
         mr_mult_acc.append(mr_mult)
         util_acc.append(util)
 
+        tariff_src = str(fin.get("tariff_source") or "ISO Commercial Preset").strip()
+        tariff_vint = str(fin.get("tariff_vintage") or "").strip()
+        tariff_src_display = f"{tariff_src} ({tariff_vint})" if tariff_vint else tariff_src
+
         fin_rows.append(
             {
                 "Rank": rank_lbl,
@@ -748,7 +752,8 @@ def _build_comparative_analysis_dataframes(
                 "Net CAPEX": _fmt_currency_compact(net),
                 "Δ vs Lowest CAPEX": net_delta_str,
                 "Util. %": f"{util:.1f}%",
-                "Tariff (Ret/Util)": f"${retail:.2f}/${utility:.2f}",
+                "Tariff (Ret/Util)": f"${retail:.2f}/${utility:.4f}",
+                "Tariff Source": tariff_src_display,
                 "Annual kWh": f"{round(kwh):,}",
                 "Annual Rev.": _fmt_currency_compact(rev),
                 "Annual OpEx": _fmt_currency_compact(opex),
@@ -832,6 +837,7 @@ def _build_comparative_analysis_dataframes(
                 "Δ vs Lowest CAPEX": "—",
                 "Util. %": f"{(sum(util_acc) / len(util_acc)):.1f}% avg" if util_acc else "—",
                 "Tariff (Ret/Util)": "—",
+                "Tariff Source": "—",
                 "Annual kWh": f"{round(tot_kwh):,}",
                 "Annual Rev.": _fmt_currency_compact(tot_rev),
                 "Annual OpEx": _fmt_currency_compact(tot_opex),
@@ -1023,11 +1029,40 @@ def _render_comparison_panel(
     basket_df = basket_to_dataframe(basket)
     best_flags = compute_comparison_best_flags(basket)
     active_assumptions = st.session_state.get(ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY)
+
+    rfp_cache: dict[str, Any] = st.session_state.get("comparison_rfp_intel_cache") or {}
+    rfp_intel_by_key: dict[str, Any] = {}
+    if _federal_benchmarks is not None and basket:
+        for site in basket:
+            s_key = make_site_key(site)
+            if s_key in rfp_cache:
+                rfp_intel_by_key[s_key] = rfp_cache[s_key]
+            else:
+                # Zero-latency read from cached local federal artifacts (no live HTTP on passive reruns)
+                rfp_intel_by_key[s_key] = _federal_benchmarks.evaluate_site_federal_intelligence(
+                    site, allow_live_api=False
+                )
+
     fin_list = (
-        [compute_site_financial_summary(site, assumptions=active_assumptions) for site in basket]
+        [
+            compute_site_financial_summary(
+                site,
+                assumptions=active_assumptions,
+                federal_intel=rfp_intel_by_key.get(make_site_key(site)),
+            )
+            for site in basket
+        ]
         if basket
         else []
     )
+
+    if _federal_benchmarks is not None and basket:
+        for site, fin in zip(basket, fin_list, strict=True):
+            s_key = make_site_key(site)
+            if s_key not in rfp_cache:
+                rfp_intel_by_key[s_key] = _federal_benchmarks.evaluate_site_federal_intelligence(
+                    site, financials=fin, allow_live_api=False
+                )
 
     def _build_cmp_csv_payload() -> bytes:
         if basket_df.empty:
@@ -1040,19 +1075,6 @@ def _render_comparison_panel(
             return b'{"type":"FeatureCollection","features":[]}'
         enriched = enrich_dataframe_with_financials(basket_df, assumptions=active_assumptions)
         return export_shortlist_geojson(enriched)
-
-    rfp_cache: dict[str, Any] = st.session_state.get("comparison_rfp_intel_cache") or {}
-    rfp_intel_by_key: dict[str, Any] = {}
-    if _federal_benchmarks is not None and basket:
-        for site, fin in zip(basket, fin_list, strict=True):
-            s_key = make_site_key(site)
-            if s_key in rfp_cache:
-                rfp_intel_by_key[s_key] = rfp_cache[s_key]
-            else:
-                # Zero-latency read from cached local federal artifacts (no live HTTP on passive reruns)
-                rfp_intel_by_key[s_key] = _federal_benchmarks.evaluate_site_federal_intelligence(
-                    site, financials=fin, allow_live_api=False
-                )
 
     def _build_cmp_html_brief_payload() -> bytes:
         if not basket:

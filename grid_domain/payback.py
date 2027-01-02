@@ -738,9 +738,13 @@ def compute_site_financial_summary(
     stress_score = _safe_float(site.get("real_grid_stress"), 50.0)
     iso_code = str(site.get("site_iso_code") or "").strip().upper() or "MISO"
 
-    is_j40_dac = bool(site.get("is_j40_dac", False))
-    is_30c_eligible = bool(site.get("is_30c_eligible", is_j40_dac))
-    eligible_for_30c = bool(is_30c_eligible or is_j40_dac)
+    raw_30c = site.get("is_30c_eligible", False)
+    is_30c_eligible = (
+        False
+        if raw_30c is None or (isinstance(raw_30c, float) and math.isnan(raw_30c))
+        else bool(raw_30c)
+    )
+    eligible_for_30c = bool(is_30c_eligible)
 
     capex = calculate_capex(
         ports=cfg.ports,

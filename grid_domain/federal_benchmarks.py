@@ -725,6 +725,16 @@ def resolve_county_cost_index(
         dod_acf = _safe_float(rec.get("dod_acf"), None)
 
         ppi_degraded = sw_ratio is None or civ_ratio is None or wage_ratio is None
+        missing_components: list[str] = []
+        if sw_ratio is None:
+            missing_components.append(f"BLS PPI {BLS_PPI_SWITCHGEAR_SERIES} (defaulted to 1.0)")
+        if civ_ratio is None:
+            missing_components.append(
+                f"BLS PPI {BLS_PPI_CONSTRUCTION_INPUTS_SERIES} (defaulted to 1.0)"
+            )
+        if dod_acf is None:
+            missing_components.append("DoD Area Cost Factor (using QCEW electrical wage ratio)")
+
         eff_sw_ratio = sw_ratio if sw_ratio is not None else 1.0
         eff_civ_ratio = civ_ratio if civ_ratio is not None else 1.0
         eff_labor = wage_ratio if wage_ratio is not None else 1.0
@@ -746,6 +756,14 @@ def resolve_county_cost_index(
             if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not ppi_degraded)
             else "FALLBACK"
         )
+        status = (
+            "VERIFIED"
+            if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not missing_components)
+            else "FALLBACK"
+        )
+        notes = f"Loaded from federal county benchmark artifact ({res_level}, {qcew_period})."
+        if missing_components:
+            notes += f" Fallback components: {'; '.join(missing_components)}."
         return CountyCostIndex(
             county_fips=fips,
             state_abbr=state_abbr or str(rec.get("state_abbr") or ""),
@@ -767,7 +785,7 @@ def resolve_county_cost_index(
             make_ready_multiplier=mr_mult,
             sam_dba_url=SAM_WAGE_DETERMINATIONS_URL,
             status=status,
-            notes=f"Loaded from federal county benchmark artifact ({res_level}, {qcew_period}).",
+            notes=notes,
         )
 
     # Live on-demand fallback when county_cost_indices.csv.gz hasn't been generated yet
@@ -807,6 +825,15 @@ def resolve_county_cost_index(
             if (county_wage is not None and nat_wage is not None and nat_wage > 0)
             else None
         )
+        missing_components: list[str] = []
+        if sw_ratio is None:
+            missing_components.append(f"BLS PPI {BLS_PPI_SWITCHGEAR_SERIES} (defaulted to 1.0)")
+        if civ_ratio is None:
+            missing_components.append(
+                f"BLS PPI {BLS_PPI_CONSTRUCTION_INPUTS_SERIES} (defaulted to 1.0)"
+            )
+        missing_components.append("DoD Area Cost Factor (using QCEW electrical wage ratio)")
+
         eff_sw = sw_ratio if sw_ratio is not None else 1.0
         eff_civ = civ_ratio if civ_ratio is not None else 1.0
 
@@ -817,7 +844,14 @@ def resolve_county_cost_index(
             mr_mult = (
                 round((0.55 * eff_labor) + (0.45 * eff_sw), 4) if wage_ratio is not None else None
             )
-            status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
+            status = (
+                "VERIFIED"
+                if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not missing_components)
+                else "FALLBACK"
+            )
+            notes = f"Live BLS QCEW ({res_level}, {q_period}) + BLS PPI lookup."
+            if missing_components:
+                notes += f" Fallback components: {'; '.join(missing_components)}."
             return CountyCostIndex(
                 county_fips=fips,
                 state_abbr=state_abbr,
@@ -839,7 +873,7 @@ def resolve_county_cost_index(
                 make_ready_multiplier=mr_mult,
                 sam_dba_url=SAM_WAGE_DETERMINATIONS_URL,
                 status=status,
-                notes=f"Live BLS QCEW ({res_level}, {q_period}) + BLS PPI lookup.",
+                notes=notes,
             )
 
     return CountyCostIndex(
@@ -2256,7 +2290,12 @@ def build_rfp_justification_points(
                 + "."
             )
 
-    if bool(site.get("is_j40_dac")) or bool(site.get("is_30c_eligible")):
+    raw_30c = site.get("is_30c_eligible", False)
+    if (
+        raw_30c is not None
+        and not (isinstance(raw_30c, float) and math.isnan(raw_30c))
+        and bool(raw_30c)
+    ):
         points.append(
             "Federal Credit & PWA Alignment: Tract flagged eligible for IRS Section 30C; "
             f"verify county Davis-Bacon prevailing wage schedule at {SAM_WAGE_DETERMINATIONS_URL} for 30% credit tier."

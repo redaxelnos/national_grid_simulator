@@ -765,7 +765,12 @@ def _render_candidate_dossier(
     j40_status = _clean_text(site.get("j40_status"), "Unverified")
     section_30c_status = _clean_text(site.get("section_30c_status"), "Unverified")
     is_j40_dac = bool(site.get("is_j40_dac", False))
-    is_30c_eligible = bool(site.get("is_30c_eligible", is_j40_dac))
+    raw_30c = site.get("is_30c_eligible", False)
+    is_30c_eligible = (
+        False
+        if raw_30c is None or (isinstance(raw_30c, float) and math.isnan(raw_30c))
+        else bool(raw_30c)
+    )
     tract_source_note = ""
     tract_error_note = ""
 
@@ -991,7 +996,7 @@ def _render_candidate_dossier(
     with right_col:
         render_heading("Dynamic CAPEX, Payback & Federal RFP Model", level=4, emoji="⚙️")
         site_widget_key = f"{site_title}_{s_lat:.4f}_{s_lon:.4f}"
-        eligible_for_30c = bool(is_30c_eligible or is_j40_dac)
+        eligible_for_30c = bool(is_30c_eligible)
 
         # Resolve cached (offline/zero-latency) or previously fetched live federal intelligence
         site_rfp_cache: dict[str, Any] = st.session_state.setdefault("site_rfp_intel_cache", {})
@@ -1074,12 +1079,12 @@ def _render_candidate_dossier(
             t_col1, t_col2 = st.columns(2)
             with t_col1:
                 apply_30c = st.checkbox(
-                    "Apply Section 30C Tax Credit (Eligible Tract / Justice40 DAC)",
+                    "Apply Section 30C Tax Credit (Verified 30C Tract)",
                     value=eligible_for_30c,
                     key=f"dossier_apply_30c_{site_widget_key}",
                     help=(
-                        "Applies IRS Section 30C planning credit when the site is in an eligible "
-                        "Census tract or flagged as a Justice40 DAC."
+                        "Applies IRS Section 30C planning credit when the site is in a verified "
+                        "eligible Section 30C Census tract."
                     ),
                 )
             with t_col2:
@@ -1206,7 +1211,7 @@ def _render_candidate_dossier(
                 )
             elif apply_30c and not eligible_for_30c:
                 st.info(
-                    "Site is not verified as an eligible Section 30C tract or Justice40 DAC "
+                    "Site is not verified as an eligible Section 30C tract "
                     "(Section 30C planning credit = $0)."
                 )
 

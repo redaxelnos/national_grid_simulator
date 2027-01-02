@@ -1276,3 +1276,102 @@ def test_enrich_dataframe_with_financials_applies_iso_demand_defaults_and_zero_o
         assert float(enriched_zero.loc[idx, "annual_noi"]) > float(
             enriched_default.loc[idx, "annual_noi"]
         )
+
+
+def test_enrich_dataframe_with_financials_restricts_30c_strictly_to_is_30c_eligible():
+    """DAC-only tracts and missing is_30c_eligible columns must receive $0 Section 30C credit."""
+    from grid_domain.payback import compute_site_financial_summary
+    from shortlist_utils import FINANCIAL_EXPORT_COLUMNS, enrich_dataframe_with_financials
+
+    df = pd.DataFrame(
+        [
+            {
+                "site_name": "DAC Only 01003011202",
+                "site_title": "DAC Only 01003011202",
+                "tract_geoid": "01003011202",
+                "site_iso_code": "MISO",
+                "dist_miles": 3.4,
+                "trans_dist_miles": 0.5,
+                "real_grid_stress": 68.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": False,
+                "source_lat": 30.65,
+                "source_lon": -87.75,
+            },
+            {
+                "site_name": "DAC Only 01003011502",
+                "site_title": "DAC Only 01003011502",
+                "tract_geoid": "01003011502",
+                "site_iso_code": "MISO",
+                "dist_miles": 2.9,
+                "trans_dist_miles": 0.8,
+                "real_grid_stress": 74.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": False,
+                "source_lat": 30.40,
+                "source_lon": -87.68,
+            },
+            {
+                "site_name": "DAC Only 01007010002",
+                "site_title": "DAC Only 01007010002",
+                "tract_geoid": "01007010002",
+                "site_iso_code": "MISO",
+                "dist_miles": 4.1,
+                "trans_dist_miles": 0.6,
+                "real_grid_stress": 61.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": False,
+                "source_lat": 33.00,
+                "source_lon": -87.12,
+            },
+            {
+                "site_name": "Non-DAC 30C Eligible",
+                "site_title": "Non-DAC 30C Eligible",
+                "tract_geoid": "06019001407",
+                "site_iso_code": "CISO",
+                "dist_miles": 2.6,
+                "trans_dist_miles": 1.0,
+                "real_grid_stress": 82.0,
+                "is_j40_dac": False,
+                "is_30c_eligible": True,
+                "source_lat": 37.20,
+                "source_lon": -119.50,
+            },
+        ]
+    )
+
+    enriched = enrich_dataframe_with_financials(df, assumptions=None)
+
+    for idx in range(len(df)):
+        site_dict = df.iloc[idx].to_dict()
+        expected = compute_site_financial_summary(site_dict, assumptions=None)
+        if bool(site_dict["is_30c_eligible"]):
+            assert float(enriched.loc[idx, "section_30c_credit"]) > 0.0
+        else:
+            assert float(enriched.loc[idx, "section_30c_credit"]) == 0.0
+            assert float(enriched.loc[idx, "net_capex"]) == float(enriched.loc[idx, "gross_capex"])
+
+        for col in FINANCIAL_EXPORT_COLUMNS:
+            val = enriched.loc[idx, col]
+            exp = expected[col]
+            if exp is None:
+                assert pd.isna(val)
+            else:
+                assert float(val) == pytest.approx(float(exp), rel=1e-6, abs=1e-2)
+
+    # Omitting the is_30c_eligible column entirely must default to False (never fall back to is_j40_dac)
+    df_no_30c_col = df.drop(columns=["is_30c_eligible"]).copy()
+    enriched_no_col = enrich_dataframe_with_financials(df_no_30c_col, assumptions=None)
+    assert (enriched_no_col["section_30c_credit"] == 0.0).all()
+    for idx in range(len(df_no_30c_col)):
+        expected = compute_site_financial_summary(
+            df_no_30c_col.iloc[idx].to_dict(), assumptions=None
+        )
+        assert expected["section_30c_credit"] == 0.0
+        assert float(enriched_no_col.loc[idx, "net_capex"]) == pytest.approx(
+            float(expected["net_capex"]), rel=1e-6, abs=1e-2
+        )
+
+    # Justice40 DAC comparison highlights must remain driven by is_j40_dac
+    best_flags = compute_comparison_best_flags(df.to_dict("records"))
+    assert len(best_flags["is_j40_dac"]) == 3

@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -251,17 +252,20 @@ def build_county_cost_table(
             wage = county_23821[fips]["wage"]
             estabs = county_23821[fips]["estabs"]
             emp = county_23821[fips]["emp"]
-            ratio = round(wage / national_wage_23821, 4)
+            nat_wage = national_wage_23821
+            ratio = round(wage / nat_wage, 4)
             res_level = "county_23821"
         elif fips in county_238 and national_wage_238 and national_wage_238 > 0:
             wage = county_238[fips]["wage"]
             estabs = county_238[fips]["estabs"]
             emp = county_238[fips]["emp"]
-            ratio = round(wage / national_wage_238, 4)
+            nat_wage = national_wage_238
+            ratio = round(wage / nat_wage, 4)
             res_level = "county_238"
         elif st_fips in state_wages_23821:
             wage = state_wages_23821[st_fips]
-            ratio = round(wage / national_wage_23821, 4)
+            nat_wage = national_wage_23821
+            ratio = round(wage / nat_wage, 4)
             res_level = "state_23821"
         else:
             continue
@@ -274,7 +278,7 @@ def build_county_cost_table(
                 "resolution_level": res_level,
                 "qcew_period": qcew_period,
                 "electrical_avg_weekly_wage": round(wage, 2),
-                "national_avg_weekly_wage": round(national_wage_23821, 2),
+                "national_avg_weekly_wage": round(nat_wage, 2),
                 "electrical_wage_ratio": ratio,
                 "electrical_establishments": estabs,
                 "electrical_employment": emp,
@@ -424,6 +428,108 @@ def push_to_postgis(
     logger.info("Upserted federal benchmark tables into PostGIS successfully.")
 
 
+REQUIRED_BLS_PPI_SERIES: tuple[str, ...] = (
+    BLS_PPI_SWITCHGEAR_SERIES,
+    BLS_PPI_CONSTRUCTION_INPUTS_SERIES,
+)
+
+
+def validate_county_cost_records(
+    county_records: list[dict[str, Any]],
+    *,
+    max_ratio_delta: float = 0.001,
+) -> None:
+    """Verify every county record satisfies electrical_avg_weekly_wage / national_avg_weekly_wage == ratio."""
+    violations: list[str] = []
+    for rec in county_records:
+        fips = str(rec.get("county_fips") or "unknown")
+        wage = _safe_float(rec.get("electrical_avg_weekly_wage"))
+        nat_wage = _safe_float(rec.get("national_avg_weekly_wage"))
+        ratio = _safe_float(rec.get("electrical_wage_ratio"))
+        if (
+            wage is None
+            or nat_wage is None
+            or ratio is None
+            or wage <= 0
+            or nat_wage <= 0
+            or ratio <= 0
+        ):
+            violations.append(
+                f"{fips} (non-positive or missing wage/ratio: {wage}/{nat_wage} vs {ratio})"
+            )
+            continue
+        expected = wage / nat_wage
+        delta = abs(expected - ratio)
+        if delta > max_ratio_delta:
+            violations.append(
+                f"{fips} ({rec.get('resolution_level', '')}: {wage}/{nat_wage}={expected:.4f} vs {ratio:.4f}, delta={delta:.4f})"
+            )
+    if violations:
+        sample = "; ".join(violations[:5])
+        raise RuntimeError(
+            f"County wage ratio consistency check failed for {len(violations)} row(s) "
+            f"(max allowed delta {max_ratio_delta}): {sample}"
+        )
+
+
+def _has_required_ppi_series(ppi_payload: Any) -> bool:
+    """Return True when ppi_payload contains valid positive finite ratios for all required series."""
+    if not isinstance(ppi_payload, dict):
+        return False
+    for sid in REQUIRED_BLS_PPI_SERIES:
+        entry = ppi_payload.get(sid)
+        if not isinstance(entry, dict):
+            return False
+        ratio = _safe_float(entry.get("ratio"))
+        if ratio is None or not math.isfinite(ratio) or ratio <= 0:
+            return False
+    return True
+
+
+def _resolve_effective_ppi_data(
+    fetched_ppi: dict[str, Any],
+    meta_path: Path,
+    *,
+    strict_ppi: bool = False,
+) -> tuple[dict[str, Any], str, str | None]:
+    """Validate fetched BLS PPI series, preserving prior snapshot on outage unless strict_ppi is set."""
+    if _has_required_ppi_series(fetched_ppi):
+        return fetched_ppi, "ok", None
+
+    missing = [
+        sid
+        for sid in REQUIRED_BLS_PPI_SERIES
+        if not isinstance(fetched_ppi.get(sid), dict)
+        or (_safe_float(fetched_ppi[sid].get("ratio")) or 0.0) <= 0
+    ]
+    reason = f"Missing required BLS PPI series ({', '.join(missing)})"
+
+    if strict_ppi:
+        raise RuntimeError(f"Strict BLS PPI gate failed: {reason}.")
+
+    if meta_path.exists():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            existing_ppi = existing_meta.get("bls_ppi") if isinstance(existing_meta, dict) else None
+            if _has_required_ppi_series(existing_ppi):
+                logger.warning(
+                    "Preserving existing BLS PPI snapshot from %s (%d series) because live fetch was incomplete: %s",
+                    meta_path,
+                    len(existing_ppi),
+                    reason,
+                )
+                return existing_ppi, "fallback_preserved", f"{reason}; preserved prior snapshot."
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    logger.warning(
+        "BLS PPI refresh incomplete (%s) and no valid prior snapshot exists at %s.",
+        reason,
+        meta_path,
+    )
+    return fetched_ppi, "unavailable", reason
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Refresh traceable federal EV grid cost & rate benchmarks."
@@ -445,6 +551,11 @@ def main() -> int:
         action="store_true",
         help="Also upsert into Supabase/PostGIS via DATABASE_URL.",
     )
+    parser.add_argument(
+        "--strict-ppi",
+        action="store_true",
+        help="Exit non-zero if required BLS PPI series (PCU335313335313, WPUSI012011) are missing.",
+    )
     args = parser.parse_args()
 
     args.data_dir.mkdir(parents=True, exist_ok=True)
@@ -458,6 +569,9 @@ def main() -> int:
             f"Expected >= 2,500 U.S. counties from BLS QCEW, got {len(county_records)}."
         )
 
+    validate_county_cost_records(county_records, max_ratio_delta=0.001)
+
+    meta_path = args.data_dir / METADATA_FILENAME
     clean_bls_key = _clean_api_key(os.environ.get("BLS_API_KEY"))
     ppi_data = fetch_bls_ppi_series(
         series_ids=(
@@ -473,6 +587,11 @@ def main() -> int:
         "Fetched %d BLS PPI series (%s).",
         len(ppi_data),
         ", ".join(f"{k}={v.get('ratio')}x" for k, v in ppi_data.items()) or "none",
+    )
+    effective_ppi_data, ppi_refresh_status, ppi_fallback_reason = _resolve_effective_ppi_data(
+        ppi_data,
+        meta_path,
+        strict_ppi=args.strict_ppi,
     )
     state_rates_payload = fetch_state_commercial_rates(session, os.environ.get("EIA_API_KEY"))
 
@@ -540,11 +659,23 @@ def main() -> int:
     eia_period = max(eia_periods) if eia_periods else ""
 
     # Write federal_cost_metadata.json
+    county_238_nat_wages = [
+        _safe_float(r.get("national_avg_weekly_wage"))
+        for r in county_records
+        if r.get("resolution_level") == "county_238"
+    ]
+    national_wage_238 = next(
+        (round(w, 2) for w in county_238_nat_wages if w is not None and w > 0), None
+    )
+    dod_acf_populated_count = sum(
+        1 for r in county_records if str(r.get("dod_acf", "")).strip() != ""
+    )
     metadata: dict[str, Any] = {
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "qcew_period": qcew_period,
         "qcew_naics_code": "23821",
         "qcew_national_23821_weekly_wage": national_wage,
+        "qcew_national_238_weekly_wage": national_wage_238,
         "county_count": len(county_records),
         "county_23821_direct_count": sum(
             1 for r in county_records if r["resolution_level"] == "county_23821"
@@ -555,8 +686,10 @@ def main() -> int:
         "state_23821_fallback_count": sum(
             1 for r in county_records if r["resolution_level"] == "state_23821"
         ),
+        "dod_acf_populated_count": dod_acf_populated_count,
         "ppi_base_year": args.base_year,
-        "bls_ppi": ppi_data,
+        "bls_ppi": effective_ppi_data,
+        "ppi_refresh_status": ppi_refresh_status,
         "eia_state_count": len(effective_states),
         "eia_period": eia_period,
         "eia_refresh_status": eia_refresh_status,
@@ -566,9 +699,10 @@ def main() -> int:
             "eia_retail_sales": str(effective_rates_payload.get("source") or EIA_RETAIL_SALES_URL),
         },
     }
+    if ppi_fallback_reason:
+        metadata["ppi_fallback_reason"] = ppi_fallback_reason
     if eia_fallback_reason:
         metadata["eia_fallback_reason"] = eia_fallback_reason
-    meta_path = args.data_dir / METADATA_FILENAME
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     logger.info("Wrote %s.", meta_path)
 
