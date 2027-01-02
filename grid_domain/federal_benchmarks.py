@@ -34,7 +34,8 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +43,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     from grid_domain.iso import redact_eia_secret as _redact_api_secret
@@ -89,6 +91,22 @@ DEFAULT_HTTP_HEADERS = {
     "User-Agent": "NationalEVGridSimulator/1.0 (FederalBenchmarkEngine)",
     "Accept": "application/json, text/csv;q=0.9, */*;q=0.8",
 }
+
+DEFAULT_FEDERAL_SITE_WORKERS = 4
+DEFAULT_FEDERAL_BATCH_MAX_WORKERS = 8
+
+
+def create_federal_http_session(
+    pool_size: int = DEFAULT_FEDERAL_BATCH_MAX_WORKERS,
+) -> requests.Session:
+    """Create a requests.Session configured with pooled HTTPAdapters for federal API lookups."""
+    size = max(1, int(pool_size))
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=size, pool_maxsize=size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
 
 # Standard FIPS -> 2-letter USPS state abbreviation mapping
 STATE_FIPS_TO_ABBR: dict[str, str] = {
@@ -2243,15 +2261,38 @@ def build_rfp_justification_points(
     return tuple(points)
 
 
-def evaluate_site_federal_intelligence(
-    site: Mapping[str, Any],
-    *,
-    financials: Mapping[str, Any] | None = None,
-    data_dir: Path | str | None = None,
-    allow_live_api: bool = True,
-    session: requests.Session | None = None,
-) -> RFPSiteIntelligence:
-    """Assemble full county cost index, real tariff, AFDC competitive landscape, and ACS profile."""
+@dataclass
+class _SiteLookupContext:
+    """Normalized site metadata resolved before running concurrent federal lookups."""
+
+    site_title: str
+    lat: float | None
+    lon: float | None
+    tract_geoid: str
+    county_fips: str
+    state_abbr: str
+    county_name: str
+
+    @property
+    def lat_or_nan(self) -> float:
+        return self.lat if self.lat is not None else math.nan
+
+    @property
+    def lon_or_nan(self) -> float:
+        return self.lon if self.lon is not None else math.nan
+
+    @property
+    def needs_geocoding(self) -> bool:
+        return bool(
+            not self.county_fips
+            and self.lat is not None
+            and self.lon is not None
+            and math.isfinite(self.lat)
+            and math.isfinite(self.lon)
+        )
+
+
+def _extract_site_lookup_context(site: Mapping[str, Any]) -> _SiteLookupContext:
     site_title = str(site.get("site_title") or site.get("site_name") or "Candidate Site").strip()
     lat = _safe_float(site.get("source_lat", site.get("lat")), math.nan)
     lon = _safe_float(site.get("source_lon", site.get("lon")), math.nan)
@@ -2269,51 +2310,185 @@ def evaluate_site_federal_intelligence(
             state_abbr = raw_state
     county_name = str(site.get("county_name") or "").strip()
 
-    if (
-        not county_fips
-        and allow_live_api
-        and lat is not None
-        and lon is not None
-        and math.isfinite(lat)
-        and math.isfinite(lon)
-    ):
-        g_fips, g_state, g_name, g_tract = resolve_county_fips_from_coords(
-            lat, lon, session=session
-        )
-        if g_fips:
-            county_fips = g_fips
-            state_abbr = g_state or state_abbr
-            county_name = g_name
-            if not tract_geoid or tract_geoid.lower() == "unverified":
-                tract_geoid = g_tract or tract_geoid
-
-    cost_index = resolve_county_cost_index(
-        county_fips,
+    return _SiteLookupContext(
+        site_title=site_title,
+        lat=lat,
+        lon=lon,
+        tract_geoid=tract_geoid,
+        county_fips=county_fips,
+        state_abbr=state_abbr,
         county_name=county_name,
-        data_dir=data_dir,
-        allow_live_api=allow_live_api,
-        session=session,
-    )
-    tariff = fetch_site_tariff(
-        lat if lat is not None else math.nan,
-        lon if lon is not None else math.nan,
-        state_abbr=state_abbr or cost_index.state_abbr,
-        data_dir=data_dir,
-        allow_live_api=allow_live_api,
-        session=session,
-    )
-    competition = fetch_competitive_landscape(
-        lat if lat is not None else math.nan,
-        lon if lon is not None else math.nan,
-        allow_live_api=allow_live_api,
-        session=session,
-    )
-    demographics = fetch_county_acs_context(
-        county_fips,
-        allow_live_api=allow_live_api,
-        session=session,
     )
 
+
+def _apply_geocoder_result(
+    ctx: _SiteLookupContext, geocoder_result: tuple[str, str, str, str]
+) -> None:
+    g_fips, g_state, g_name, g_tract = geocoder_result
+    if g_fips:
+        ctx.county_fips = g_fips
+        ctx.state_abbr = g_state or ctx.state_abbr
+        ctx.county_name = g_name
+        if not ctx.tract_geoid or ctx.tract_geoid.lower() == "unverified":
+            ctx.tract_geoid = g_tract or ctx.tract_geoid
+
+
+def _unavailable_cost_index(
+    county_fips: str,
+    state_abbr: str,
+    county_name: str,
+    error_detail: str = "",
+) -> CountyCostIndex:
+    fips = "".join(ch for ch in str(county_fips or "").strip() if ch.isdigit())
+    if len(fips) != 5:
+        fips = ""
+    st_abbr = state_abbr or (STATE_FIPS_TO_ABBR.get(fips[:2], "") if fips else "")
+    notes = (
+        f"Live BLS cost lookup failed: {error_detail[:140]}"
+        if error_detail
+        else "Run scripts/refresh_federal_benchmarks.py or enable live BLS lookup to populate county cost indices."
+    )
+    return CountyCostIndex(
+        county_fips=fips,
+        state_abbr=st_abbr,
+        county_name=county_name or ("Unknown County" if not fips else f"County {fips}"),
+        resolution_level="unverified",
+        qcew_period="",
+        electrical_avg_weekly_wage=None,
+        national_avg_weekly_wage=None,
+        electrical_wage_ratio=None,
+        dod_acf=None,
+        ppi_switchgear_latest=None,
+        ppi_switchgear_base=None,
+        ppi_switchgear_ratio=None,
+        ppi_civil_latest=None,
+        ppi_civil_base=None,
+        ppi_civil_ratio=None,
+        hardware_multiplier=None,
+        civil_multiplier=None,
+        make_ready_multiplier=None,
+        sam_dba_url=SAM_WAGE_DETERMINATIONS_URL,
+        status="UNAVAILABLE",
+        notes=notes,
+    )
+
+
+def _unavailable_tariff(error_detail: str = "") -> TariffBenchmark:
+    notes = (
+        f"Live utility tariff lookup failed: {error_detail[:140]}"
+        if error_detail
+        else "No live URDB or EIA commercial rate available; retaining app ISO commercial preset."
+    )
+    return TariffBenchmark(
+        source="Unverified",
+        utility_name="Unavailable (Configure OPENEI_API_KEY or EIA_API_KEY)",
+        rate_schedule_name="ISO Commercial Preset Fallback",
+        energy_rate_kwh=None,
+        demand_charge_kw=None,
+        fixed_monthly_charge=None,
+        vintage="",
+        uri="",
+        status="UNAVAILABLE",
+        notes=notes,
+    )
+
+
+def _unavailable_competition(
+    radius_miles: float = 25.0, error_detail: str = ""
+) -> CompetitiveLandscape:
+    notes = (
+        f"AFDC API v1 request failed: {error_detail[:140]}"
+        if error_detail
+        else "Configure NREL_API_KEY (or AFDC_API_KEY) to enable live competitive DCFC & planned pipeline analysis."
+    )
+    return CompetitiveLandscape(
+        radius_miles=radius_miles,
+        active_stations_5mi=0,
+        active_dcfc_ports_5mi=0,
+        active_stations_15mi=0,
+        active_dcfc_ports_15mi=0,
+        active_stations_25mi=0,
+        active_dcfc_ports_25mi=0,
+        planned_stations_15mi=0,
+        planned_dcfc_ports_15mi=0,
+        planned_stations_25mi=0,
+        planned_dcfc_ports_25mi=0,
+        temp_unavailable_stations_25mi=0,
+        network_hhi=None,
+        top_network_name="N/A",
+        top_network_share_pct=None,
+        open_network_port_share_pct=None,
+        nearest_active_name="None within radius",
+        nearest_active_miles=None,
+        nearest_active_network="",
+        nearest_planned_name="None within radius",
+        nearest_planned_miles=None,
+        network_breakdown={},
+        status="UNAVAILABLE",
+        vintage="",
+        notes=notes,
+    )
+
+
+def _unavailable_demographics(county_fips: str, error_detail: str = "") -> CountyDemandContext:
+    fips = "".join(ch for ch in str(county_fips or "").strip() if ch.isdigit())
+    notes = (
+        f"Live Census ACS lookup failed: {error_detail[:140]}"
+        if error_detail
+        else "County FIPS unavailable or live Census ACS lookup disabled."
+    )
+    return CountyDemandContext(
+        county_fips=fips,
+        county_name="Unavailable",
+        acs_year=None,
+        population=None,
+        median_household_income=None,
+        multi_unit_10plus_share_pct=None,
+        drove_alone_commute_share_pct=None,
+        status="UNAVAILABLE",
+        notes=notes,
+    )
+
+
+_FEDERAL_LOOKUP_ERRORS = (
+    requests.RequestException,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    IndexError,
+    AttributeError,
+    RuntimeError,
+    TimeoutError,
+    LookupError,
+    csv.Error,
+)
+
+
+def _resolve_future_with_fallback(
+    future: Future[Any],
+    fallback_fn: Callable[[str], Any],
+    *,
+    label: str,
+) -> Any:
+    try:
+        return future.result()
+    except _FEDERAL_LOOKUP_ERRORS as exc:
+        redacted = _redact_api_secret(str(exc))
+        logger.debug("Concurrent federal lookup %s failed: %s", label, redacted)
+        return fallback_fn(redacted or type(exc).__name__)
+
+
+def _assemble_rfp_site_intelligence(
+    site: Mapping[str, Any],
+    *,
+    ctx: _SiteLookupContext,
+    financials: Mapping[str, Any] | None,
+    cost_index: CountyCostIndex,
+    tariff: TariffBenchmark,
+    competition: CompetitiveLandscape,
+    demographics: CountyDemandContext,
+) -> RFPSiteIntelligence:
     adjusted_capex = (
         compute_adjusted_capex_breakdown(financials, cost_index) if financials is not None else None
     )
@@ -2395,10 +2570,10 @@ def evaluate_site_federal_intelligence(
     )
 
     return RFPSiteIntelligence(
-        site_title=site_title,
+        site_title=ctx.site_title,
         county_fips=cost_index.county_fips,
-        state_abbr=state_abbr or cost_index.state_abbr,
-        tract_geoid=tract_geoid or "Unverified",
+        state_abbr=ctx.state_abbr or cost_index.state_abbr,
+        tract_geoid=ctx.tract_geoid or "Unverified",
         cost_index=cost_index,
         tariff=tariff,
         competition=competition,
@@ -2408,3 +2583,299 @@ def evaluate_site_federal_intelligence(
         provenance=provenance,
         retrieved_at=datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     )
+
+
+def evaluate_site_federal_intelligence(
+    site: Mapping[str, Any],
+    *,
+    financials: Mapping[str, Any] | None = None,
+    data_dir: Path | str | None = None,
+    allow_live_api: bool = True,
+    session: requests.Session | None = None,
+    max_workers: int = DEFAULT_FEDERAL_SITE_WORKERS,
+) -> RFPSiteIntelligence:
+    """Assemble full county cost index, real tariff, AFDC competitive landscape, and ACS profile."""
+    ctx = _extract_site_lookup_context(site)
+
+    if not allow_live_api:
+        cost_index = resolve_county_cost_index(
+            ctx.county_fips,
+            county_name=ctx.county_name,
+            data_dir=data_dir,
+            allow_live_api=False,
+            session=session,
+        )
+        tariff = fetch_site_tariff(
+            ctx.lat_or_nan,
+            ctx.lon_or_nan,
+            state_abbr=ctx.state_abbr or cost_index.state_abbr,
+            data_dir=data_dir,
+            allow_live_api=False,
+            session=session,
+        )
+        competition = fetch_competitive_landscape(
+            ctx.lat_or_nan,
+            ctx.lon_or_nan,
+            allow_live_api=False,
+            session=session,
+        )
+        demographics = fetch_county_acs_context(
+            ctx.county_fips,
+            allow_live_api=False,
+            session=session,
+        )
+        return _assemble_rfp_site_intelligence(
+            site,
+            ctx=ctx,
+            financials=financials,
+            cost_index=cost_index,
+            tariff=tariff,
+            competition=competition,
+            demographics=demographics,
+        )
+
+    worker_limit = max(1, min(int(max_workers), DEFAULT_FEDERAL_SITE_WORKERS))
+    owned_session: requests.Session | None = None
+    active_session = session
+    if active_session is None:
+        owned_session = create_federal_http_session(pool_size=worker_limit)
+        active_session = owned_session
+
+    try:
+        # Warm local artifact cache once before spawning worker threads
+        load_local_federal_artifacts(data_dir=data_dir)
+
+        if ctx.needs_geocoding:
+            try:
+                _apply_geocoder_result(
+                    ctx,
+                    resolve_county_fips_from_coords(
+                        ctx.lat_or_nan, ctx.lon_or_nan, session=active_session
+                    ),
+                )
+            except _FEDERAL_LOOKUP_ERRORS as exc:
+                logger.debug(
+                    "Census Geocoder lookup raised unexpectedly for %s: %s",
+                    ctx.site_title,
+                    _redact_api_secret(str(exc)),
+                )
+
+        with ThreadPoolExecutor(max_workers=worker_limit) as executor:
+            cost_future = executor.submit(
+                resolve_county_cost_index,
+                ctx.county_fips,
+                county_name=ctx.county_name,
+                data_dir=data_dir,
+                allow_live_api=True,
+                session=active_session,
+            )
+            tariff_future = executor.submit(
+                fetch_site_tariff,
+                ctx.lat_or_nan,
+                ctx.lon_or_nan,
+                state_abbr=ctx.state_abbr,
+                data_dir=data_dir,
+                allow_live_api=True,
+                session=active_session,
+            )
+            comp_future = executor.submit(
+                fetch_competitive_landscape,
+                ctx.lat_or_nan,
+                ctx.lon_or_nan,
+                allow_live_api=True,
+                session=active_session,
+            )
+            demo_future = executor.submit(
+                fetch_county_acs_context,
+                ctx.county_fips,
+                allow_live_api=True,
+                session=active_session,
+            )
+
+            cost_index = _resolve_future_with_fallback(
+                cost_future,
+                lambda err: _unavailable_cost_index(
+                    ctx.county_fips, ctx.state_abbr, ctx.county_name, err
+                ),
+                label="cost_index",
+            )
+            tariff = _resolve_future_with_fallback(
+                tariff_future,
+                _unavailable_tariff,
+                label="tariff",
+            )
+            competition = _resolve_future_with_fallback(
+                comp_future,
+                lambda err: _unavailable_competition(error_detail=err),
+                label="competition",
+            )
+            demographics = _resolve_future_with_fallback(
+                demo_future,
+                lambda err: _unavailable_demographics(ctx.county_fips, err),
+                label="demographics",
+            )
+
+        return _assemble_rfp_site_intelligence(
+            site,
+            ctx=ctx,
+            financials=financials,
+            cost_index=cost_index,
+            tariff=tariff,
+            competition=competition,
+            demographics=demographics,
+        )
+    finally:
+        if owned_session is not None:
+            owned_session.close()
+
+
+def evaluate_sites_federal_intelligence(
+    sites: Sequence[Mapping[str, Any]],
+    *,
+    financials_list: Sequence[Mapping[str, Any] | None] | None = None,
+    data_dir: Path | str | None = None,
+    allow_live_api: bool = True,
+    session: requests.Session | None = None,
+    max_workers: int = DEFAULT_FEDERAL_BATCH_MAX_WORKERS,
+) -> list[RFPSiteIntelligence]:
+    """Evaluate federal benchmark intelligence for a batch of candidate sites under a bounded worker cap."""
+    if not sites:
+        return []
+
+    if financials_list is None:
+        fins: list[Mapping[str, Any] | None] = [None] * len(sites)
+    else:
+        if len(financials_list) != len(sites):
+            raise ValueError("financials_list must have the same length as sites")
+        fins = list(financials_list)
+
+    if not allow_live_api:
+        return [
+            evaluate_site_federal_intelligence(
+                site,
+                financials=fin,
+                data_dir=data_dir,
+                allow_live_api=False,
+                session=session,
+            )
+            for site, fin in zip(sites, fins, strict=True)
+        ]
+
+    worker_limit = max(1, min(int(max_workers), len(sites) * DEFAULT_FEDERAL_SITE_WORKERS))
+    owned_session: requests.Session | None = None
+    active_session = session
+    if active_session is None:
+        owned_session = create_federal_http_session(pool_size=worker_limit)
+        active_session = owned_session
+
+    try:
+        load_local_federal_artifacts(data_dir=data_dir)
+        contexts = [_extract_site_lookup_context(site) for site in sites]
+
+        with ThreadPoolExecutor(max_workers=worker_limit) as executor:
+            # Stage 1: Resolve missing county FIPS concurrently across sites
+            geo_futures: list[tuple[int, Future[tuple[str, str, str, str]]]] = [
+                (
+                    idx,
+                    executor.submit(
+                        resolve_county_fips_from_coords,
+                        ctx.lat_or_nan,
+                        ctx.lon_or_nan,
+                        session=active_session,
+                    ),
+                )
+                for idx, ctx in enumerate(contexts)
+                if ctx.needs_geocoding
+            ]
+            for idx, geo_future in geo_futures:
+                geo_result = _resolve_future_with_fallback(
+                    geo_future,
+                    lambda _err: ("", "", "", ""),
+                    label=f"geocoder[{idx}]",
+                )
+                _apply_geocoder_result(contexts[idx], geo_result)
+
+            # Stage 2: Submit all four independent lookups per site to the single bounded pool
+            site_futures: list[
+                tuple[
+                    Future[CountyCostIndex],
+                    Future[TariffBenchmark],
+                    Future[CompetitiveLandscape],
+                    Future[CountyDemandContext],
+                ]
+            ] = []
+            for ctx in contexts:
+                cost_f = executor.submit(
+                    resolve_county_cost_index,
+                    ctx.county_fips,
+                    county_name=ctx.county_name,
+                    data_dir=data_dir,
+                    allow_live_api=True,
+                    session=active_session,
+                )
+                tariff_f = executor.submit(
+                    fetch_site_tariff,
+                    ctx.lat_or_nan,
+                    ctx.lon_or_nan,
+                    state_abbr=ctx.state_abbr,
+                    data_dir=data_dir,
+                    allow_live_api=True,
+                    session=active_session,
+                )
+                comp_f = executor.submit(
+                    fetch_competitive_landscape,
+                    ctx.lat_or_nan,
+                    ctx.lon_or_nan,
+                    allow_live_api=True,
+                    session=active_session,
+                )
+                demo_f = executor.submit(
+                    fetch_county_acs_context,
+                    ctx.county_fips,
+                    allow_live_api=True,
+                    session=active_session,
+                )
+                site_futures.append((cost_f, tariff_f, comp_f, demo_f))
+
+            # Stage 3: Collect isolated results and assemble packets in input order on calling thread
+            results: list[RFPSiteIntelligence] = []
+            for idx, (site, fin, ctx, (cost_f, tariff_f, comp_f, demo_f)) in enumerate(
+                zip(sites, fins, contexts, site_futures, strict=True)
+            ):
+                cost_index = _resolve_future_with_fallback(
+                    cost_f,
+                    lambda err, c=ctx: _unavailable_cost_index(
+                        c.county_fips, c.state_abbr, c.county_name, err
+                    ),
+                    label=f"cost_index[{idx}]",
+                )
+                tariff = _resolve_future_with_fallback(
+                    tariff_f,
+                    _unavailable_tariff,
+                    label=f"tariff[{idx}]",
+                )
+                competition = _resolve_future_with_fallback(
+                    comp_f,
+                    lambda err: _unavailable_competition(error_detail=err),
+                    label=f"competition[{idx}]",
+                )
+                demographics = _resolve_future_with_fallback(
+                    demo_f,
+                    lambda err, c=ctx: _unavailable_demographics(c.county_fips, err),
+                    label=f"demographics[{idx}]",
+                )
+                results.append(
+                    _assemble_rfp_site_intelligence(
+                        site,
+                        ctx=ctx,
+                        financials=fin,
+                        cost_index=cost_index,
+                        tariff=tariff,
+                        competition=competition,
+                        demographics=demographics,
+                    )
+                )
+        return results
+    finally:
+        if owned_session is not None:
+            owned_session.close()
