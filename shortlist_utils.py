@@ -61,6 +61,16 @@ FINANCIAL_EXPORT_COLUMN_LABELS: dict[str, str] = {
     "irr_pct": "IRR (%)",
     "discounted_payback_years": "Discounted Payback (yrs)",
 }
+BENCHMARK_PROVENANCE_EXPORT_COLUMNS: tuple[str, ...] = (
+    "utility_cost_kwh",
+    "utility_rate_source",
+    "cost_index_status",
+)
+BENCHMARK_PROVENANCE_COLUMN_LABELS: dict[str, str] = {
+    "utility_cost_kwh": "Utility Rate ($/kWh)",
+    "utility_rate_source": "Utility Rate Source",
+    "cost_index_status": "Cost Index Status",
+}
 CATCHMENT_EXPORT_COLUMNS: tuple[str, ...] = (
     "nearest_charger_network",
     "nearest_charger_ports",
@@ -88,6 +98,7 @@ EXPORT_COLUMN_LABELS = {
     **_impl.NATIONAL_EXPORT_COLUMN_LABELS,
     **CATCHMENT_EXPORT_COLUMN_LABELS,
     **FINANCIAL_EXPORT_COLUMN_LABELS,
+    **BENCHMARK_PROVENANCE_COLUMN_LABELS,
 }
 min_max_normalize = _impl.min_max_normalize
 _sanitize_json_value = _impl._sanitize_json_value
@@ -192,54 +203,87 @@ def enrich_dataframe_with_financials(
     civ_arr = np.full(n, civil_cost, dtype=np.float64)
     mr_arr = mr_base * mr_mult
 
-    if (
+    county_map: dict[str, dict[str, Any]] = {}
+    state_rates: dict[str, dict[str, Any]] = {}
+    meta: dict[str, Any] = {}
+    needs_county_cost = bool(
         cfg.apply_county_cost_index
         and _federal_benchmarks is not None
         and "tract_geoid" in df.columns
-    ):
-        county_map, _, meta = _federal_benchmarks.load_local_federal_artifacts()
-        if county_map:
-            ppi_meta = meta.get("bls_ppi", {}) if isinstance(meta, dict) else {}
-            sw_r = float(
-                (ppi_meta.get(_federal_benchmarks.BLS_PPI_SWITCHGEAR_SERIES) or {}).get("ratio")
-                or 1.0
-            )
-            civ_r = float(
-                (ppi_meta.get(_federal_benchmarks.BLS_PPI_CONSTRUCTION_INPUTS_SERIES) or {}).get(
-                    "ratio"
-                )
-                or 1.0
-            )
-            fips_series = (
-                df["tract_geoid"].fillna("").astype(str).str.replace(r"\D+", "", regex=True).str[:5]
-            )
-            wage_lookup: dict[str, float] = {}
-            area_lookup: dict[str, float] = {}
-            for fips_k, rec in county_map.items():
-                try:
-                    wr = float(rec.get("electrical_wage_ratio") or 1.0)
-                    if not math.isfinite(wr) or wr <= 0:
-                        wr = 1.0
-                except (TypeError, ValueError):
-                    wr = 1.0
-                wage_lookup[fips_k] = wr
-                try:
-                    acf = float(rec["dod_acf"]) if rec.get("dod_acf") not in (None, "") else wr
-                    if not math.isfinite(acf) or acf <= 0:
-                        acf = wr
-                except (TypeError, ValueError):
-                    acf = wr
-                area_lookup[fips_k] = acf
+    )
+    needs_state_rates = bool(
+        cfg.utility_cost_kwh is None
+        and _federal_benchmarks is not None
+        and ("state_abbr" in df.columns or "tract_geoid" in df.columns)
+    )
+    if needs_county_cost or needs_state_rates:
+        county_map, state_rates, meta = _federal_benchmarks.load_local_federal_artifacts()
 
-            matched_mask = fips_series.isin(wage_lookup).to_numpy(dtype=bool)
-            if matched_mask.any():
-                wage_vec = fips_series.map(wage_lookup).fillna(1.0).to_numpy(dtype=np.float64)
-                area_vec = fips_series.map(area_lookup).fillna(1.0).to_numpy(dtype=np.float64)
-                hw_arr = np.where(matched_mask, hw_arr * sw_r, hw_arr)
-                civ_arr = np.where(matched_mask, civ_arr * area_vec * civ_r, civ_arr)
-                mr_arr = np.where(
-                    matched_mask, mr_arr * ((0.55 * wage_vec) + (0.45 * sw_r)), mr_arr
-                )
+    cost_index_status = np.full(n, "UNAVAILABLE", dtype=object)
+
+    if needs_county_cost and county_map:
+        ppi_meta = meta.get("bls_ppi", {}) if isinstance(meta, dict) else {}
+
+        def _parse_positive_ratio(raw_val: Any) -> float | None:
+            try:
+                parsed = float(raw_val)
+                return parsed if math.isfinite(parsed) and parsed > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        sw_ratio = _parse_positive_ratio(
+            (ppi_meta.get(_federal_benchmarks.BLS_PPI_SWITCHGEAR_SERIES) or {}).get("ratio")
+        )
+        civ_ratio = _parse_positive_ratio(
+            (ppi_meta.get(_federal_benchmarks.BLS_PPI_CONSTRUCTION_INPUTS_SERIES) or {}).get(
+                "ratio"
+            )
+        )
+        ppi_complete = sw_ratio is not None and civ_ratio is not None
+        sw_r = sw_ratio if sw_ratio is not None else 1.0
+        civ_r = civ_ratio if civ_ratio is not None else 1.0
+
+        direct_levels = getattr(
+            _federal_benchmarks,
+            "_DIRECT_COUNTY_QCEW_LEVELS",
+            frozenset({"county_23821", "county_238212"}),
+        )
+        fips_series = (
+            df["tract_geoid"].fillna("").astype(str).str.replace(r"\D+", "", regex=True).str[:5]
+        )
+        wage_lookup: dict[str, float] = {}
+        area_lookup: dict[str, float] = {}
+        status_lookup: dict[str, str] = {}
+        for fips_k, rec in county_map.items():
+            wr_parsed = _parse_positive_ratio(rec.get("electrical_wage_ratio"))
+            wr = wr_parsed if wr_parsed is not None else 1.0
+            wage_lookup[fips_k] = wr
+
+            acf_parsed = (
+                _parse_positive_ratio(rec.get("dod_acf"))
+                if rec.get("dod_acf") not in (None, "")
+                else None
+            )
+            acf = acf_parsed if acf_parsed is not None else wr
+            area_lookup[fips_k] = acf
+
+            res_level = str(rec.get("resolution_level") or "")
+            is_verified = bool(
+                res_level in direct_levels
+                and wr_parsed is not None
+                and acf_parsed is not None
+                and ppi_complete
+            )
+            status_lookup[fips_k] = "VERIFIED" if is_verified else "FALLBACK"
+
+        matched_mask = fips_series.isin(wage_lookup).to_numpy(dtype=bool)
+        if matched_mask.any():
+            wage_vec = fips_series.map(wage_lookup).fillna(1.0).to_numpy(dtype=np.float64)
+            area_vec = fips_series.map(area_lookup).fillna(1.0).to_numpy(dtype=np.float64)
+            hw_arr = np.where(matched_mask, hw_arr * sw_r, hw_arr)
+            civ_arr = np.where(matched_mask, civ_arr * area_vec * civ_r, civ_arr)
+            mr_arr = np.where(matched_mask, mr_arr * ((0.55 * wage_vec) + (0.45 * sw_r)), mr_arr)
+            cost_index_status = fips_series.map(status_lookup).fillna("UNAVAILABLE").to_numpy()
 
     gross_capex = np.round(hw_arr + mr_arr + civ_arr, 2)
 
@@ -283,14 +327,59 @@ def enrich_dataframe_with_financials(
 
     if cfg.utility_cost_kwh is not None:
         utility_rate = np.full(n, max(0.0, float(cfg.utility_cost_kwh)), dtype=np.float64)
-    elif iso_series is not None:
-        utility_rate = (
-            iso_series.map(ISO_COMMERCIAL_RATE_PRESETS)
-            .fillna(DEFAULT_NATIONAL_UTILITY_RATE_KWH)
-            .to_numpy(dtype=np.float64)
-        )
+        utility_rate_source = np.full(n, "User Override", dtype=object)
     else:
-        utility_rate = np.full(n, DEFAULT_NATIONAL_UTILITY_RATE_KWH, dtype=np.float64)
+        if iso_series is not None:
+            iso_mapped = iso_series.map(ISO_COMMERCIAL_RATE_PRESETS)
+            utility_rate = iso_mapped.fillna(DEFAULT_NATIONAL_UTILITY_RATE_KWH).to_numpy(
+                dtype=np.float64
+            )
+            utility_rate_source = np.where(
+                iso_mapped.notna().to_numpy(dtype=bool),
+                "ISO Commercial Preset",
+                "National Default",
+            ).astype(object)
+        else:
+            utility_rate = np.full(n, DEFAULT_NATIONAL_UTILITY_RATE_KWH, dtype=np.float64)
+            utility_rate_source = np.full(n, "National Default", dtype=object)
+
+        if needs_state_rates and state_rates and _federal_benchmarks is not None:
+            if "state_abbr" in df.columns:
+                state_series = df["state_abbr"].fillna("").astype(str).str.strip().str.upper()
+            else:
+                state_series = pd.Series("", index=df.index, dtype="object")
+            if "tract_geoid" in df.columns:
+                fips_state = (
+                    df["tract_geoid"]
+                    .fillna("")
+                    .astype(str)
+                    .str.replace(r"\D+", "", regex=True)
+                    .str[:2]
+                    .map(_federal_benchmarks.STATE_FIPS_TO_ABBR)
+                    .fillna("")
+                )
+                state_series = state_series.where(state_series != "", fips_state)
+
+            eia_rate_lookup: dict[str, float] = {}
+            for st_key, rec in state_rates.items():
+                if not isinstance(rec, Mapping):
+                    continue
+                try:
+                    p_usd = float(rec.get("price_usd_kwh"))
+                    if math.isfinite(p_usd) and p_usd > 0:
+                        eia_rate_lookup[str(st_key).strip().upper()] = round(p_usd, 4)
+                except (TypeError, ValueError):
+                    continue
+
+            if eia_rate_lookup:
+                eia_mapped = state_series.map(eia_rate_lookup)
+                eia_mask = eia_mapped.notna().to_numpy(dtype=bool)
+                if eia_mask.any():
+                    eia_vals = eia_mapped.fillna(0.0).to_numpy(dtype=np.float64)
+                    utility_rate = np.where(eia_mask, eia_vals, utility_rate)
+                    utility_rate_source = np.where(
+                        eia_mask, "EIA API v2 Retail Sales", utility_rate_source
+                    )
 
     if cfg.retail_price_kwh is not None:
         retail_price = np.full(n, max(0.0, float(cfg.retail_price_kwh)), dtype=np.float64)
@@ -379,6 +468,9 @@ def enrich_dataframe_with_financials(
     enriched["npv"] = npv_arr
     enriched["irr_pct"] = irr_arr
     enriched["discounted_payback_years"] = disc_payback_arr
+    enriched["utility_cost_kwh"] = np.round(utility_rate, 4)
+    enriched["utility_rate_source"] = utility_rate_source
+    enriched["cost_index_status"] = cost_index_status
     return enriched
 
 
@@ -410,6 +502,9 @@ def export_shortlist_csv(
     for fin_col in FINANCIAL_EXPORT_COLUMNS:
         if fin_col not in cols:
             cols.append(fin_col)
+    for prov_col in BENCHMARK_PROVENANCE_EXPORT_COLUMNS:
+        if prov_col not in cols:
+            cols.append(prov_col)
 
     export_df = prepare_export_dataframe(enriched_df, display_columns=cols)
     if export_df.empty:
@@ -436,6 +531,9 @@ def export_shortlist_geojson(
     for fin_col in FINANCIAL_EXPORT_COLUMNS:
         if fin_col not in cols:
             cols.append(fin_col)
+    for prov_col in BENCHMARK_PROVENANCE_EXPORT_COLUMNS:
+        if prov_col not in cols:
+            cols.append(prov_col)
     return _impl.export_shortlist_geojson(enriched_df, display_columns=cols)
 
 

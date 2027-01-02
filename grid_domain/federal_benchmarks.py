@@ -724,6 +724,16 @@ def resolve_county_cost_index(
         wage_ratio = _safe_float(rec.get("electrical_wage_ratio"), None)
         dod_acf = _safe_float(rec.get("dod_acf"), None)
 
+        missing_components: list[str] = []
+        if sw_ratio is None:
+            missing_components.append(f"BLS PPI {BLS_PPI_SWITCHGEAR_SERIES} (defaulted to 1.0)")
+        if civ_ratio is None:
+            missing_components.append(
+                f"BLS PPI {BLS_PPI_CONSTRUCTION_INPUTS_SERIES} (defaulted to 1.0)"
+            )
+        if dod_acf is None:
+            missing_components.append("DoD Area Cost Factor (using QCEW electrical wage ratio)")
+
         eff_sw_ratio = sw_ratio if sw_ratio is not None else 1.0
         eff_civ_ratio = civ_ratio if civ_ratio is not None else 1.0
         eff_labor = wage_ratio if wage_ratio is not None else 1.0
@@ -738,7 +748,14 @@ def resolve_county_cost_index(
         mr_mult = (
             round((0.55 * eff_labor) + (0.45 * eff_sw_ratio), 4) if wage_ratio is not None else None
         )
-        status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
+        status = (
+            "VERIFIED"
+            if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not missing_components)
+            else "FALLBACK"
+        )
+        notes = f"Loaded from federal county benchmark artifact ({res_level}, {qcew_period})."
+        if missing_components:
+            notes += f" Fallback components: {'; '.join(missing_components)}."
         return CountyCostIndex(
             county_fips=fips,
             state_abbr=state_abbr or str(rec.get("state_abbr") or ""),
@@ -760,7 +777,7 @@ def resolve_county_cost_index(
             make_ready_multiplier=mr_mult,
             sam_dba_url=SAM_WAGE_DETERMINATIONS_URL,
             status=status,
-            notes=f"Loaded from federal county benchmark artifact ({res_level}, {qcew_period}).",
+            notes=notes,
         )
 
     # Live on-demand fallback when county_cost_indices.csv.gz hasn't been generated yet
@@ -800,6 +817,15 @@ def resolve_county_cost_index(
             if (county_wage is not None and nat_wage is not None and nat_wage > 0)
             else None
         )
+        missing_components: list[str] = []
+        if sw_ratio is None:
+            missing_components.append(f"BLS PPI {BLS_PPI_SWITCHGEAR_SERIES} (defaulted to 1.0)")
+        if civ_ratio is None:
+            missing_components.append(
+                f"BLS PPI {BLS_PPI_CONSTRUCTION_INPUTS_SERIES} (defaulted to 1.0)"
+            )
+        missing_components.append("DoD Area Cost Factor (using QCEW electrical wage ratio)")
+
         eff_sw = sw_ratio if sw_ratio is not None else 1.0
         eff_civ = civ_ratio if civ_ratio is not None else 1.0
 
@@ -810,7 +836,14 @@ def resolve_county_cost_index(
             mr_mult = (
                 round((0.55 * eff_labor) + (0.45 * eff_sw), 4) if wage_ratio is not None else None
             )
-            status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
+            status = (
+                "VERIFIED"
+                if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not missing_components)
+                else "FALLBACK"
+            )
+            notes = f"Live BLS QCEW ({res_level}, {q_period}) + BLS PPI lookup."
+            if missing_components:
+                notes += f" Fallback components: {'; '.join(missing_components)}."
             return CountyCostIndex(
                 county_fips=fips,
                 state_abbr=state_abbr,
@@ -832,7 +865,7 @@ def resolve_county_cost_index(
                 make_ready_multiplier=mr_mult,
                 sam_dba_url=SAM_WAGE_DETERMINATIONS_URL,
                 status=status,
-                notes=f"Live BLS QCEW ({res_level}, {q_period}) + BLS PPI lookup.",
+                notes=notes,
             )
 
     return CountyCostIndex(

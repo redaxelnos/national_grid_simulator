@@ -1711,7 +1711,11 @@ def render_site_brief_html(
     fin = (
         dict(financials)
         if financials is not None
-        else compute_site_financial_summary(site, assumptions=assumptions)
+        else compute_site_financial_summary(
+            site,
+            assumptions=assumptions,
+            federal_intel=rfp_intel,
+        )
     )
 
     site_title = _clean_text(site.get("site_title") or site.get("site_name"), "Candidate Site")
@@ -2082,7 +2086,15 @@ def render_comparison_brief_html(
     if financials_list is not None and len(financials_list) == len(sites):
         resolved_fin = [dict(item) for item in financials_list]
     else:
-        resolved_fin = [compute_site_financial_summary(site, assumptions=cfg) for site in sites]
+        resolved_fin = []
+        for site in sites:
+            site_key = site_key_fn(site) if callable(site_key_fn) else str(site.get("site_key", ""))
+            site_intel = (
+                rfp_intel_by_key.get(site_key) if isinstance(rfp_intel_by_key, Mapping) else None
+            )
+            resolved_fin.append(
+                compute_site_financial_summary(site, assumptions=cfg, federal_intel=site_intel)
+            )
 
     best_net_capex_val: float | None = None
     best_noi_val: float | None = None
