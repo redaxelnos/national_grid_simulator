@@ -12,21 +12,34 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import psycopg2
 import pytest
+import requests
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import national_grid_simulator as ngs
 import simulator.sidebar as sb
 from custom_sites import (
+    ADDRESS_FORMAT_FULL_ADDRESS,
+    ADDRESS_FORMAT_MULTI_COLUMN,
     AUTO_GENERATE_SITE_NAME,
+    CENSUS_BATCH_BENCHMARK,
+    CENSUS_BATCH_GEOCODER_URL,
     CONUS_BOUNDS,
+    LOCATION_INPUT_ADDRESSES,
+    LOCATION_INPUT_COORDINATES,
     MAX_CUSTOM_UPLOAD_BYTES,
     MAX_CUSTOM_UPLOAD_SITES,
+    MAX_NOMINATIM_FALLBACK_ROWS,
+    NOMINATIM_FALLBACK_DELAY_SECONDS,
     SAMPLE_CUSTOM_SITES_CSV,
+    _split_full_address,
     build_buffered_bounding_polygon,
+    build_geocoded_parsed_upload,
     compute_upload_fingerprint,
     detect_column_mapping,
+    export_geocoded_sites_csv,
     export_validation_issues_csv,
+    geocode_address_batch,
     parse_uploaded_file,
     serialize_custom_points_payload,
     validate_custom_sites,
@@ -1164,3 +1177,450 @@ def test_sidebar_upload_caches_clear_on_removal_mode_switch_and_error() -> None:
     assert st_bad.errors
     assert sb.CUSTOM_UPLOAD_PARSE_CACHE_KEY not in session_state
     assert sb.CUSTOM_UPLOAD_VALIDATION_CACHE_KEY not in session_state
+    assert sb.CUSTOM_UPLOAD_GEOCODE_CACHE_KEY not in session_state
+
+
+# ---------------------------------------------------------
+# 7. Address Header Detection, Census Batch Geocoding & Nominatim Fallback
+# ---------------------------------------------------------
+def test_detect_column_mapping_recognizes_multi_column_and_single_line_addresses() -> None:
+    multi = detect_column_mapping(["site_name", "address", "city", "state", "zip"])
+    assert multi["site_name"] == "site_name"
+    assert multi["street"] == "address"
+    assert multi["city"] == "city"
+    assert multi["state"] == "state"
+    assert multi["zip"] == "zip"
+    assert multi["input_mode"] == LOCATION_INPUT_ADDRESSES
+    assert multi["address_format"] == ADDRESS_FORMAT_MULTI_COLUMN
+
+    retail = detect_column_mapping(["store_name", "street_addr", "city", "state", "zip_code"])
+    assert retail["site_name"] == "store_name"
+    assert retail["street"] == "street_addr"
+    assert retail["zip"] == "zip_code"
+    assert retail["input_mode"] == LOCATION_INPUT_ADDRESSES
+
+    single = detect_column_mapping(["site_name", "full_address"])
+    assert single["site_name"] == "site_name"
+    assert single["full_address"] == "full_address"
+    assert single["input_mode"] == LOCATION_INPUT_ADDRESSES
+    assert single["address_format"] == ADDRESS_FORMAT_FULL_ADDRESS
+
+    # When explicit lat/lon columns are also present, default to Coordinates mode
+    mixed = detect_column_mapping(["site_name", "lat", "lon", "address", "city", "state", "zip"])
+    assert mixed["input_mode"] == LOCATION_INPUT_COORDINATES
+    assert mixed["lat"] == "lat"
+    assert mixed["lon"] == "lon"
+
+    # Coordinate-only CSV with include_address=True stays in Coordinates mode
+    coords_only = detect_column_mapping(["site_name", "lat", "lon"], include_address=True)
+    assert coords_only["input_mode"] == LOCATION_INPUT_COORDINATES
+
+
+def test_split_full_address_parses_single_line_us_addresses() -> None:
+    assert _split_full_address("100 E Broad St, Columbus, OH 43215") == (
+        "100 E Broad St",
+        "Columbus",
+        "OH",
+        "43215",
+    )
+    assert _split_full_address("100 E Broad St, Columbus, OH, 43215, USA") == (
+        "100 E Broad St",
+        "Columbus",
+        "OH",
+        "43215",
+    )
+    assert _split_full_address("100 E Broad St, 43215") == (
+        "100 E Broad St",
+        "",
+        "",
+        "43215",
+    )
+    assert _split_full_address("") == ("", "", "", "")
+
+
+def test_geocode_address_batch_chunks_requests_and_validates_conus_bounds() -> None:
+    csv_text = "\n".join(
+        [
+            "site_name,address,city,state,zip",
+            "Columbus Store,100 E Broad St,Columbus,OH,43215",  # row 2: Match (CONUS)
+            "Honolulu Store,1000 Bishop St,Honolulu,HI,96813",  # row 3: Match (outside CONUS)
+            "New Parcel,4100 Creek Rd,Dayton,OH,45402",  # row 4: No_Match
+            "Ambiguous Site,892 Maumee Ave,Toledo,OH,43609",  # row 5: Tie
+            "Blank Addr,,Akron,OH,44308",  # row 6: Blank street
+        ]
+    )
+    parsed = parse_uploaded_file(csv_text.encode("utf-8"), "retail.csv")
+    posted_chunks: list[dict[str, object]] = []
+    progress_updates: list[tuple[int, int, str]] = []
+
+    def fake_post(url: str, *, data=None, files=None, headers=None, timeout=None):
+        assert url == CENSUS_BATCH_GEOCODER_URL
+        assert data == {"benchmark": CENSUS_BATCH_BENCHMARK}
+        _fname, payload_bytes, _mime = files["addressFile"]
+        lines = payload_bytes.decode("utf-8").strip().splitlines()
+        posted_chunks.append({"count": len(lines), "lines": lines})
+
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if len(posted_chunks) == 1:
+            resp.text = (
+                '"2","100 E Broad St, Columbus, OH, 43215","Match","Exact",'
+                '"100 E BROAD ST, COLUMBUS, OH, 43215","-82.9988,39.9612","123","L"\n'
+                '"3","1000 Bishop St, Honolulu, HI, 96813","Match","Exact",'
+                '"1000 BISHOP ST, HONOLULU, HI, 96813","-157.8583,21.3069","456","R"\n'
+            )
+        else:
+            resp.text = (
+                '"4","4100 Creek Rd, Dayton, OH, 45402","No_Match"\n'
+                '"5","892 Maumee Ave, Toledo, OH, 43609","Tie"\n'
+            )
+        return resp
+
+    geo = geocode_address_batch(
+        parsed,
+        street_col="address",
+        city_col="city",
+        state_col="state",
+        zip_col="zip",
+        chunk_size=2,
+        http_post=fake_post,
+        progress_callback=lambda c, t, m: progress_updates.append((c, t, m)),
+    )
+
+    # Blank row 6 is excluded before sending; 4 non-blank rows split into 2 chunks of 2
+    assert len(posted_chunks) == 2
+    assert [c["count"] for c in posted_chunks] == [2, 2]
+    assert geo.matched_count == 2
+    assert geo.census_matched_count == 2
+    assert geo.nominatim_matched_count == 0
+    assert geo.unmatched_count == 3
+    assert geo.chunk_errors == []
+    assert len(progress_updates) >= 3
+
+    geocoded_parsed = build_geocoded_parsed_upload(parsed, geo, name_col="site_name")
+    val = validate_custom_sites(
+        geocoded_parsed,
+        name_col="site_name",
+        lat_col="_geocoded_lat",
+        lon_col="_geocoded_lon",
+        address_col="_submitted_address",
+    )
+    assert val.valid_count == 1
+    assert val.skipped_count == 4
+    assert list(val.valid_df["site_name"]) == ["Columbus Store"]
+    assert "address" in val.issues_df.columns
+
+    issues_by_row = {int(r["row_number"]): r for r in val.issues_df.to_dict(orient="records")}
+    assert set(issues_by_row.keys()) == {3, 4, 5, 6}
+    assert "continental U.S." in issues_by_row[3]["reason"]
+    assert "1000 Bishop St" in issues_by_row[3]["address"]
+    assert "No_Match" in issues_by_row[4]["reason"]
+    assert "4100 Creek Rd" in issues_by_row[4]["address"]
+    assert "tie" in issues_by_row[5]["reason"].lower()
+    assert "Missing street address" in issues_by_row[6]["reason"]
+
+
+def test_geocode_address_batch_preserves_matched_chunks_on_chunk_timeout() -> None:
+    csv_text = "\n".join(
+        [
+            "site_name,address,city,state,zip",
+            "Site A,100 E Broad St,Columbus,OH,43215",
+            "Site B,200 N High St,Columbus,OH,43215",
+            "Site C,300 S Main St,Akron,OH,44308",
+            "Site D,400 W Market St,Akron,OH,44308",
+        ]
+    )
+    parsed = parse_uploaded_file(csv_text.encode("utf-8"), "partial.csv")
+    calls = {"n": 0}
+
+    def flaky_post(url: str, *, data=None, files=None, headers=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.text = (
+                '"2","100 E Broad St, Columbus, OH, 43215","Match","Exact",'
+                '"100 E BROAD ST, COLUMBUS, OH, 43215","-82.9988,39.9612","1","L"\n'
+                '"3","200 N High St, Columbus, OH, 43215","Match","Exact",'
+                '"200 N HIGH ST, COLUMBUS, OH, 43215","-83.0010,39.9650","2","R"\n'
+            )
+            return resp
+        raise requests.Timeout("Census API timed out")
+
+    geo = geocode_address_batch(
+        parsed,
+        street_col="address",
+        city_col="city",
+        state_col="state",
+        zip_col="zip",
+        chunk_size=2,
+        http_post=flaky_post,
+    )
+
+    assert geo.matched_count == 2
+    assert geo.unmatched_count == 2
+    assert len(geo.chunk_errors) == 1
+    assert "chunk 2/2" in geo.chunk_errors[0]
+    assert "Previously matched chunks were preserved" in geo.chunk_errors[0]
+
+
+def test_geocode_address_batch_nominatim_fallback_caps_at_25_and_rate_limits() -> None:
+    rows = ["site_name,full_address"] + [
+        f"Rural Site {i},{100 + i} County Rd,Dayton,OH 45402" for i in range(30)
+    ]
+    parsed = parse_uploaded_file("\n".join(rows).encode("utf-8"), "rural.csv")
+
+    def census_no_match(url: str, *, data=None, files=None, headers=None, timeout=None):
+        _fname, payload_bytes, _mime = files["addressFile"]
+        out_lines = []
+        for line in payload_bytes.decode("utf-8").strip().splitlines():
+            rec_id = line.split(",")[0]
+            out_lines.append(f'"{rec_id}","addr","No_Match"')
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.text = "\n".join(out_lines) + "\n"
+        return resp
+
+    nominatim_calls: list[str] = []
+    sleeps: list[float] = []
+
+    def fake_nominatim(query: str) -> dict[str, object] | None:
+        nominatim_calls.append(query)
+        if len(nominatim_calls) <= 10:
+            return {"lat": 39.7589, "lon": -84.1916, "label": f"Matched: {query}", "zoom": 14}
+        return None
+
+    geo = geocode_address_batch(
+        parsed,
+        address_format=ADDRESS_FORMAT_FULL_ADDRESS,
+        full_address_col="full_address",
+        use_nominatim_fallback=True,
+        nominatim_geocoder=fake_nominatim,
+        http_post=census_no_match,
+        sleep_fn=sleeps.append,
+    )
+
+    assert len(nominatim_calls) == MAX_NOMINATIM_FALLBACK_ROWS
+    assert len(sleeps) == MAX_NOMINATIM_FALLBACK_ROWS - 1
+    assert all(s == NOMINATIM_FALLBACK_DELAY_SECONDS for s in sleeps)
+    assert geo.census_matched_count == 0
+    assert geo.nominatim_matched_count == 10
+    assert geo.matched_count == 10
+    assert geo.unmatched_count == 20
+    assert any("capped at 25 rows" in w and "5 additional" in w for w in geo.warnings)
+
+
+def test_export_geocoded_sites_and_issues_csv_include_address_and_sanitize() -> None:
+    csv_text = "\n".join(
+        [
+            "site_name,address,city,state,zip",
+            "=EV Hub,100 E Broad St,Columbus,OH,43215",
+            "Bad Site,+4100 Creek Rd,Dayton,OH,45402",
+        ]
+    )
+    parsed = parse_uploaded_file(csv_text.encode("utf-8"), "export_test.csv")
+
+    def fake_post(url: str, *, data=None, files=None, headers=None, timeout=None):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.text = (
+            '"2","100 E Broad St, Columbus, OH, 43215","Match","Exact",'
+            '"100 E BROAD ST, COLUMBUS, OH, 43215","-82.9988,39.9612","1","L"\n'
+            '"3","+4100 Creek Rd, Dayton, OH, 45402","No_Match"\n'
+        )
+        return resp
+
+    geo = geocode_address_batch(
+        parsed,
+        street_col="address",
+        city_col="city",
+        state_col="state",
+        zip_col="zip",
+        http_post=fake_post,
+    )
+    geocoded_parsed = build_geocoded_parsed_upload(parsed, geo, name_col="site_name")
+    val = validate_custom_sites(
+        geocoded_parsed,
+        name_col="site_name",
+        lat_col="_geocoded_lat",
+        lon_col="_geocoded_lon",
+        address_col="_submitted_address",
+    )
+
+    issues_csv = export_validation_issues_csv(val.issues_df).decode("utf-8")
+    issue_rows = list(csv.DictReader(io.StringIO(issues_csv)))
+    assert len(issue_rows) == 1
+    assert issue_rows[0]["Submitted Address"].startswith("'+4100 Creek Rd")
+    assert "No_Match" in issue_rows[0]["Validation Issue"]
+
+    geocoded_csv_bytes = export_geocoded_sites_csv(val.valid_df, geo)
+    geo_rows = list(csv.DictReader(io.StringIO(geocoded_csv_bytes.decode("utf-8"))))
+    assert len(geo_rows) == 1
+    assert geo_rows[0]["site_name"] == "'=EV Hub"
+    assert geo_rows[0]["lat"] == "39.9612"
+    assert geo_rows[0]["lon"] == "-82.9988"
+    assert geo_rows[0]["geocode_source"] == "Census"
+
+    # Re-uploading the exported geocoded CSV auto-detects Coordinates mode
+    re_parsed = parse_uploaded_file(geocoded_csv_bytes, "export_test_geocoded.csv")
+    re_mapping = detect_column_mapping(list(re_parsed.df.columns), include_address=True)
+    assert re_mapping["input_mode"] == LOCATION_INPUT_COORDINATES
+    assert re_mapping["lat"] == "lat"
+    assert re_mapping["lon"] == "lon"
+
+
+class _FakeAddressSidebarStreamlit(_FakeSidebarStreamlit):
+    """Extended Streamlit stub supporting buttons, progress bars, radio, and checkbox overrides."""
+
+    def __init__(
+        self,
+        *,
+        clicked_buttons: set[str] | None = None,
+        checkbox_overrides: dict[str, bool] | None = None,
+        radio_overrides: dict[str, object] | None = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.clicked_buttons = set() if clicked_buttons is None else set(clicked_buttons)
+        self.checkbox_overrides = {} if checkbox_overrides is None else checkbox_overrides
+        self.radio_overrides = {} if radio_overrides is None else radio_overrides
+        self.infos: list[str] = []
+        self.successes: list[str] = []
+        self.warnings: list[str] = []
+        self.progress_calls: list[tuple[int, str]] = []
+        self.radio_defaults: dict[str, object] = {}
+
+    def info(self, message: str, *args: object, **kwargs: object) -> None:
+        self.infos.append(str(message))
+
+    def success(self, message: str, *args: object, **kwargs: object) -> None:
+        self.successes.append(str(message))
+
+    def warning(self, message: str, *args: object, **kwargs: object) -> None:
+        self.warnings.append(str(message))
+
+    def segmented_control(
+        self, label: str, options: list[object], default: object = None, **kwargs: object
+    ) -> object:
+        self.radio_defaults[label] = default if default in options else options[0]
+        if label in self.radio_overrides:
+            return self.radio_overrides[label]
+        return self.radio_defaults[label]
+
+    def radio(self, label: str, options: list[object], index: int = 0, **kwargs: object) -> object:
+        self.radio_defaults[label] = options[index]
+        if label == "Selection Mode":
+            return self.input_mode
+        if label in self.radio_overrides:
+            return self.radio_overrides[label]
+        return options[index]
+
+    def checkbox(self, label: str, value: bool = False, **kwargs: object) -> bool:
+        if label in self.checkbox_overrides:
+            return self.checkbox_overrides[label]
+        return value
+
+    def button(self, label: str, *args: object, **kwargs: object) -> bool:
+        return label in self.clicked_buttons
+
+    def progress(self, value: int, text: str = "") -> _FakeAddressSidebarStreamlit:
+        self.progress_calls.append((value, text))
+        return self
+
+    def empty(self) -> None:
+        return None
+
+
+def test_sidebar_address_upload_auto_selects_mode_geocodes_caches_and_exports() -> None:
+    addr_csv = (
+        b"site_name,address,city,state,zip\n"
+        b"Columbus Retail,100 E Broad St,Columbus,OH,43215\n"
+        b"Dayton Parcel B,4100 Creek Rd,Dayton,OH,45402\n"
+    )
+    upload = _StubUploadedFile(addr_csv, name="ohio_retail.csv", file_id="addr-1")
+    session_state: dict[str, object] = {}
+
+    def fake_census_post(url: str, *, data=None, files=None, headers=None, timeout=None):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.text = (
+            '"2","100 E Broad St, Columbus, OH, 43215","Match","Exact",'
+            '"100 E BROAD ST, COLUMBUS, OH, 43215","-82.9988,39.9612","1","L"\n'
+            '"3","4100 Creek Rd, Dayton, OH, 45402","No_Match"\n'
+        )
+        return resp
+
+    with patch("custom_sites.requests.post", side_effect=fake_census_post) as mock_post:
+        # 1. Initial upload auto-selects Street Addresses and does not call Census until button click
+        st1 = _FakeAddressSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state1 = sb.render_sidebar(st_mod=st1)
+        assert st1.radio_defaults["Location Input"] == LOCATION_INPUT_ADDRESSES
+        assert state1.custom_points_json is None
+        assert state1.custom_validation_result is None
+        assert mock_post.call_count == 0
+        assert any("Geocode Sites" in msg for msg in st1.infos)
+
+        # 2. Clicking Geocode Sites runs batch geocoding, updates progress, and caches result
+        st2 = _FakeAddressSidebarStreamlit(
+            uploaded_file=upload,
+            session_state=session_state,
+            clicked_buttons={"Geocode Sites"},
+        )
+        state2 = sb.render_sidebar(st_mod=st2)
+        assert mock_post.call_count == 1
+        assert len(st2.progress_calls) >= 2
+        assert sb.CUSTOM_UPLOAD_GEOCODE_CACHE_KEY in session_state
+        assert state2.custom_validation_result is not None
+        assert state2.custom_validation_result.valid_count == 1
+        assert state2.custom_validation_result.skipped_count == 1
+        assert state2.active_polygon is not None
+        assert state2.custom_points_json is not None
+        assert "Columbus Retail" in state2.custom_points_json
+        assert any("1 valid sites ready" in msg for msg in st2.successes)
+
+        # Download Geocoded Sites (CSV) and Download Validation Report (CSV) both present
+        geo_dl_keys = [k for k in st2.download_buttons if k.startswith("download_geocoded_sites_")]
+        issue_dl_keys = [k for k in st2.download_buttons if k.startswith("download_custom_issues_")]
+        assert len(geo_dl_keys) == 1
+        assert len(issue_dl_keys) == 1
+        geo_bytes = st2.download_buttons[geo_dl_keys[0]]["data"]()
+        issue_bytes = st2.download_buttons[issue_dl_keys[0]]["data"]()
+        assert b"Columbus Retail" in geo_bytes and b"39.9612" in geo_bytes
+        assert b"4100 Creek Rd" in issue_bytes and b"Submitted Address" in issue_bytes
+
+        # 3. Subsequent rerun hits geocode cache without calling Census API again
+        st3 = _FakeAddressSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state3 = sb.render_sidebar(st_mod=st3)
+        assert mock_post.call_count == 1
+        assert state3.custom_points_json == state2.custom_points_json
+
+        # 4. Clearing upload removes geocode cache
+        st4 = _FakeAddressSidebarStreamlit(uploaded_file=None, session_state=session_state)
+        sb.render_sidebar(st_mod=st4)
+        assert sb.CUSTOM_UPLOAD_GEOCODE_CACHE_KEY not in session_state
+
+
+def test_sidebar_geojson_keeps_coordinates_mode_and_skips_geocoding() -> None:
+    fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"site_name": "Columbus Hub", "address": "100 E Broad St"},
+                "geometry": {"type": "Point", "coordinates": [-82.9988, 39.9612]},
+            }
+        ],
+    }
+    upload = _StubUploadedFile(
+        json.dumps(fc).encode("utf-8"), name="sites.geojson", file_id="geo-1"
+    )
+    session_state: dict[str, object] = {}
+
+    with patch("custom_sites.requests.post") as mock_post:
+        st_geo = _FakeAddressSidebarStreamlit(uploaded_file=upload, session_state=session_state)
+        state = sb.render_sidebar(st_mod=st_geo)
+
+    assert st_geo.radio_defaults["Location Input"] == LOCATION_INPUT_COORDINATES
+    assert mock_post.call_count == 0
+    assert state.custom_validation_result is not None
+    assert state.custom_validation_result.valid_count == 1

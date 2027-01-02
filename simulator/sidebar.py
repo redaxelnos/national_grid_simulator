@@ -23,17 +23,27 @@ from a11y_helpers import (
     render_semantic_list,
 )
 from custom_sites import (
+    ADDRESS_FORMAT_FULL_ADDRESS,
+    ADDRESS_FORMAT_MULTI_COLUMN,
     AUTO_GENERATE_SITE_NAME,
+    LOCATION_INPUT_ADDRESSES,
+    LOCATION_INPUT_COORDINATES,
     MAX_CUSTOM_UPLOAD_BYTES,
     MAX_CUSTOM_UPLOAD_SITES,
+    MAX_NOMINATIM_FALLBACK_ROWS,
+    NO_COLUMN_SELECTED,
     SAMPLE_CUSTOM_SITES_CSV,
+    GeocodeBatchResult,
     ParsedUpload,
     ValidationResult,
     build_buffered_bounding_polygon,
+    build_geocoded_parsed_upload,
     compute_upload_fingerprint,
     detect_column_mapping,
+    export_geocoded_sites_csv,
     export_validation_issues_csv,
     format_upload_size_limit_error,
+    geocode_address_batch,
     parse_uploaded_file,
     serialize_custom_points_payload,
     validate_custom_sites,
@@ -73,6 +83,7 @@ from simulator.map_rendering import (
 
 CUSTOM_UPLOAD_PARSE_CACHE_KEY = "_custom_upload_parse_cache"
 CUSTOM_UPLOAD_VALIDATION_CACHE_KEY = "_custom_upload_validation_cache"
+CUSTOM_UPLOAD_GEOCODE_CACHE_KEY = "_custom_upload_geocode_cache"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_MANIFEST_PATH = _REPO_ROOT / "data_manifest.json"
 DEFAULT_FEDERAL_METADATA_PATH = _REPO_ROOT / "data" / "federal_cost_metadata.json"
@@ -80,9 +91,10 @@ MANIFEST_STALE_DAYS = 14
 
 
 def _clear_custom_upload_caches(session_state: MutableMapping[str, Any]) -> None:
-    """Clear session-scoped custom upload parse and validation caches."""
+    """Clear session-scoped custom upload parse, geocode, and validation caches."""
     session_state.pop(CUSTOM_UPLOAD_PARSE_CACHE_KEY, None)
     session_state.pop(CUSTOM_UPLOAD_VALIDATION_CACHE_KEY, None)
+    session_state.pop(CUSTOM_UPLOAD_GEOCODE_CACHE_KEY, None)
 
 
 def _read_and_parse_uploaded_file(
@@ -179,6 +191,7 @@ def _get_or_parse_uploaded_file(
         available_cols,
         preferred_lat=parsed_upload.preferred_lat_col,
         preferred_lon=parsed_upload.preferred_lon_col,
+        include_address=True,
     )
     session_state[CUSTOM_UPLOAD_PARSE_CACHE_KEY] = {
         "key": parse_cache_key,
@@ -199,6 +212,8 @@ def _get_or_validate_custom_upload(
     session_state: MutableMapping[str, Any],
     max_sites: int = MAX_CUSTOM_UPLOAD_SITES,
     conus_bounds: tuple[float, float, float, float] = CONUS_BOUNDS,
+    address_col: str | None = None,
+    cache_salt: Any = None,
 ) -> tuple[ValidationResult, Any, str | None]:
     """Validate parsed custom sites and build spatial/JSON payloads once per active mapping."""
     validation_cache_key = (
@@ -208,6 +223,8 @@ def _get_or_validate_custom_upload(
         lon_col,
         max_sites,
         conus_bounds,
+        address_col,
+        cache_salt,
     )
     cached = session_state.get(CUSTOM_UPLOAD_VALIDATION_CACHE_KEY)
     if isinstance(cached, dict) and cached.get("key") == validation_cache_key:
@@ -224,6 +241,7 @@ def _get_or_validate_custom_upload(
         lon_col=lon_col,
         max_sites=max_sites,
         conus_bounds=conus_bounds,
+        address_col=address_col,
     )
     if validation_result.valid_count > 0:
         active_polygon = build_buffered_bounding_polygon(
@@ -452,6 +470,33 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
 
                 available_cols = list(parsed_upload.df.columns)
 
+                location_input_options = [LOCATION_INPUT_COORDINATES, LOCATION_INPUT_ADDRESSES]
+                default_loc_mode = (
+                    LOCATION_INPUT_ADDRESSES
+                    if (
+                        parsed_upload.file_format != "geojson"
+                        and detected.get("input_mode") == LOCATION_INPUT_ADDRESSES
+                    )
+                    else LOCATION_INPUT_COORDINATES
+                )
+                if hasattr(s.sidebar, "segmented_control"):
+                    raw_loc_mode = s.sidebar.segmented_control(
+                        "Location Input",
+                        location_input_options,
+                        default=default_loc_mode,
+                        key=f"custom_location_input_mode_{upload_fp}",
+                    )
+                    location_input_mode = (
+                        raw_loc_mode if raw_loc_mode in location_input_options else default_loc_mode
+                    )
+                else:
+                    location_input_mode = s.sidebar.selectbox(
+                        "Location Input",
+                        location_input_options,
+                        index=location_input_options.index(default_loc_mode),
+                        key=f"custom_location_input_mode_{upload_fp}",
+                    )
+
                 name_options = [AUTO_GENERATE_SITE_NAME, *available_cols]
                 default_name_idx = (
                     name_options.index(detected["site_name"])
@@ -465,119 +510,366 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
                     key=f"custom_site_name_col_{upload_fp}",
                 )
 
-                lat_idx = (
-                    available_cols.index(detected["lat"])
-                    if detected["lat"] in available_cols
-                    else 0
-                )
-                lon_idx = (
-                    available_cols.index(detected["lon"])
-                    if detected["lon"] in available_cols
-                    else (1 if len(available_cols) > 1 else 0)
-                )
-                lat_col_ui, lon_col_ui = s.sidebar.columns(2)
-                with lat_col_ui:
-                    selected_lat_col = s.selectbox(
-                        "Latitude Column",
-                        available_cols,
-                        index=lat_idx,
-                        key=f"custom_lat_col_{upload_fp}",
+                active_geocode_result: GeocodeBatchResult | None = None
+
+                if location_input_mode == LOCATION_INPUT_COORDINATES:
+                    lat_idx = (
+                        available_cols.index(detected["lat"])
+                        if detected["lat"] in available_cols
+                        else 0
                     )
-                with lon_col_ui:
-                    selected_lon_col = s.selectbox(
-                        "Longitude Column",
-                        available_cols,
-                        index=lon_idx,
-                        key=f"custom_lon_col_{upload_fp}",
+                    lon_idx = (
+                        available_cols.index(detected["lon"])
+                        if detected["lon"] in available_cols
+                        else (1 if len(available_cols) > 1 else 0)
                     )
-
-                (
-                    custom_validation_result,
-                    active_polygon,
-                    custom_points_json,
-                ) = _get_or_validate_custom_upload(
-                    upload_fp,
-                    parsed_upload,
-                    name_col=selected_name_col,
-                    lat_col=selected_lat_col,
-                    lon_col=selected_lon_col,
-                    session_state=s.session_state,
-                    max_sites=MAX_CUSTOM_UPLOAD_SITES,
-                    conus_bounds=CONUS_BOUNDS,
-                )
-
-                for warn_msg in custom_validation_result.warnings:
-                    s.sidebar.warning(warn_msg)
-
-                if custom_validation_result.valid_count > 0:
-                    if custom_validation_result.skipped_count > 0:
-                        status_summary = (
-                            f"{custom_validation_result.valid_count:,} valid sites ready, "
-                            f"{custom_validation_result.skipped_count:,} row(s) skipped."
+                    lat_col_ui, lon_col_ui = s.sidebar.columns(2)
+                    with lat_col_ui:
+                        selected_lat_col = s.selectbox(
+                            "Latitude Column",
+                            available_cols,
+                            index=lat_idx,
+                            key=f"custom_lat_col_{upload_fp}",
                         )
-                        s.sidebar.success(
-                            f"{custom_validation_result.valid_count:,} valid sites ready · "
-                            f"{custom_validation_result.skipped_count:,} row(s) skipped"
+                    with lon_col_ui:
+                        selected_lon_col = s.selectbox(
+                            "Longitude Column",
+                            available_cols,
+                            index=lon_idx,
+                            key=f"custom_lon_col_{upload_fp}",
+                        )
+
+                    (
+                        custom_validation_result,
+                        active_polygon,
+                        custom_points_json,
+                    ) = _get_or_validate_custom_upload(
+                        upload_fp,
+                        parsed_upload,
+                        name_col=selected_name_col,
+                        lat_col=selected_lat_col,
+                        lon_col=selected_lon_col,
+                        session_state=s.session_state,
+                        max_sites=MAX_CUSTOM_UPLOAD_SITES,
+                        conus_bounds=CONUS_BOUNDS,
+                    )
+                else:
+                    addr_format_options = [
+                        ADDRESS_FORMAT_MULTI_COLUMN,
+                        ADDRESS_FORMAT_FULL_ADDRESS,
+                    ]
+                    default_addr_fmt = (
+                        ADDRESS_FORMAT_FULL_ADDRESS
+                        if detected.get("address_format") == ADDRESS_FORMAT_FULL_ADDRESS
+                        else ADDRESS_FORMAT_MULTI_COLUMN
+                    )
+                    if hasattr(s.sidebar, "segmented_control"):
+                        raw_addr_fmt = s.sidebar.segmented_control(
+                            "Address Format",
+                            addr_format_options,
+                            default=default_addr_fmt,
+                            key=f"custom_address_format_{upload_fp}",
+                        )
+                        address_format = (
+                            raw_addr_fmt
+                            if raw_addr_fmt in addr_format_options
+                            else default_addr_fmt
                         )
                     else:
-                        status_summary = (
-                            f"{custom_validation_result.valid_count:,} valid sites ready."
+                        address_format = s.sidebar.selectbox(
+                            "Address Format",
+                            addr_format_options,
+                            index=addr_format_options.index(default_addr_fmt),
+                            key=f"custom_address_format_{upload_fp}",
                         )
-                        s.sidebar.success(
-                            f"{custom_validation_result.valid_count:,} valid sites ready"
+
+                    optional_cols = [NO_COLUMN_SELECTED, *available_cols]
+                    selected_street_col: str | None = None
+                    selected_city_col: str | None = None
+                    selected_state_col: str | None = None
+                    selected_zip_col: str | None = None
+                    selected_full_address_col: str | None = None
+
+                    if address_format == ADDRESS_FORMAT_MULTI_COLUMN:
+                        street_idx = (
+                            available_cols.index(detected["street"])
+                            if detected.get("street") in available_cols
+                            else 0
                         )
-                    announce_live_channel(
-                        SHORTLIST_STATUS_CHANNEL,
-                        f"Custom upload {uploaded_file.name}: {status_summary}",
-                        registry=live_channels,
-                    )
-                    if active_polygon is not None:
-                        map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
-                        map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
-                else:
-                    zero_valid_msg = (
-                        f"0 valid continental U.S. sites found "
-                        f"({custom_validation_result.skipped_count:,} row(s) skipped). "
-                        "Adjust column mapping or inspect skipped rows below."
-                    )
-                    s.sidebar.error(zero_valid_msg)
-                    announce_live_channel(
-                        RENDER_ALERT_CHANNEL,
-                        f"Upload validation failed for {uploaded_file.name}: {zero_valid_msg}",
-                        registry=live_channels,
+                        selected_street_col = s.sidebar.selectbox(
+                            "Street Address",
+                            available_cols,
+                            index=street_idx,
+                            key=f"custom_street_col_{upload_fp}",
+                        )
+                        city_idx = (
+                            optional_cols.index(detected["city"])
+                            if detected.get("city") in optional_cols
+                            else 0
+                        )
+                        state_idx = (
+                            optional_cols.index(detected["state"])
+                            if detected.get("state") in optional_cols
+                            else 0
+                        )
+                        zip_idx = (
+                            optional_cols.index(detected["zip"])
+                            if detected.get("zip") in optional_cols
+                            else 0
+                        )
+                        city_col_ui, state_col_ui = s.sidebar.columns(2)
+                        with city_col_ui:
+                            selected_city_col = s.selectbox(
+                                "City",
+                                optional_cols,
+                                index=city_idx,
+                                key=f"custom_city_col_{upload_fp}",
+                            )
+                        with state_col_ui:
+                            selected_state_col = s.selectbox(
+                                "State",
+                                optional_cols,
+                                index=state_idx,
+                                key=f"custom_state_col_{upload_fp}",
+                            )
+                        selected_zip_col = s.sidebar.selectbox(
+                            "ZIP Code",
+                            optional_cols,
+                            index=zip_idx,
+                            key=f"custom_zip_col_{upload_fp}",
+                        )
+                    else:
+                        full_default = detected.get("full_address") or detected.get("street") or ""
+                        full_idx = (
+                            available_cols.index(full_default)
+                            if full_default in available_cols
+                            else 0
+                        )
+                        selected_full_address_col = s.sidebar.selectbox(
+                            "Full Address",
+                            available_cols,
+                            index=full_idx,
+                            key=f"custom_full_address_col_{upload_fp}",
+                        )
+
+                    use_nominatim_fallback = s.sidebar.checkbox(
+                        f"Retry up to {MAX_NOMINATIM_FALLBACK_ROWS} unmatched rows via Nominatim",
+                        value=False,
+                        key=f"custom_nominatim_fallback_{upload_fp}",
+                        help=(
+                            "Optional rate-limited fallback via OpenStreetMap Nominatim for rows "
+                            "unmatched by the U.S. Census Batch Geocoder."
+                        ),
                     )
 
-                if custom_validation_result.skipped_count > 0:
-                    issues_df = custom_validation_result.issues_df
+                    geocode_cache_key = (
+                        upload_fp,
+                        address_format,
+                        selected_street_col,
+                        selected_city_col,
+                        selected_state_col,
+                        selected_zip_col,
+                        selected_full_address_col,
+                        bool(use_nominatim_fallback),
+                    )
 
-                    def _build_validation_issues_csv() -> bytes:
-                        return export_validation_issues_csv(issues_df)
+                    geocode_clicked = s.sidebar.button(
+                        "Geocode Sites",
+                        type="primary",
+                        width="stretch",
+                        key=f"geocode_custom_sites_btn_{upload_fp}",
+                    )
 
-                    with s.sidebar.expander(
-                        f"View issues ({custom_validation_result.skipped_count:,} skipped)",
-                        expanded=False,
+                    if geocode_clicked:
+                        progress_widget = (
+                            s.sidebar.progress(0, text="Preparing address batch...")
+                            if hasattr(s.sidebar, "progress")
+                            else None
+                        )
+
+                        def _update_geocode_progress(
+                            completed: int, total: int, message: str
+                        ) -> None:
+                            if progress_widget is None:
+                                return
+                            pct = int((completed / max(total, 1)) * 100)
+                            progress_widget.progress(min(max(pct, 0), 100), text=message)
+
+                        geocode_result = geocode_address_batch(
+                            parsed_upload,
+                            address_format=address_format,
+                            street_col=selected_street_col,
+                            city_col=selected_city_col,
+                            state_col=selected_state_col,
+                            zip_col=selected_zip_col,
+                            full_address_col=selected_full_address_col,
+                            use_nominatim_fallback=bool(use_nominatim_fallback),
+                            nominatim_geocoder=geocode_location,
+                            progress_callback=_update_geocode_progress,
+                        )
+                        if progress_widget is not None and hasattr(progress_widget, "empty"):
+                            progress_widget.empty()
+
+                        s.session_state[CUSTOM_UPLOAD_GEOCODE_CACHE_KEY] = {
+                            "key": geocode_cache_key,
+                            "result": geocode_result,
+                        }
+                        if geocode_result.chunk_errors:
+                            announce_live_channel(
+                                RENDER_ALERT_CHANNEL,
+                                (
+                                    f"Geocoding for {uploaded_file.name} completed with chunk errors: "
+                                    f"{geocode_result.matched_count:,} matched, "
+                                    f"{geocode_result.unmatched_count:,} unmatched."
+                                ),
+                                registry=live_channels,
+                                deduplicate=False,
+                            )
+                        else:
+                            announce_live_channel(
+                                SHORTLIST_STATUS_CHANNEL,
+                                (
+                                    f"Geocoding complete for {uploaded_file.name}: "
+                                    f"{geocode_result.matched_count:,} matched, "
+                                    f"{geocode_result.unmatched_count:,} unmatched."
+                                ),
+                                registry=live_channels,
+                                deduplicate=False,
+                            )
+
+                    cached_geo = s.session_state.get(CUSTOM_UPLOAD_GEOCODE_CACHE_KEY)
+                    if isinstance(cached_geo, dict) and cached_geo.get("key") == geocode_cache_key:
+                        active_geocode_result = cached_geo["result"]
+
+                    if active_geocode_result is not None:
+                        for chunk_err in active_geocode_result.chunk_errors:
+                            s.sidebar.error(chunk_err)
+                        for geo_warn in active_geocode_result.warnings:
+                            s.sidebar.warning(geo_warn)
+
+                        geocoded_parsed = build_geocoded_parsed_upload(
+                            parsed_upload,
+                            active_geocode_result,
+                            name_col=selected_name_col,
+                        )
+                        (
+                            custom_validation_result,
+                            active_polygon,
+                            custom_points_json,
+                        ) = _get_or_validate_custom_upload(
+                            upload_fp,
+                            geocoded_parsed,
+                            name_col=selected_name_col,
+                            lat_col="_geocoded_lat",
+                            lon_col="_geocoded_lon",
+                            session_state=s.session_state,
+                            max_sites=MAX_CUSTOM_UPLOAD_SITES,
+                            conus_bounds=CONUS_BOUNDS,
+                            address_col="_submitted_address",
+                            cache_salt=geocode_cache_key,
+                        )
+                    else:
+                        if hasattr(s.sidebar, "info"):
+                            s.sidebar.info(
+                                "Verify your address columns and click **Geocode Sites** "
+                                "to resolve coordinates in memory."
+                            )
+
+                if custom_validation_result is not None:
+                    for warn_msg in custom_validation_result.warnings:
+                        s.sidebar.warning(warn_msg)
+
+                    if custom_validation_result.valid_count > 0:
+                        if custom_validation_result.skipped_count > 0:
+                            status_summary = (
+                                f"{custom_validation_result.valid_count:,} valid sites ready, "
+                                f"{custom_validation_result.skipped_count:,} row(s) skipped."
+                            )
+                            s.sidebar.success(
+                                f"{custom_validation_result.valid_count:,} valid sites ready · "
+                                f"{custom_validation_result.skipped_count:,} row(s) skipped"
+                            )
+                        else:
+                            status_summary = (
+                                f"{custom_validation_result.valid_count:,} valid sites ready."
+                            )
+                            s.sidebar.success(
+                                f"{custom_validation_result.valid_count:,} valid sites ready"
+                            )
+                        announce_live_channel(
+                            SHORTLIST_STATUS_CHANNEL,
+                            f"Custom upload {uploaded_file.name}: {status_summary}",
+                            registry=live_channels,
+                        )
+                        if active_polygon is not None:
+                            map_center = [active_polygon.centroid.y, active_polygon.centroid.x]
+                            map_zoom = compute_zoom_for_bounds(active_polygon.bounds)
+                    else:
+                        zero_valid_msg = (
+                            f"0 valid continental U.S. sites found "
+                            f"({custom_validation_result.skipped_count:,} row(s) skipped). "
+                            "Adjust column mapping or inspect skipped rows below."
+                        )
+                        s.sidebar.error(zero_valid_msg)
+                        announce_live_channel(
+                            RENDER_ALERT_CHANNEL,
+                            f"Upload validation failed for {uploaded_file.name}: {zero_valid_msg}",
+                            registry=live_channels,
+                        )
+
+                    if (
+                        location_input_mode == LOCATION_INPUT_ADDRESSES
+                        and active_geocode_result is not None
+                        and custom_validation_result.valid_count > 0
                     ):
-                        s.dataframe(
-                            issues_df,
-                            hide_index=True,
-                            width="stretch",
-                        )
-                        render_accessible_table(
-                            custom_validation_result.issues_df,
-                            caption="Skipped Custom Site Rows",
-                            key_prefix=f"custom_issues_a11y_table_{upload_fp}",
-                            region_label="Skipped Custom Site Validation Issues",
-                            container=s,
-                        )
-                        s.download_button(
-                            "Download Validation Report (CSV)",
-                            data=_build_validation_issues_csv,
-                            file_name="custom_sites_validation_issues.csv",
+                        valid_geocoded_df = custom_validation_result.valid_df
+                        geo_result_ref = active_geocode_result
+
+                        def _build_geocoded_sites_csv() -> bytes:
+                            return export_geocoded_sites_csv(valid_geocoded_df, geo_result_ref)
+
+                        stem = Path(uploaded_file.name).stem or "custom_sites"
+                        s.sidebar.download_button(
+                            "Download Geocoded Sites (CSV)",
+                            data=_build_geocoded_sites_csv,
+                            file_name=f"{stem}_geocoded.csv",
                             mime="text/csv",
                             on_click="ignore",
-                            key=f"download_custom_issues_{upload_fp}",
+                            key=f"download_geocoded_sites_{upload_fp}",
                             width="stretch",
                         )
+
+                    if custom_validation_result.skipped_count > 0:
+                        issues_df = custom_validation_result.issues_df
+
+                        def _build_validation_issues_csv() -> bytes:
+                            return export_validation_issues_csv(issues_df)
+
+                        with s.sidebar.expander(
+                            f"View issues ({custom_validation_result.skipped_count:,} skipped)",
+                            expanded=False,
+                        ):
+                            s.dataframe(
+                                issues_df,
+                                hide_index=True,
+                                width="stretch",
+                            )
+                            render_accessible_table(
+                                custom_validation_result.issues_df,
+                                caption="Skipped Custom Site Rows",
+                                key_prefix=f"custom_issues_a11y_table_{upload_fp}",
+                                region_label="Skipped Custom Site Validation Issues",
+                                container=s,
+                            )
+                            s.download_button(
+                                "Download Validation Report (CSV)",
+                                data=_build_validation_issues_csv,
+                                file_name="custom_sites_validation_issues.csv",
+                                mime="text/csv",
+                                on_click="ignore",
+                                key=f"download_custom_issues_{upload_fp}",
+                                width="stretch",
+                            )
 
     full_iso_mode = s.sidebar.checkbox(
         "Full ISO / Power-Pool Dataset (Ranking & Export)",

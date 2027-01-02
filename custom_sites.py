@@ -1,22 +1,25 @@
-"""CSV and GeoJSON custom candidate-site upload parsing, validation, and spatial framing helpers.
+"""CSV and GeoJSON custom candidate-site upload parsing, geocoding, validation, and spatial framing helpers.
 
-Uses only Python stdlib, pandas, and shapely so runtime dependencies in
+Uses only Python stdlib, pandas, requests, and shapely so runtime dependencies in
 requirements.txt remain unchanged. Uploaded data is processed strictly in memory
 and never persisted across sessions or written to PostGIS tables.
 """
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
 import math
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
+import requests
 from shapely.geometry import Polygon, box
 
 from shortlist_utils import sanitize_dataframe_for_csv
@@ -24,7 +27,21 @@ from shortlist_utils import sanitize_dataframe_for_csv
 MAX_CUSTOM_UPLOAD_SITES = 5000
 MAX_CUSTOM_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 AUTO_GENERATE_SITE_NAME = "(Auto-generate)"
+NO_COLUMN_SELECTED = "(None)"
 CONUS_BOUNDS: tuple[float, float, float, float] = (-125.5, 24.0, -66.5, 49.5)
+
+LOCATION_INPUT_COORDINATES = "Coordinates (Lat / Lon)"
+LOCATION_INPUT_ADDRESSES = "Street Addresses"
+ADDRESS_FORMAT_MULTI_COLUMN = "Multi-Column"
+ADDRESS_FORMAT_FULL_ADDRESS = "Full Address"
+
+CENSUS_BATCH_GEOCODER_URL = "https://geocoding.geo.census.gov/geocoder/locations/addressbatch"
+CENSUS_BATCH_BENCHMARK = "Public_AR_Current"
+CENSUS_BATCH_CHUNK_SIZE = 1000
+CENSUS_BATCH_TIMEOUT_SECONDS = 60.0
+CENSUS_BATCH_HEADERS = {"User-Agent": "NationalGridSimulator/1.0"}
+MAX_NOMINATIM_FALLBACK_ROWS = 25
+NOMINATIM_FALLBACK_DELAY_SECONDS = 1.05
 
 SAMPLE_CUSTOM_SITES_CSV = """site_name,lat,lon
 Columbus Retail Plaza,39.9612,-82.9988
@@ -42,6 +59,9 @@ _SITE_NAME_CANDIDATES: tuple[str, ...] = (
     "sitename",
     "name",
     "site",
+    "store_name",
+    "storename",
+    "store",
     "location_name",
     "locationname",
     "location",
@@ -50,6 +70,10 @@ _SITE_NAME_CANDIDATES: tuple[str, ...] = (
     "station",
     "title",
     "label",
+    "parcel_label",
+    "property_name",
+    "branch_name",
+    "facility_name",
     "site_id",
     "siteid",
     "location_id",
@@ -84,6 +108,83 @@ _LON_CANDIDATES: tuple[str, ...] = (
     "lon_deg",
     "geojson_lon",
 )
+
+_FULL_ADDRESS_CANDIDATES: tuple[str, ...] = (
+    "full_address",
+    "fulladdress",
+    "complete_address",
+    "single_line_address",
+    "one_line_address",
+    "formatted_address",
+    "address_full",
+    "location_address",
+)
+
+_STREET_CANDIDATES: tuple[str, ...] = (
+    "street_address",
+    "street_addr",
+    "street",
+    "address",
+    "address_1",
+    "address1",
+    "address_line_1",
+    "address_line1",
+    "addr",
+    "addr1",
+    "addr_1",
+    "street_line_1",
+    "street1",
+    "mailing_address",
+    "site_address",
+    "property_address",
+)
+
+_CITY_CANDIDATES: tuple[str, ...] = (
+    "city",
+    "municipality",
+    "town",
+    "locality",
+    "city_name",
+)
+
+_STATE_CANDIDATES: tuple[str, ...] = (
+    "state",
+    "state_code",
+    "state_abbr",
+    "st",
+    "province",
+    "state_name",
+)
+
+_ZIP_CANDIDATES: tuple[str, ...] = (
+    "zip",
+    "zip_code",
+    "zipcode",
+    "postal_code",
+    "postalcode",
+    "postal",
+    "postcode",
+    "zip5",
+    "zip_5",
+)
+
+_US_STATE_ZIP_TAIL_RE = re.compile(r"^(?P<state>[A-Za-z]{2})\s+(?P<zip>\d{5}(?:-\d{4})?)$")
+_US_ZIP_ONLY_RE = re.compile(r"^(?P<zip>\d{5}(?:-\d{4})?)$")
+_US_STATE_ONLY_RE = re.compile(r"^(?P<state>[A-Za-z]{2})$")
+
+
+@dataclass
+class GeocodeBatchResult:
+    """In-memory results of batch address geocoding (Census + optional Nominatim fallback)."""
+
+    df: pd.DataFrame
+    total_rows: int
+    matched_count: int
+    census_matched_count: int
+    nominatim_matched_count: int
+    unmatched_count: int
+    chunk_errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -422,8 +523,10 @@ def detect_column_mapping(
     columns: Sequence[str],
     preferred_lat: str | None = None,
     preferred_lon: str | None = None,
+    *,
+    include_address: bool = False,
 ) -> dict[str, str]:
-    """Auto-detect site name, latitude, and longitude columns from available headers."""
+    """Auto-detect site name, coordinate, and address columns from available headers."""
     col_list = [str(c) for c in columns]
     norm_to_orig: dict[str, str] = {}
     for col in col_list:
@@ -431,38 +534,532 @@ def detect_column_mapping(
         if key not in norm_to_orig:
             norm_to_orig[key] = col
 
-    def _match(candidates: tuple[str, ...]) -> str | None:
+    def _match(
+        candidates: tuple[str, ...],
+        exclude: set[str] | None = None,
+    ) -> str | None:
+        excluded = exclude or set()
         for cand in candidates:
-            if cand in norm_to_orig:
+            if cand in norm_to_orig and norm_to_orig[cand] not in excluded:
                 return norm_to_orig[cand]
         for col in col_list:
+            if col in excluded:
+                continue
             key = _normalize_col_key(col)
             for cand in candidates:
                 if len(cand) >= 3 and (key.endswith(f"_{cand}") or key.startswith(f"{cand}_")):
                     return col
         return None
 
-    lat_col = preferred_lat if preferred_lat in col_list else _match(_LAT_CANDIDATES)
-    lon_col = preferred_lon if preferred_lon in col_list else _match(_LON_CANDIDATES)
+    matched_lat = preferred_lat if preferred_lat in col_list else _match(_LAT_CANDIDATES)
+    matched_lon = preferred_lon if preferred_lon in col_list else _match(_LON_CANDIDATES)
+    has_explicit_coords = matched_lat is not None and matched_lon is not None
 
+    lat_col = matched_lat
+    lon_col = matched_lon
     if lat_col is None and col_list:
         lat_col = col_list[0]
     if lon_col is None and col_list:
         non_lat = [c for c in col_list if c != lat_col]
         lon_col = non_lat[0] if non_lat else col_list[0]
 
-    name_col = _match(_SITE_NAME_CANDIDATES)
-    if name_col in (lat_col, lon_col):
-        name_col = None
+    coord_excluded = {c for c in (matched_lat, matched_lon) if c is not None}
+    full_addr_col = _match(_FULL_ADDRESS_CANDIDATES, exclude=coord_excluded)
+    used_addr = set(coord_excluded)
+    if full_addr_col is not None:
+        used_addr.add(full_addr_col)
+
+    street_col = _match(_STREET_CANDIDATES, exclude=used_addr)
+    if street_col is not None:
+        used_addr.add(street_col)
+    city_col = _match(_CITY_CANDIDATES, exclude=used_addr)
+    if city_col is not None:
+        used_addr.add(city_col)
+    state_col = _match(_STATE_CANDIDATES, exclude=used_addr)
+    if state_col is not None:
+        used_addr.add(state_col)
+    zip_col = _match(_ZIP_CANDIDATES, exclude=used_addr)
+    if zip_col is not None:
+        used_addr.add(zip_col)
+
+    has_multi_address = street_col is not None and any(
+        col is not None for col in (city_col, state_col, zip_col)
+    )
+    has_single_address = full_addr_col is not None or (
+        street_col is not None
+        and not any(col is not None for col in (city_col, state_col, zip_col))
+    )
+    has_address = (
+        has_multi_address
+        or has_single_address
+        or (city_col is not None and (state_col is not None or zip_col is not None))
+    )
+
+    if full_addr_col is None and has_single_address and street_col is not None:
+        full_addr_col = street_col
+
+    detected_input_mode = (
+        LOCATION_INPUT_ADDRESSES
+        if (has_address and not has_explicit_coords)
+        else LOCATION_INPUT_COORDINATES
+    )
+    detected_address_format = (
+        ADDRESS_FORMAT_FULL_ADDRESS
+        if (full_addr_col is not None and not has_multi_address)
+        else ADDRESS_FORMAT_MULTI_COLUMN
+    )
+
+    excluded_for_name = set(used_addr)
+    if has_explicit_coords:
+        excluded_for_name.update({c for c in (lat_col, lon_col) if c is not None})
+    elif not has_address:
+        excluded_for_name.update({c for c in (lat_col, lon_col) if c is not None})
+
+    name_col = _match(_SITE_NAME_CANDIDATES, exclude=excluded_for_name)
     if name_col is None:
-        other_cols = [c for c in col_list if c not in (lat_col, lon_col)]
+        other_cols = [c for c in col_list if c not in excluded_for_name]
         name_col = other_cols[0] if other_cols else AUTO_GENERATE_SITE_NAME
 
-    return {
+    mapping: dict[str, str] = {
         "site_name": name_col,
         "lat": lat_col or "",
         "lon": lon_col or "",
     }
+    if include_address or has_address:
+        mapping.update(
+            {
+                "street": street_col or "",
+                "city": city_col or "",
+                "state": state_col or "",
+                "zip": zip_col or "",
+                "full_address": full_addr_col or "",
+                "input_mode": detected_input_mode,
+                "address_format": detected_address_format,
+            }
+        )
+    return mapping
+
+
+def _clean_cell_text(raw_value: Any) -> str:
+    if raw_value is None:
+        return ""
+    try:
+        if pd.isna(raw_value):
+            return ""
+    except TypeError:
+        pass
+    return str(raw_value).strip()
+
+
+def _split_full_address(full_address: str) -> tuple[str, str, str, str]:
+    """Parse a single-line U.S. address into (street, city, state, zip) for Census batch input."""
+    text = " ".join(full_address.strip().split())
+    if not text:
+        return "", "", "", ""
+
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if len(parts) >= 4:
+        # e.g. "123 Main St, Columbus, OH, 43215" (ignore trailing "USA" if present)
+        if parts[-1].upper() in {"US", "USA", "UNITED STATES"} and len(parts) >= 4:
+            parts = parts[:-1]
+        if len(parts) >= 4:
+            street = ", ".join(parts[:-3])
+            return street, parts[-3], parts[-2], parts[-1]
+
+    if len(parts) == 3:
+        street, city, tail = parts
+        state_zip = _US_STATE_ZIP_TAIL_RE.match(tail)
+        if state_zip:
+            return street, city, state_zip.group("state").upper(), state_zip.group("zip")
+        zip_only = _US_ZIP_ONLY_RE.match(tail)
+        if zip_only:
+            return street, city, "", zip_only.group("zip")
+        state_only = _US_STATE_ONLY_RE.match(tail)
+        if state_only:
+            return street, city, state_only.group("state").upper(), ""
+        return street, city, tail, ""
+
+    if len(parts) == 2:
+        street, tail = parts
+        state_zip = _US_STATE_ZIP_TAIL_RE.match(tail)
+        if state_zip:
+            return street, "", state_zip.group("state").upper(), state_zip.group("zip")
+        zip_only = _US_ZIP_ONLY_RE.match(tail)
+        if zip_only:
+            return street, "", "", zip_only.group("zip")
+        return street, tail, "", ""
+
+    return text, "", "", ""
+
+
+def _format_submitted_address(street: str, city: str, state: str, zip_code: str) -> str:
+    parts = [p for p in (street.strip(), city.strip()) if p]
+    state_zip = " ".join(p for p in (state.strip(), zip_code.strip()) if p)
+    if state_zip:
+        parts.append(state_zip)
+    return ", ".join(parts)
+
+
+def _encode_census_batch_csv(rows: Sequence[tuple[str, str, str, str, str]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8")
+
+
+def _parse_census_batch_response(response_text: str) -> dict[str, dict[str, Any]]:
+    """Parse U.S. Census Batch Geocoder CSV output keyed by Unique ID."""
+    parsed: dict[str, dict[str, Any]] = {}
+    reader = csv.reader(io.StringIO(response_text))
+    for cols in reader:
+        if not cols:
+            continue
+        rec_id = str(cols[0]).strip()
+        if not rec_id:
+            continue
+        match_indicator = str(cols[2]).strip() if len(cols) > 2 else ""
+        match_type = str(cols[3]).strip() if len(cols) > 3 else ""
+        matched_address = str(cols[4]).strip() if len(cols) > 4 else ""
+        coords_text = str(cols[5]).strip() if len(cols) > 5 else ""
+
+        if match_indicator.lower() == "match" and coords_text:
+            coord_parts = [p.strip() for p in coords_text.split(",")]
+            if len(coord_parts) >= 2:
+                lon_val, lon_err = _parse_finite_float(coord_parts[0])
+                lat_val, lat_err = _parse_finite_float(coord_parts[1])
+                if (
+                    lon_err is None
+                    and lat_err is None
+                    and lat_val is not None
+                    and lon_val is not None
+                ):
+                    parsed[rec_id] = {
+                        "matched": True,
+                        "lat": float(lat_val),
+                        "lon": float(lon_val),
+                        "matched_address": matched_address,
+                        "match_type": match_type,
+                        "reason": "",
+                    }
+                    continue
+            parsed[rec_id] = {
+                "matched": False,
+                "reason": "Malformed coordinates returned by U.S. Census Geocoder",
+            }
+        elif match_indicator.lower() == "tie":
+            parsed[rec_id] = {
+                "matched": False,
+                "reason": "Ambiguous address match (Census tie)",
+            }
+        elif match_indicator.lower() == "no_match":
+            parsed[rec_id] = {
+                "matched": False,
+                "reason": "Unmatched street address (Census No_Match)",
+            }
+        else:
+            parsed[rec_id] = {
+                "matched": False,
+                "reason": f"Unmatched address (Census status: {match_indicator or 'empty'})",
+            }
+    return parsed
+
+
+def geocode_address_batch(
+    parsed: ParsedUpload,
+    *,
+    address_format: str = ADDRESS_FORMAT_MULTI_COLUMN,
+    street_col: str | None = None,
+    city_col: str | None = None,
+    state_col: str | None = None,
+    zip_col: str | None = None,
+    full_address_col: str | None = None,
+    chunk_size: int = CENSUS_BATCH_CHUNK_SIZE,
+    use_nominatim_fallback: bool = False,
+    nominatim_limit: int = MAX_NOMINATIM_FALLBACK_ROWS,
+    nominatim_delay_seconds: float = NOMINATIM_FALLBACK_DELAY_SECONDS,
+    nominatim_geocoder: Callable[[str], dict[str, Any] | None] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    http_post: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    timeout: float = CENSUS_BATCH_TIMEOUT_SECONDS,
+) -> GeocodeBatchResult:
+    """Batch-geocode parsed CSV rows via keyless U.S. Census API with optional Nominatim fallback."""
+    total_rows = len(parsed.df)
+    out_df = parsed.df.copy()
+    if total_rows == 0:
+        out_df["_geocoded_lat"] = pd.Series(dtype=object)
+        out_df["_geocoded_lon"] = pd.Series(dtype=object)
+        out_df["_submitted_address"] = pd.Series(dtype=object)
+        out_df["_matched_address"] = pd.Series(dtype=object)
+        out_df["_geocode_source"] = pd.Series(dtype=object)
+        out_df["_geocode_issue"] = pd.Series(dtype=object)
+        return GeocodeBatchResult(
+            df=out_df,
+            total_rows=0,
+            matched_count=0,
+            census_matched_count=0,
+            nominatim_matched_count=0,
+            unmatched_count=0,
+        )
+
+    safe_chunk_size = max(1, min(int(chunk_size), CENSUS_BATCH_CHUNK_SIZE))
+    safe_nominatim_limit = max(0, min(int(nominatim_limit), MAX_NOMINATIM_FALLBACK_ROWS))
+    post_fn = requests.post if http_post is None else http_post
+
+    lats: list[Any] = [""] * total_rows
+    lons: list[Any] = [""] * total_rows
+    submitted_addrs: list[str] = [""] * total_rows
+    matched_addrs: list[str] = [""] * total_rows
+    sources: list[str] = [""] * total_rows
+    issues: list[str] = [""] * total_rows
+
+    batch_entries: list[tuple[int, str, str, str, str, str]] = []
+    use_full = address_format == ADDRESS_FORMAT_FULL_ADDRESS
+
+    for idx, row in enumerate(parsed.df.to_dict(orient="records")):
+        row_num = parsed.row_numbers[idx] if idx < len(parsed.row_numbers) else idx + 1
+        rec_id = str(row_num)
+
+        if use_full:
+            raw_full = (
+                _clean_cell_text(row.get(full_address_col))
+                if full_address_col and full_address_col in parsed.df.columns
+                else ""
+            )
+            street, city, state, zip_code = _split_full_address(raw_full)
+            submitted = raw_full
+        else:
+            street = (
+                _clean_cell_text(row.get(street_col))
+                if street_col
+                and street_col != NO_COLUMN_SELECTED
+                and street_col in parsed.df.columns
+                else ""
+            )
+            city = (
+                _clean_cell_text(row.get(city_col))
+                if city_col and city_col != NO_COLUMN_SELECTED and city_col in parsed.df.columns
+                else ""
+            )
+            state = (
+                _clean_cell_text(row.get(state_col))
+                if state_col and state_col != NO_COLUMN_SELECTED and state_col in parsed.df.columns
+                else ""
+            )
+            zip_code = (
+                _clean_cell_text(row.get(zip_col))
+                if zip_col and zip_col != NO_COLUMN_SELECTED and zip_col in parsed.df.columns
+                else ""
+            )
+            submitted = _format_submitted_address(street, city, state, zip_code)
+
+        submitted_addrs[idx] = submitted
+        if not submitted or (not street and not use_full):
+            issues[idx] = "Missing street address"
+            continue
+
+        batch_entries.append((idx, rec_id, street, city, state, zip_code))
+
+    chunk_errors: list[str] = []
+    warnings_list: list[str] = []
+    census_matched_count = 0
+
+    total_chunks = math.ceil(len(batch_entries) / safe_chunk_size) if batch_entries else 0
+    for chunk_idx in range(total_chunks):
+        start = chunk_idx * safe_chunk_size
+        chunk = batch_entries[start : start + safe_chunk_size]
+        csv_payload = _encode_census_batch_csv(
+            [
+                (rec_id, street, city, state, zip_code)
+                for _, rec_id, street, city, state, zip_code in chunk
+            ]
+        )
+
+        if progress_callback is not None:
+            progress_callback(
+                chunk_idx,
+                total_chunks,
+                f"Geocoding chunk {chunk_idx + 1} of {total_chunks} via U.S. Census Batch Geocoder...",
+            )
+
+        try:
+            response = post_fn(
+                CENSUS_BATCH_GEOCODER_URL,
+                data={"benchmark": CENSUS_BATCH_BENCHMARK},
+                files={"addressFile": ("addresses.csv", csv_payload, "text/csv")},
+                headers=CENSUS_BATCH_HEADERS,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            parsed_chunk = _parse_census_batch_response(response.text)
+        except requests.RequestException as exc:
+            first_row = chunk[0][1]
+            last_row = chunk[-1][1]
+            err_detail = f"{type(exc).__name__}: {exc}"
+            chunk_msg = (
+                f"U.S. Census Batch Geocoder failed on chunk {chunk_idx + 1}/{total_chunks} "
+                f"(rows {first_row}-{last_row}): {err_detail}. "
+                "Previously matched chunks were preserved."
+            )
+            chunk_errors.append(chunk_msg)
+            for idx, _, _, _, _, _ in chunk:
+                issues[idx] = f"Census batch geocoder error ({type(exc).__name__})"
+            continue
+
+        for idx, rec_id, _, _, _, _ in chunk:
+            rec = parsed_chunk.get(rec_id)
+            if rec is None:
+                issues[idx] = "No geocoder result returned for address"
+            elif rec.get("matched"):
+                lats[idx] = rec["lat"]
+                lons[idx] = rec["lon"]
+                matched_addrs[idx] = str(rec.get("matched_address", ""))
+                sources[idx] = "Census"
+                issues[idx] = ""
+                census_matched_count += 1
+            else:
+                issues[idx] = str(rec.get("reason") or "Unmatched street address")
+
+    if progress_callback is not None and total_chunks > 0:
+        progress_callback(
+            total_chunks,
+            total_chunks,
+            f"Completed {total_chunks} Census batch chunk(s).",
+        )
+
+    nominatim_matched_count = 0
+    if use_nominatim_fallback and safe_nominatim_limit > 0:
+        unmatched_candidates = [
+            idx
+            for idx in range(total_rows)
+            if not sources[idx] and submitted_addrs[idx] and issues[idx] != "Missing street address"
+        ]
+        if len(unmatched_candidates) > safe_nominatim_limit:
+            omitted = len(unmatched_candidates) - safe_nominatim_limit
+            warnings_list.append(
+                f"Nominatim fallback is capped at {safe_nominatim_limit} rows per upload; "
+                f"{omitted:,} additional unmatched row(s) were not retried."
+            )
+        retry_indices = unmatched_candidates[:safe_nominatim_limit]
+        if retry_indices:
+            if nominatim_geocoder is None:
+                from simulator.data_access import geocode_location as default_nominatim
+
+                geocoder_fn = default_nominatim
+            else:
+                geocoder_fn = nominatim_geocoder
+
+            total_retries = len(retry_indices)
+            for retry_pos, idx in enumerate(retry_indices):
+                if progress_callback is not None:
+                    progress_callback(
+                        retry_pos,
+                        total_retries,
+                        f"Retrying unmatched address {retry_pos + 1} of {total_retries} via Nominatim...",
+                    )
+                if retry_pos > 0 and nominatim_delay_seconds > 0:
+                    sleep_fn(nominatim_delay_seconds)
+                result = geocoder_fn(submitted_addrs[idx])
+                if isinstance(result, dict):
+                    lat_val, lat_err = _parse_finite_float(result.get("lat"))
+                    lon_val, lon_err = _parse_finite_float(result.get("lon"))
+                    if (
+                        lat_err is None
+                        and lon_err is None
+                        and lat_val is not None
+                        and lon_val is not None
+                    ):
+                        lats[idx] = float(lat_val)
+                        lons[idx] = float(lon_val)
+                        matched_addrs[idx] = str(result.get("label") or submitted_addrs[idx])
+                        sources[idx] = "Nominatim"
+                        issues[idx] = ""
+                        nominatim_matched_count += 1
+                        continue
+                prior_reason = issues[idx]
+                if prior_reason and "Nominatim" not in prior_reason:
+                    issues[idx] = f"{prior_reason}; Nominatim fallback unmatched"
+                elif not prior_reason:
+                    issues[idx] = "Unmatched by U.S. Census and Nominatim"
+
+            if progress_callback is not None:
+                progress_callback(
+                    total_retries,
+                    total_retries,
+                    f"Completed Nominatim fallback ({nominatim_matched_count} matched).",
+                )
+
+    out_df["_geocoded_lat"] = lats
+    out_df["_geocoded_lon"] = lons
+    out_df["_submitted_address"] = submitted_addrs
+    out_df["_matched_address"] = matched_addrs
+    out_df["_geocode_source"] = sources
+    out_df["_geocode_issue"] = issues
+
+    matched_count = census_matched_count + nominatim_matched_count
+    unmatched_count = total_rows - matched_count
+
+    return GeocodeBatchResult(
+        df=out_df,
+        total_rows=total_rows,
+        matched_count=matched_count,
+        census_matched_count=census_matched_count,
+        nominatim_matched_count=nominatim_matched_count,
+        unmatched_count=unmatched_count,
+        chunk_errors=chunk_errors,
+        warnings=warnings_list,
+    )
+
+
+def build_geocoded_parsed_upload(
+    parsed: ParsedUpload,
+    geocode_result: GeocodeBatchResult,
+    *,
+    name_col: str,
+) -> ParsedUpload:
+    """Wrap geocoded rows into a ParsedUpload ready for validate_custom_sites."""
+    gdf = geocode_result.df
+    use_name_col = name_col != AUTO_GENERATE_SITE_NAME and name_col in gdf.columns
+
+    matched_indices: list[int] = []
+    matched_row_numbers: list[int] = []
+    unmatched_issues: list[dict[str, Any]] = list(parsed.pre_parse_issues)
+
+    for idx, row in enumerate(gdf.to_dict(orient="records")):
+        row_num = parsed.row_numbers[idx] if idx < len(parsed.row_numbers) else idx + 1
+        source = _clean_cell_text(row.get("_geocode_source"))
+        if source:
+            matched_indices.append(idx)
+            matched_row_numbers.append(row_num)
+        else:
+            clean_name = _clean_cell_text(row.get(name_col)) if use_name_col else ""
+            unmatched_issues.append(
+                {
+                    "row_number": row_num,
+                    "site_name": clean_name,
+                    "address": _clean_cell_text(row.get("_submitted_address")),
+                    "latitude": "",
+                    "longitude": "",
+                    "reason": _clean_cell_text(row.get("_geocode_issue"))
+                    or "Unmatched street address",
+                }
+            )
+
+    matched_df = (
+        gdf.iloc[matched_indices].reset_index(drop=True)
+        if matched_indices
+        else gdf.iloc[0:0].copy()
+    )
+    return ParsedUpload(
+        df=matched_df,
+        file_format=parsed.file_format,
+        total_rows=parsed.total_rows,
+        row_numbers=matched_row_numbers,
+        pre_parse_issues=unmatched_issues,
+        preferred_lat_col="_geocoded_lat",
+        preferred_lon_col="_geocoded_lon",
+    )
 
 
 def _parse_finite_float(raw_value: Any) -> tuple[float | None, str | None]:
@@ -498,9 +1095,17 @@ def validate_custom_sites(
     lon_col: str,
     max_sites: int = MAX_CUSTOM_UPLOAD_SITES,
     conus_bounds: tuple[float, float, float, float] = CONUS_BOUNDS,
+    address_col: str | None = None,
 ) -> ValidationResult:
     """Validate uploaded candidate sites for finite WGS84 coordinates within continental U.S. bounds."""
-    issue_columns = ["row_number", "site_name", "latitude", "longitude", "reason"]
+    include_address_issue = bool(
+        address_col or any("address" in item for item in parsed.pre_parse_issues)
+    )
+    issue_columns = (
+        ["row_number", "site_name", "address", "latitude", "longitude", "reason"]
+        if include_address_issue
+        else ["row_number", "site_name", "latitude", "longitude", "reason"]
+    )
     valid_columns = ["site_name", "lat", "lon"]
 
     issues: list[dict[str, Any]] = list(parsed.pre_parse_issues)
@@ -606,15 +1211,20 @@ def validate_custom_sites(
                     )
 
         if reason is not None:
-            issues.append(
-                {
-                    "row_number": row_num,
-                    "site_name": clean_name,
-                    "latitude": "" if raw_lat is None else str(raw_lat),
-                    "longitude": "" if raw_lon is None else str(raw_lon),
-                    "reason": reason,
-                }
-            )
+            issue_record: dict[str, Any] = {
+                "row_number": row_num,
+                "site_name": clean_name,
+                "latitude": "" if raw_lat is None else str(raw_lat),
+                "longitude": "" if raw_lon is None else str(raw_lon),
+                "reason": reason,
+            }
+            if include_address_issue:
+                issue_record["address"] = (
+                    _clean_cell_text(row.get(address_col))
+                    if address_col and address_col in parsed.df.columns
+                    else ""
+                )
+            issues.append(issue_record)
             continue
 
         assert lat_val is not None and lon_val is not None
@@ -656,12 +1266,54 @@ def export_validation_issues_csv(issues_df: pd.DataFrame | None) -> bytes:
         columns={
             "row_number": "Row Number",
             "site_name": "Site Name",
+            "address": "Submitted Address",
             "latitude": "Latitude Value",
             "longitude": "Longitude Value",
             "reason": "Validation Issue",
         }
     )
     sanitized = sanitize_dataframe_for_csv(renamed)
+    return sanitized.to_csv(index=False).encode("utf-8")
+
+
+def export_geocoded_sites_csv(
+    valid_df: pd.DataFrame | None,
+    geocode_result: GeocodeBatchResult | None = None,
+) -> bytes:
+    """Export validated geocoded sites with lat/lon coordinates as a reusable UTF-8 CSV."""
+    if valid_df is None or valid_df.empty:
+        return b""
+
+    export_df = valid_df[["site_name", "lat", "lon"]].copy()
+    if geocode_result is not None and not geocode_result.df.empty:
+        meta_lookup: dict[tuple[float, float], list[dict[str, str]]] = {}
+        for rec in geocode_result.df.to_dict(orient="records"):
+            lat_val, lat_err = _parse_finite_float(rec.get("_geocoded_lat"))
+            lon_val, lon_err = _parse_finite_float(rec.get("_geocoded_lon"))
+            if lat_err is None and lon_err is None and lat_val is not None and lon_val is not None:
+                key = (round(lat_val, 6), round(lon_val, 6))
+                meta_lookup.setdefault(key, []).append(
+                    {
+                        "submitted_address": _clean_cell_text(rec.get("_submitted_address")),
+                        "matched_address": _clean_cell_text(rec.get("_matched_address")),
+                        "geocode_source": _clean_cell_text(rec.get("_geocode_source")),
+                    }
+                )
+        submitted_col: list[str] = []
+        matched_col: list[str] = []
+        source_col: list[str] = []
+        for row in export_df.to_dict(orient="records"):
+            key = (round(float(row["lat"]), 6), round(float(row["lon"]), 6))
+            bucket = meta_lookup.get(key)
+            meta = bucket.pop(0) if bucket else {}
+            submitted_col.append(meta.get("submitted_address", ""))
+            matched_col.append(meta.get("matched_address", ""))
+            source_col.append(meta.get("geocode_source", ""))
+        export_df["submitted_address"] = submitted_col
+        export_df["matched_address"] = matched_col
+        export_df["geocode_source"] = source_col
+
+    sanitized = sanitize_dataframe_for_csv(export_df)
     return sanitized.to_csv(index=False).encode("utf-8")
 
 
