@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -41,6 +42,10 @@ MAX_ARC_SPAN_MILES = 150.0
 LOD_CANDIDATE_RENDER_CAP = 4500
 LOD_CHARGER_RENDER_CAP = 4500
 LOD_TRANSMISSION_RENDER_CAP = 2500
+MAP_LAYER_CACHE_TTL = 1800
+MAP_LAYER_CACHE_MAX_ENTRIES = 32
+_COORD_KEY_STRIDE = 1_000_000_000
+_COORD_KEY_LON_OFFSET = 500_000_000
 
 CANDIDATE_LAYER_COLUMNS: tuple[str, ...] = (
     "source_lon",
@@ -425,6 +430,154 @@ def _project_layer_df(
     return df[selected].copy()
 
 
+def _encode_coord_keys(
+    lat_values: Any,
+    lon_values: Any,
+    decimals: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode rounded (lat, lon) coordinate pairs into int64 keys using vectorized NumPy ops."""
+    lat_arr = np.asarray(pd.to_numeric(lat_values, errors="coerce"), dtype=np.float64)
+    lon_arr = np.asarray(pd.to_numeric(lon_values, errors="coerce"), dtype=np.float64)
+    finite_mask = np.isfinite(lat_arr) & np.isfinite(lon_arr)
+    keys = np.empty(len(lat_arr), dtype=np.int64)
+    if finite_mask.any():
+        scale = float(10**decimals)
+        lat_int = np.rint(lat_arr[finite_mask] * scale).astype(np.int64)
+        lon_int = np.rint(lon_arr[finite_mask] * scale).astype(np.int64)
+        keys[finite_mask] = lat_int * _COORD_KEY_STRIDE + (lon_int + _COORD_KEY_LON_OFFSET)
+    return keys, finite_mask
+
+
+def _coord_tuples_to_keys(
+    coords: set[tuple[float, float]],
+    decimals: int = 5,
+) -> np.ndarray:
+    """Encode a set of (lat, lon) float tuples into a 1D int64 NumPy key array."""
+    if not coords:
+        return np.empty(0, dtype=np.int64)
+    scale = float(10**decimals)
+    arr = np.fromiter(
+        (
+            round(lat * scale) * _COORD_KEY_STRIDE + (round(lon * scale) + _COORD_KEY_LON_OFFSET)
+            for lat, lon in coords
+        ),
+        dtype=np.int64,
+        count=len(coords),
+    )
+    return arr
+
+
+def _match_coord_keys(
+    lat_values: Any,
+    lon_values: Any,
+    target_keys: np.ndarray,
+    decimals: int = 5,
+) -> np.ndarray:
+    """Return a boolean NumPy mask where finite (lat, lon) pairs match target_keys."""
+    if target_keys.size == 0:
+        return np.zeros(len(lat_values), dtype=bool)
+    keys, finite_mask = _encode_coord_keys(lat_values, lon_values, decimals=decimals)
+    mask = np.zeros(len(keys), dtype=bool)
+    if finite_mask.any():
+        mask[finite_mask] = np.isin(keys[finite_mask], target_keys)
+    return mask
+
+
+def _normalize_rgba_series(series: pd.Series, fallback_rgba: list[int]) -> list[list[int]]:
+    """Normalize a Series of RGB/RGBA values into 4-channel integer lists without per-row loops."""
+    n = len(series)
+    if n == 0:
+        return []
+    raw_values = series.tolist()
+    first = raw_values[0]
+    if (
+        isinstance(first, list)
+        and len(first) == 4
+        and all(type(ch) is int for ch in first)
+        and all(c is first for c in raw_values)
+    ):
+        return [first] * n
+
+    arr: np.ndarray | None
+    try:
+        arr = np.asarray(raw_values, dtype=np.int64)
+    except (TypeError, ValueError):
+        arr = None
+
+    if arr is not None and arr.ndim == 2 and arr.shape[0] == n and arr.shape[1] >= 3:
+        if arr.shape[1] >= 4:
+            return arr[:, :4].tolist()
+        alpha = np.full((n, 1), int(fallback_rgba[3]), dtype=np.int64)
+        return np.hstack((arr[:, :3], alpha)).tolist()
+
+    fallback_copy = [int(v) for v in fallback_rgba]
+    fallback_alpha = fallback_copy[3]
+    result: list[list[int]] = []
+    for color in raw_values:
+        if isinstance(color, (list, tuple, np.ndarray)) and len(color) >= 4:
+            result.append([int(color[0]), int(color[1]), int(color[2]), int(color[3])])
+        elif isinstance(color, (list, tuple, np.ndarray)) and len(color) == 3:
+            result.append([int(color[0]), int(color[1]), int(color[2]), fallback_alpha])
+        else:
+            result.append(list(fallback_copy))
+    return result
+
+
+def _blend_arc_colors_rgba(
+    raw_colors: pd.Series,
+    norm: pd.Series,
+    arc_min_alpha: int,
+    arc_max_alpha: int,
+    fallback_arc: list[int],
+) -> list[list[int]]:
+    """Apply normalized alpha weights to arc source colors using vectorized NumPy ops."""
+    n = len(raw_colors)
+    if n == 0:
+        return []
+    raw_list = raw_colors.tolist()
+    alpha_arr = (
+        arc_min_alpha
+        + norm.to_numpy(dtype=np.float64, copy=False) * (arc_max_alpha - arc_min_alpha)
+    ).astype(np.int64)
+
+    arr: np.ndarray | None
+    try:
+        arr = np.asarray(raw_list, dtype=np.int64)
+    except (TypeError, ValueError):
+        arr = None
+
+    if arr is not None and arr.ndim == 2 and arr.shape[0] == n and arr.shape[1] >= 3:
+        return np.column_stack((arr[:, :3], alpha_arr)).tolist()
+
+    fallback_copy = [int(v) for v in fallback_arc]
+    return [
+        [int(c[0]), int(c[1]), int(c[2]), int(a)]
+        if isinstance(c, (list, tuple, np.ndarray)) and len(c) >= 3
+        else list(fallback_copy)
+        for c, a in zip(raw_list, alpha_arr.tolist(), strict=True)
+    ]
+
+
+def _extract_arc_target_keys_from_layer(arc_layer: pdk.Layer | None) -> np.ndarray:
+    """Extract unique int64 (target_lat, target_lon) keys from an ArcLayer."""
+    if arc_layer is None:
+        return np.empty(0, dtype=np.int64)
+    arc_data = getattr(arc_layer, "data", None)
+    if isinstance(arc_data, pd.DataFrame):
+        if arc_data.empty or not {"target_lon", "target_lat"}.issubset(arc_data.columns):
+            return np.empty(0, dtype=np.int64)
+        keys, finite_mask = _encode_coord_keys(arc_data["target_lat"], arc_data["target_lon"])
+        return np.unique(keys[finite_mask]) if finite_mask.any() else np.empty(0, dtype=np.int64)
+    if isinstance(arc_data, list) and arc_data:
+        t_lats = [row.get("target_lat") for row in arc_data if isinstance(row, Mapping)]
+        t_lons = [row.get("target_lon") for row in arc_data if isinstance(row, Mapping)]
+        if not t_lats:
+            return np.empty(0, dtype=np.int64)
+        keys, finite_mask = _encode_coord_keys(t_lats, t_lons)
+        return np.unique(keys[finite_mask]) if finite_mask.any() else np.empty(0, dtype=np.int64)
+    return np.empty(0, dtype=np.int64)
+
+
 def _ensure_arc_target_chargers_included(
     charger_render: pd.DataFrame | None,
     chargers_df: pd.DataFrame | None,
@@ -442,48 +595,27 @@ def _ensure_arc_target_chargers_included(
         ),
         None,
     )
-    if arc_layer is None:
+    target_keys = _extract_arc_target_keys_from_layer(arc_layer)
+    if target_keys.size == 0:
         return charger_render
 
-    arc_data = getattr(arc_layer, "data", None)
-    if not isinstance(arc_data, pd.DataFrame) or arc_data.empty:
-        return charger_render
-    if not {"target_lon", "target_lat"}.issubset(arc_data.columns):
-        return charger_render
-
-    target_coords = set(
-        zip(
-            pd.to_numeric(arc_data["target_lon"], errors="coerce").round(5),
-            pd.to_numeric(arc_data["target_lat"], errors="coerce").round(5),
-            strict=True,
-        )
-    )
-    if not target_coords:
-        return charger_render
-
-    existing_coords: set[tuple[float, float]] = set()
     if charger_render is not None and not charger_render.empty:
-        existing_coords = set(
-            zip(
-                pd.to_numeric(charger_render["lon"], errors="coerce").round(5),
-                pd.to_numeric(charger_render["lat"], errors="coerce").round(5),
-                strict=True,
-            )
+        existing_keys, existing_finite = _encode_coord_keys(
+            charger_render["lat"], charger_render["lon"]
         )
+        missing_keys = (
+            np.setdiff1d(target_keys, existing_keys[existing_finite], assume_unique=False)
+            if existing_finite.any()
+            else target_keys
+        )
+    else:
+        missing_keys = target_keys
 
-    missing_coords = target_coords - existing_coords
-    if not missing_coords:
+    if missing_keys.size == 0:
         return charger_render
 
-    all_coords = list(
-        zip(
-            pd.to_numeric(chargers_df["lon"], errors="coerce").round(5),
-            pd.to_numeric(chargers_df["lat"], errors="coerce").round(5),
-            strict=True,
-        )
-    )
-    match_mask = [coord in missing_coords for coord in all_coords]
-    if not any(match_mask):
+    match_mask = _match_coord_keys(chargers_df["lat"], chargers_df["lon"], missing_keys)
+    if not match_mask.any():
         return charger_render
 
     restored = chargers_df.loc[match_mask]
@@ -537,15 +669,11 @@ def _ensure_priority_candidates_included(
     if not priority_coords:
         return cand_render
 
-    all_coords = list(
-        zip(
-            pd.to_numeric(candidates_df["source_lat"], errors="coerce").round(5),
-            pd.to_numeric(candidates_df["source_lon"], errors="coerce").round(5),
-            strict=True,
-        )
+    priority_keys = _coord_tuples_to_keys(priority_coords)
+    match_mask = _match_coord_keys(
+        candidates_df["source_lat"], candidates_df["source_lon"], priority_keys
     )
-    match_mask = [coord in priority_coords for coord in all_coords]
-    if not any(match_mask):
+    if not match_mask.any():
         return cand_render
 
     priority_rows = candidates_df.loc[match_mask]
@@ -558,6 +686,94 @@ def _ensure_priority_candidates_included(
         .drop_duplicates(subset=["source_lat", "source_lon"], keep="first")
         .copy()
     )
+
+
+def _build_arc_layer_from_sorted_df(
+    sorted_arc_df: pd.DataFrame,
+    sort_col: str,
+    cap: int,
+    basemap_style: str,
+) -> tuple[pdk.Layer, int, int]:
+    """Build a projected ArcLayer from a pre-filtered, pre-sorted arc DataFrame."""
+    sampled_count = 0
+    if len(sorted_arc_df) > cap:
+        arc_df = sorted_arc_df.iloc[:cap].copy()
+        sampled_count = len(arc_df)
+    else:
+        arc_df = sorted_arc_df.copy()
+
+    scores = pd.to_numeric(arc_df[sort_col], errors="coerce").fillna(0.0)
+    s_min, s_max = float(scores.min()), float(scores.max())
+    norm = (
+        (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
+    )
+
+    palette = get_basemap_palette(basemap_style)
+    arc_min_alpha = int(palette["arc_min_alpha"])
+    arc_max_alpha = max(arc_min_alpha, 240)
+    fallback_arc = list(palette["arc_critical_rgba"])
+
+    arc_df["arc_width"] = (1.1 + norm * 3.9).round(2)
+    arc_df["arc_height"] = (0.35 + norm * 0.90).round(2)
+    arc_df["arc_color"] = _blend_arc_colors_rgba(
+        arc_df["arc_color"],
+        norm,
+        arc_min_alpha=arc_min_alpha,
+        arc_max_alpha=arc_max_alpha,
+        fallback_arc=fallback_arc,
+    )
+
+    arc_layer_df = _project_layer_df(
+        arc_df,
+        ARC_LAYER_COLUMNS,
+        required_visual_columns=ARC_LAYER_COLUMNS,
+        layer_id="charger_distance_arcs",
+    )
+
+    layer = pdk.Layer(
+        "ArcLayer",
+        id="charger_distance_arcs",
+        data=arc_layer_df,
+        get_source_position=["source_lon", "source_lat"],
+        get_target_position=["target_lon", "target_lat"],
+        get_source_color="arc_color",
+        get_target_color="arc_target_color",
+        get_width="arc_width",
+        width_min_pixels=1,
+        width_max_pixels=5,
+        get_height="arc_height",
+        get_tilt=12,
+        pickable=False,
+        auto_highlight=False,
+    )
+    return layer, len(arc_layer_df), sampled_count
+
+
+def _prepare_valid_sorted_arc_df(
+    candidates_df: pd.DataFrame,
+    is_stress_mode: bool,
+) -> tuple[pd.DataFrame, str]:
+    """Filter valid arc endpoints and sort descending by priority column."""
+    arc_df = _filter_valid_arc_endpoints(candidates_df)
+    sort_col = (
+        "suitability_score"
+        if "suitability_score" in arc_df.columns
+        else ("real_grid_stress" if is_stress_mode else "dist_miles")
+    )
+    if arc_df.empty:
+        return arc_df, sort_col
+    keep_cols = [
+        "source_lon",
+        "source_lat",
+        "target_lon",
+        "target_lat",
+        "arc_color",
+        "arc_target_color",
+    ]
+    if sort_col not in keep_cols and sort_col in arc_df.columns:
+        keep_cols.append(sort_col)
+    slim_sorted = arc_df[keep_cols].sort_values(sort_col, ascending=False).reset_index(drop=True)
+    return slim_sorted, sort_col
 
 
 def _append_guarded_arc_layer(
@@ -592,82 +808,30 @@ def _append_guarded_arc_layer(
         lod_notes["arcs_guarded"] = True
         return
 
-    arc_df = _filter_valid_arc_endpoints(candidates_df)
+    arc_df, sort_col = _prepare_valid_sorted_arc_df(candidates_df, is_stress_mode=is_stress_mode)
     if arc_df.empty:
         return
 
-    sort_col = (
-        "suitability_score"
-        if "suitability_score" in arc_df.columns
-        else ("real_grid_stress" if is_stress_mode else "dist_miles")
-    )
-
-    arc_df = arc_df.sort_values(sort_col, ascending=False).copy()
     priority_coords = _extract_coord_set(selected_site, pinned_sites)
     if priority_coords:
-        arc_coords = list(
-            zip(
-                pd.to_numeric(arc_df["source_lat"], errors="coerce").round(5),
-                pd.to_numeric(arc_df["source_lon"], errors="coerce").round(5),
-                strict=True,
-            )
-        )
-        is_priority = pd.Series([c in priority_coords for c in arc_coords], index=arc_df.index)
+        priority_keys = _coord_tuples_to_keys(priority_coords)
+        is_priority = _match_coord_keys(arc_df["source_lat"], arc_df["source_lon"], priority_keys)
         if is_priority.any():
             arc_df = pd.concat(
                 [arc_df.loc[is_priority], arc_df.loc[~is_priority]], ignore_index=True
             )
+
     cap = min(max(1, int(top_n_arcs)), MAX_FORCED_ARCS) if force_arcs else max(1, int(top_n_arcs))
-    if len(arc_df) > cap:
-        arc_df = arc_df.iloc[:cap].copy()
-        lod_notes["arcs_sampled"] = len(arc_df)
-
-    scores = pd.to_numeric(arc_df[sort_col], errors="coerce").fillna(0.0)
-    s_min, s_max = float(scores.min()), float(scores.max())
-    norm = (
-        (scores - s_min) / (s_max - s_min) if s_max > s_min else pd.Series(0.6, index=arc_df.index)
-    )
-
-    palette = get_basemap_palette(basemap_style)
-    arc_min_alpha = int(palette["arc_min_alpha"])
-    arc_max_alpha = max(arc_min_alpha, 240)
-    fallback_arc = list(palette["arc_critical_rgba"])
-
-    arc_df["arc_width"] = (1.1 + norm * 3.9).round(2)
-    arc_df["arc_height"] = (0.35 + norm * 0.90).round(2)
-    arc_df["arc_color"] = [
-        [c[0], c[1], c[2], int(arc_min_alpha + n * (arc_max_alpha - arc_min_alpha))]
-        if isinstance(c, (list, tuple)) and len(c) >= 3
-        else list(fallback_arc)
-        for c, n in zip(arc_df["arc_color"], norm, strict=True)
-    ]
-
-    arc_layer_df = _project_layer_df(
+    layer, rendered_count, sampled_count = _build_arc_layer_from_sorted_df(
         arc_df,
-        ARC_LAYER_COLUMNS,
-        required_visual_columns=ARC_LAYER_COLUMNS,
-        layer_id="charger_distance_arcs",
+        sort_col=sort_col,
+        cap=cap,
+        basemap_style=basemap_style,
     )
-
-    layers.append(
-        pdk.Layer(
-            "ArcLayer",
-            id="charger_distance_arcs",
-            data=arc_layer_df,
-            get_source_position=["source_lon", "source_lat"],
-            get_target_position=["target_lon", "target_lat"],
-            get_source_color="arc_color",
-            get_target_color="arc_target_color",
-            get_width="arc_width",
-            width_min_pixels=1,
-            width_max_pixels=5,
-            get_height="arc_height",
-            get_tilt=12,
-            pickable=False,
-            auto_highlight=False,
-        )
-    )
-    lod_notes["arcs_rendered"] = len(arc_layer_df)
+    if sampled_count:
+        lod_notes["arcs_sampled"] = sampled_count
+    layers.append(layer)
+    lod_notes["arcs_rendered"] = rendered_count
 
 
 def _append_pinned_sites_highlight_layer(
@@ -800,6 +964,481 @@ def _append_selected_site_beacon_layer(
     lod_notes["selected_rendered"] = 1
 
 
+@dataclass(frozen=True)
+class _StaticBaseLayersPayload:
+    """Cached static PyDeck base layers and compact metadata for dynamic overlay merging."""
+
+    is_density_mode: bool
+    transmission_layer: pdk.Layer | None
+    density_layer: pdk.Layer | None
+    arc_layer: pdk.Layer | None
+    candidate_layer: pdk.Layer | None
+    candidate_layer_type: str | None
+    charger_halo_layer: pdk.Layer | None
+    charger_core_layer: pdk.Layer | None
+    cand_coord_keys: np.ndarray
+    charger_coord_keys: np.ndarray
+    valid_sorted_arc_df: pd.DataFrame | None
+    arc_sort_col: str | None
+    arc_cap: int
+    lod_notes: dict[str, Any]
+
+
+def _frame_cache_signature(df: pd.DataFrame | None) -> tuple[Any, ...]:
+    """Return a lightweight O(1) structural fingerprint for direct callers without an explicit key."""
+    if df is None or df.empty:
+        return ("empty",)
+    cols = tuple(str(c) for c in df.columns)
+    probe_cols = (
+        df.columns[0],
+        "suitability_score",
+        "real_grid_stress",
+        "dist_miles",
+        "voltage",
+        "source_lat",
+        "lat",
+        "pillar_color",
+        "color_core",
+        "color",
+    )
+    samples: list[tuple[str, Any, Any]] = []
+    seen: set[str] = set()
+    for col in probe_cols:
+        col_name = str(col)
+        if col_name in seen or col not in df.columns:
+            continue
+        seen.add(col_name)
+        first_v = df[col].iloc[0]
+        last_v = df[col].iloc[-1]
+        samples.append(
+            (
+                col_name,
+                repr(first_v) if isinstance(first_v, (list, dict, np.ndarray)) else first_v,
+                repr(last_v) if isinstance(last_v, (list, dict, np.ndarray)) else last_v,
+            )
+        )
+    return (len(df), cols, tuple(samples))
+
+
+def _build_viewport_dataset_cache_key(
+    trans_df: pd.DataFrame | None,
+    candidates_df: pd.DataFrame | None,
+    chargers_df: pd.DataFrame | None,
+) -> tuple[Any, ...]:
+    """Build an O(1) fallback dataset cache key when callers omit base_layer_cache_key."""
+    return (
+        _frame_cache_signature(trans_df),
+        _frame_cache_signature(candidates_df),
+        _frame_cache_signature(chargers_df),
+    )
+
+
+def _normalize_focus_point_key(
+    focus_point: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    if focus_point is None:
+        return None
+    return (round(float(focus_point[0]), 6), round(float(focus_point[1]), 6))
+
+
+def _build_candidate_pdk_layer(
+    data: pd.DataFrame | list[dict[str, Any]],
+    *,
+    use_scatter: bool,
+) -> pdk.Layer:
+    if use_scatter:
+        return pdk.Layer(
+            "ScatterplotLayer",
+            id="candidate_sites",
+            data=data,
+            get_position=["source_lon", "source_lat"],
+            filled=True,
+            get_fill_color="pillar_color",
+            radius_units="meters",
+            get_radius=180,
+            radius_min_pixels=4,
+            radius_max_pixels=9,
+            pickable=True,
+            auto_highlight=True,
+        )
+    return pdk.Layer(
+        "ColumnLayer",
+        id="candidate_sites",
+        data=data,
+        get_position=["source_lon", "source_lat"],
+        get_elevation="elevation",
+        elevation_scale=1,
+        radius=45,
+        radius_scale=1,
+        radius_min_pixels=4,
+        radius_max_pixels=12,
+        disk_resolution=12,
+        get_fill_color="pillar_color",
+        extruded=True,
+        pickable=True,
+        auto_highlight=True,
+    )
+
+
+def _build_charger_halo_pdk_layer(data: pd.DataFrame | list[dict[str, Any]]) -> pdk.Layer:
+    return pdk.Layer(
+        "ScatterplotLayer",
+        id="charger_halo",
+        data=data,
+        get_position=["lon", "lat"],
+        filled=False,
+        stroked=True,
+        get_line_color="color_halo",
+        get_line_width=1.5,
+        line_width_units="pixels",
+        line_width_min_pixels=1,
+        line_width_max_pixels=2,
+        radius_units="meters",
+        get_radius=350,
+        radius_min_pixels=5,
+        radius_max_pixels=11,
+        pickable=False,
+    )
+
+
+def _build_charger_core_pdk_layer(data: pd.DataFrame | list[dict[str, Any]]) -> pdk.Layer:
+    return pdk.Layer(
+        "ScatterplotLayer",
+        id="charger_core",
+        data=data,
+        get_position=["lon", "lat"],
+        filled=True,
+        get_fill_color="color_core",
+        radius_units="meters",
+        get_radius=140,
+        radius_min_pixels=5,
+        radius_max_pixels=10,
+        pickable=True,
+        auto_highlight=True,
+    )
+
+
+@st.cache_data(
+    ttl=MAP_LAYER_CACHE_TTL,
+    max_entries=MAP_LAYER_CACHE_MAX_ENTRIES,
+    show_spinner=False,
+)
+def _build_static_viewport_base_layers_cached(
+    dataset_cache_key: tuple[Any, ...],
+    show_transmission: bool,
+    show_arcs: bool,
+    show_candidates: bool,
+    show_chargers: bool,
+    is_transmission_backbone_zoom: bool,
+    is_coarse_hex_zoom: bool,
+    render_mode: str,
+    is_stress_mode: bool,
+    hex_radius_m: int,
+    hex_elevation_scale: float,
+    top_n_arcs: int,
+    uncapped_all_points: bool,
+    force_arcs: bool,
+    focus_point: tuple[float, float] | None,
+    basemap_style: str,
+    effective_max_safe_arcs: int,
+    _trans_df: pd.DataFrame,
+    _candidates_df: pd.DataFrame,
+    _chargers_df: pd.DataFrame,
+) -> _StaticBaseLayersPayload:
+    """Build and cache static PyDeck base layers without volatile selection/pin state."""
+    del dataset_cache_key  # Used solely as a lightweight Streamlit cache key.
+    lod_notes: dict[str, Any] = {
+        "candidates_rendered": 0,
+        "chargers_rendered": 0,
+        "transmission_rendered": 0,
+        "arcs_rendered": 0,
+        "arcs_sampled": 0,
+        "pinned_rendered": 0,
+        "selected_rendered": 0,
+        "bucketed": False,
+        "arcs_guarded": False,
+        "halos_guarded": False,
+        "mode": render_mode,
+    }
+
+    is_uncapped_point_mode = bool(
+        uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)"
+    )
+
+    transmission_layer: pdk.Layer | None = None
+    if show_transmission and _trans_df is not None and not _trans_df.empty:
+        trans_render = _trans_df
+        if (
+            is_transmission_backbone_zoom
+            and not is_uncapped_point_mode
+            and "voltage" in trans_render.columns
+        ):
+            backbone = trans_render[trans_render["voltage"] >= 230]
+            if not backbone.empty:
+                trans_render = backbone
+        if len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
+            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP]
+        trans_layer_df = _project_layer_df(
+            trans_render,
+            TRANSMISSION_LAYER_COLUMNS,
+            required_visual_columns=TRANSMISSION_LAYER_COLUMNS,
+            layer_id="transmission_lines_layer",
+        )
+        lod_notes["transmission_rendered"] = len(trans_layer_df)
+        transmission_layer = pdk.Layer(
+            "PathLayer",
+            id="transmission_lines_layer",
+            data=trans_layer_df,
+            get_path="path",
+            get_color="color",
+            width_units="pixels",
+            width_scale=1,
+            width_min_pixels=1.5,
+            width_max_pixels=5,
+            get_width="width",
+            pickable=False,
+        )
+
+    def _build_base_arcs(
+        arc_source_df: pd.DataFrame | None,
+        effective_top_n: int,
+    ) -> tuple[pdk.Layer | None, pd.DataFrame | None, str | None, int]:
+        cap = (
+            min(max(1, int(effective_top_n)), MAX_FORCED_ARCS)
+            if force_arcs
+            else max(1, int(effective_top_n))
+        )
+        if not (
+            show_arcs and show_candidates and arc_source_df is not None and not arc_source_df.empty
+        ):
+            return None, None, None, cap
+        required = {
+            "source_lon",
+            "source_lat",
+            "target_lon",
+            "target_lat",
+            "arc_color",
+            "arc_target_color",
+        }
+        if not required.issubset(arc_source_df.columns):
+            return None, None, None, cap
+        if len(arc_source_df) > MAX_SAFE_ARCS and not force_arcs:
+            lod_notes["arcs_guarded"] = True
+            return None, None, None, cap
+
+        valid_sorted, sort_col = _prepare_valid_sorted_arc_df(
+            arc_source_df, is_stress_mode=is_stress_mode
+        )
+        if valid_sorted.empty:
+            return None, valid_sorted, sort_col, cap
+
+        layer, rendered_count, sampled_count = _build_arc_layer_from_sorted_df(
+            valid_sorted,
+            sort_col=sort_col,
+            cap=cap,
+            basemap_style=basemap_style,
+        )
+        if sampled_count:
+            lod_notes["arcs_sampled"] = sampled_count
+        lod_notes["arcs_rendered"] = rendered_count
+        return layer, valid_sorted, sort_col, cap
+
+    # Full-dataset aggregated density views (ZERO rows dropped)
+    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
+        density_df = _build_all_points_density_df(
+            candidates_df=_candidates_df,
+            chargers_df=_chargers_df,
+            show_candidates=show_candidates,
+            show_chargers=show_chargers,
+            is_stress_mode=is_stress_mode,
+        )
+        lod_notes["candidates_rendered"] = (
+            len(_candidates_df) if (show_candidates and _candidates_df is not None) else 0
+        )
+        lod_notes["chargers_rendered"] = (
+            len(_chargers_df) if (show_chargers and _chargers_df is not None) else 0
+        )
+
+        density_layer: pdk.Layer | None = None
+        if not density_df.empty:
+            if render_mode == "HexagonLayer (All Points)":
+                zoom_radius = (
+                    hex_radius_m if is_coarse_hex_zoom else max(350, int(hex_radius_m * 0.45))
+                )
+                density_layer = pdk.Layer(
+                    "HexagonLayer",
+                    id="all_points_hexagon",
+                    data=density_df,
+                    get_position=["lon", "lat"],
+                    get_elevation_weight="weight",
+                    get_color_weight="weight",
+                    elevation_scale=hex_elevation_scale,
+                    elevation_range=[0, 1200],
+                    extruded=True,
+                    radius=zoom_radius,
+                    coverage=0.78,
+                    pickable=True,
+                    auto_highlight=True,
+                )
+            else:
+                density_layer = pdk.Layer(
+                    "HeatmapLayer",
+                    id="all_points_heatmap",
+                    data=density_df,
+                    get_position=["lon", "lat"],
+                    get_weight="weight",
+                    radius_pixels=22,
+                    intensity=1.1,
+                    threshold=0.05,
+                    opacity=0.82,
+                )
+
+        arc_layer, valid_sorted_arc_df, arc_sort_col, arc_cap = _build_base_arcs(
+            _candidates_df, top_n_arcs
+        )
+        return _StaticBaseLayersPayload(
+            is_density_mode=True,
+            transmission_layer=transmission_layer,
+            density_layer=density_layer,
+            arc_layer=arc_layer,
+            candidate_layer=None,
+            candidate_layer_type=None,
+            charger_halo_layer=None,
+            charger_core_layer=None,
+            cand_coord_keys=np.empty(0, dtype=np.int64),
+            charger_coord_keys=np.empty(0, dtype=np.int64),
+            valid_sorted_arc_df=valid_sorted_arc_df,
+            arc_sort_col=arc_sort_col,
+            arc_cap=arc_cap,
+            lod_notes=lod_notes,
+        )
+
+    # Point/Column views (bucketed LOD default or uncapped all points)
+    if is_uncapped_point_mode:
+        cand_render = _candidates_df
+        charger_render = _chargers_df
+        lod_notes["bucketed"] = False
+    else:
+        cand_render, cand_bucketed = _bucket_points_for_lod(
+            _candidates_df,
+            lat_col="source_lat",
+            lon_col="source_lon",
+            max_rows=LOD_CANDIDATE_RENDER_CAP,
+            priority_col=(
+                "suitability_score"
+                if _candidates_df is not None and "suitability_score" in _candidates_df.columns
+                else (
+                    "real_grid_stress"
+                    if _candidates_df is not None and "real_grid_stress" in _candidates_df.columns
+                    else None
+                )
+            ),
+            focus_point=focus_point,
+        )
+        charger_render, chg_bucketed = _bucket_points_for_lod(
+            _chargers_df,
+            lat_col="lat",
+            lon_col="lon",
+            max_rows=LOD_CHARGER_RENDER_CAP,
+            focus_point=focus_point,
+        )
+        lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
+
+    effective_top_n_arcs = (
+        min(int(top_n_arcs), 350)
+        if (is_uncapped_point_mode and cand_render is not None and len(cand_render) > 5000)
+        else int(top_n_arcs)
+    )
+
+    arc_layer, valid_sorted_arc_df, arc_sort_col, arc_cap = _build_base_arcs(
+        cand_render, effective_top_n_arcs
+    )
+
+    if show_chargers and lod_notes["bucketed"] and arc_layer is not None:
+        charger_render = _ensure_arc_target_chargers_included(
+            charger_render=charger_render,
+            chargers_df=_chargers_df,
+            layers=[arc_layer],
+        )
+
+    cand_coord_keys = np.empty(0, dtype=np.int64)
+    candidate_layer: pdk.Layer | None = None
+    candidate_layer_type: str | None = None
+    if show_candidates and cand_render is not None and not cand_render.empty:
+        lod_notes["candidates_rendered"] = len(cand_render)
+        if {"source_lat", "source_lon"}.issubset(cand_render.columns):
+            c_keys, c_finite = _encode_coord_keys(
+                cand_render["source_lat"], cand_render["source_lon"]
+            )
+            cand_coord_keys = c_keys[c_finite] if c_finite.any() else np.empty(0, dtype=np.int64)
+
+        use_scatter = len(cand_render) > effective_max_safe_arcs
+        cand_layer_df = _project_layer_df(
+            cand_render,
+            CANDIDATE_LAYER_COLUMNS,
+            required_visual_columns=(
+                CANDIDATE_SCATTER_REQUIRED_COLUMNS
+                if use_scatter
+                else CANDIDATE_COLUMN_REQUIRED_COLUMNS
+            ),
+            layer_id="candidate_sites",
+        )
+        candidate_layer_type = "ScatterplotLayer" if use_scatter else "ColumnLayer"
+        candidate_layer = _build_candidate_pdk_layer(cand_layer_df, use_scatter=use_scatter)
+
+    charger_coord_keys = np.empty(0, dtype=np.int64)
+    charger_halo_layer: pdk.Layer | None = None
+    charger_core_layer: pdk.Layer | None = None
+    if show_chargers and charger_render is not None and not charger_render.empty:
+        lod_notes["chargers_rendered"] = len(charger_render)
+        if {"lat", "lon"}.issubset(charger_render.columns):
+            h_keys, h_finite = _encode_coord_keys(charger_render["lat"], charger_render["lon"])
+            charger_coord_keys = h_keys[h_finite] if h_finite.any() else np.empty(0, dtype=np.int64)
+
+        palette = get_basemap_palette(basemap_style)
+        default_core_rgba = [int(v) for v in palette["hub_rgba"]]
+        default_halo_rgba = [int(v) for v in palette["hub_halo_rgba"]]
+
+        core_df = _project_layer_df(
+            charger_render,
+            CHARGER_CORE_LAYER_COLUMNS,
+            required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
+            layer_id="charger_core",
+        )
+        core_df["color_core"] = _normalize_rgba_series(core_df["color_core"], default_core_rgba)
+
+        if len(core_df) <= MAX_HALO_CHARGERS:
+            halo_df = _project_layer_df(
+                charger_render,
+                CHARGER_HALO_LAYER_COLUMNS,
+                required_visual_columns=CHARGER_HALO_LAYER_COLUMNS,
+                layer_id="charger_halo",
+            )
+            halo_df["color_halo"] = _normalize_rgba_series(halo_df["color_halo"], default_halo_rgba)
+            charger_halo_layer = _build_charger_halo_pdk_layer(halo_df)
+        else:
+            lod_notes["halos_guarded"] = True
+
+        charger_core_layer = _build_charger_core_pdk_layer(core_df)
+
+    return _StaticBaseLayersPayload(
+        is_density_mode=False,
+        transmission_layer=transmission_layer,
+        density_layer=None,
+        arc_layer=arc_layer,
+        candidate_layer=candidate_layer,
+        candidate_layer_type=candidate_layer_type,
+        charger_halo_layer=charger_halo_layer,
+        charger_core_layer=charger_core_layer,
+        cand_coord_keys=cand_coord_keys,
+        charger_coord_keys=charger_coord_keys,
+        valid_sorted_arc_df=valid_sorted_arc_df,
+        arc_sort_col=arc_sort_col,
+        arc_cap=arc_cap,
+        lod_notes=lod_notes,
+    )
+
+
 def build_viewport_deck_layers(
     trans_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -820,314 +1459,266 @@ def build_viewport_deck_layers(
     pinned_sites: Sequence[Mapping[str, Any]] | None = None,
     basemap_style: str = DEFAULT_BASEMAP_STYLE,
     selected_site: Mapping[str, Any] | None = None,
+    *,
+    base_layer_cache_key: tuple[Any, ...] | None = None,
 ) -> tuple[list[pdk.Layer], dict[str, Any]]:
+    ngs_mod = sys.modules.get("national_grid_simulator")
+    effective_max_safe_arcs = (
+        int(getattr(ngs_mod, "MAX_SAFE_ARCS", MAX_SAFE_ARCS))
+        if ngs_mod is not None
+        else MAX_SAFE_ARCS
+    )
+    dataset_cache_key = (
+        base_layer_cache_key
+        if base_layer_cache_key is not None
+        else _build_viewport_dataset_cache_key(trans_df, candidates_df, chargers_df)
+    )
+    normalized_focus_point = _normalize_focus_point_key(focus_point)
+
+    base = _build_static_viewport_base_layers_cached(
+        dataset_cache_key=dataset_cache_key,
+        show_transmission=bool(show_transmission),
+        show_arcs=bool(show_arcs),
+        show_candidates=bool(show_candidates),
+        show_chargers=bool(show_chargers),
+        is_transmission_backbone_zoom=bool(zoom < 6.5),
+        is_coarse_hex_zoom=bool(zoom < 7),
+        render_mode=str(render_mode),
+        is_stress_mode=bool(is_stress_mode),
+        hex_radius_m=int(hex_radius_m),
+        hex_elevation_scale=float(hex_elevation_scale),
+        top_n_arcs=int(top_n_arcs),
+        uncapped_all_points=bool(uncapped_all_points),
+        force_arcs=bool(force_arcs),
+        focus_point=normalized_focus_point,
+        basemap_style=str(basemap_style),
+        effective_max_safe_arcs=effective_max_safe_arcs,
+        _trans_df=trans_df,
+        _candidates_df=candidates_df,
+        _chargers_df=chargers_df,
+    )
+
+    lod_notes = dict(base.lod_notes)
+    arc_layer = base.arc_layer
+    candidate_layer = base.candidate_layer
+    charger_halo_layer = base.charger_halo_layer
+    charger_core_layer = base.charger_core_layer
+
+    priority_coords = _extract_coord_set(selected_site, pinned_sites)
+    priority_keys = (
+        _coord_tuples_to_keys(priority_coords) if priority_coords else np.empty(0, dtype=np.int64)
+    )
+
+    restored_cand_rows: pd.DataFrame | None = None
+    if (
+        not base.is_density_mode
+        and priority_keys.size > 0
+        and candidates_df is not None
+        and not candidates_df.empty
+        and {"source_lat", "source_lon"}.issubset(candidates_df.columns)
+    ):
+        missing_priority_keys = (
+            np.setdiff1d(priority_keys, base.cand_coord_keys, assume_unique=False)
+            if base.cand_coord_keys.size > 0
+            else priority_keys
+        )
+        if missing_priority_keys.size > 0:
+            missing_mask = _match_coord_keys(
+                candidates_df["source_lat"],
+                candidates_df["source_lon"],
+                missing_priority_keys,
+            )
+            if missing_mask.any():
+                restored_cand_rows = candidates_df.loc[missing_mask].drop_duplicates(
+                    subset=["source_lat", "source_lon"], keep="first"
+                )
+                if show_candidates:
+                    existing_records = (
+                        list(candidate_layer.data)
+                        if candidate_layer is not None and isinstance(candidate_layer.data, list)
+                        else []
+                    )
+                    new_total = len(existing_records) + len(restored_cand_rows)
+                    use_scatter = new_total > effective_max_safe_arcs
+                    restored_proj = _project_layer_df(
+                        restored_cand_rows,
+                        CANDIDATE_LAYER_COLUMNS,
+                        required_visual_columns=(
+                            CANDIDATE_SCATTER_REQUIRED_COLUMNS
+                            if use_scatter
+                            else CANDIDATE_COLUMN_REQUIRED_COLUMNS
+                        ),
+                        layer_id="candidate_sites",
+                    )
+                    merged_records = [
+                        *restored_proj.to_dict(orient="records"),
+                        *existing_records,
+                    ]
+                    candidate_layer = _build_candidate_pdk_layer(
+                        merged_records, use_scatter=use_scatter
+                    )
+                    lod_notes["candidates_rendered"] = len(merged_records)
+
+    arc_layer_updated = False
+    if (
+        priority_keys.size > 0
+        and show_arcs
+        and show_candidates
+        and not lod_notes["arcs_guarded"]
+        and base.arc_sort_col is not None
+    ):
+        sort_col = base.arc_sort_col
+        merged_arc_source = base.valid_sorted_arc_df
+        has_restored_arcs = False
+        if restored_cand_rows is not None and not restored_cand_rows.empty:
+            required_arc_cols = {
+                "source_lon",
+                "source_lat",
+                "target_lon",
+                "target_lat",
+                "arc_color",
+                "arc_target_color",
+            }
+            if required_arc_cols.issubset(restored_cand_rows.columns):
+                restored_arcs, _ = _prepare_valid_sorted_arc_df(
+                    restored_cand_rows, is_stress_mode=is_stress_mode
+                )
+                if not restored_arcs.empty:
+                    has_restored_arcs = True
+                    if merged_arc_source is None or merged_arc_source.empty:
+                        merged_arc_source = restored_arcs
+                    else:
+                        merged_arc_source = pd.concat(
+                            [restored_arcs, merged_arc_source], ignore_index=True
+                        )
+
+        if merged_arc_source is not None and not merged_arc_source.empty:
+            is_priority = _match_coord_keys(
+                merged_arc_source["source_lat"],
+                merged_arc_source["source_lon"],
+                priority_keys,
+            )
+            needs_arc_rebuild = has_restored_arcs
+            if not needs_arc_rebuild and is_priority.any():
+                # Only rebuild if a priority arc falls outside the already-rendered top arc_cap rows
+                # or needs promotion when the arc layer is sampled.
+                if len(merged_arc_source) > base.arc_cap:
+                    if is_priority[base.arc_cap :].any():
+                        needs_arc_rebuild = True
+            if needs_arc_rebuild:
+                promoted_arc_df = (
+                    pd.concat(
+                        [
+                            merged_arc_source.loc[is_priority],
+                            merged_arc_source.loc[~is_priority],
+                        ],
+                        ignore_index=True,
+                    )
+                    if is_priority.any()
+                    else merged_arc_source
+                )
+                arc_layer, rendered_count, sampled_count = _build_arc_layer_from_sorted_df(
+                    promoted_arc_df,
+                    sort_col=sort_col,
+                    cap=base.arc_cap,
+                    basemap_style=basemap_style,
+                )
+                lod_notes["arcs_rendered"] = rendered_count
+                lod_notes["arcs_sampled"] = sampled_count
+                arc_layer_updated = True
+
+    if (
+        not base.is_density_mode
+        and arc_layer_updated
+        and arc_layer is not None
+        and show_chargers
+        and lod_notes["bucketed"]
+        and chargers_df is not None
+        and not chargers_df.empty
+        and {"lon", "lat"}.issubset(chargers_df.columns)
+    ):
+        target_keys = _extract_arc_target_keys_from_layer(arc_layer)
+        missing_charger_keys = (
+            np.setdiff1d(target_keys, base.charger_coord_keys, assume_unique=False)
+            if base.charger_coord_keys.size > 0
+            else target_keys
+        )
+        if missing_charger_keys.size > 0:
+            missing_chg_mask = _match_coord_keys(
+                chargers_df["lat"], chargers_df["lon"], missing_charger_keys
+            )
+            if missing_chg_mask.any():
+                restored_chargers = chargers_df.loc[missing_chg_mask].drop_duplicates(
+                    subset=["lon", "lat"], keep="first"
+                )
+                palette = get_basemap_palette(basemap_style)
+                default_core_rgba = [int(v) for v in palette["hub_rgba"]]
+                default_halo_rgba = [int(v) for v in palette["hub_halo_rgba"]]
+
+                existing_core_records = (
+                    list(charger_core_layer.data)
+                    if charger_core_layer is not None and isinstance(charger_core_layer.data, list)
+                    else []
+                )
+                restored_core_df = _project_layer_df(
+                    restored_chargers,
+                    CHARGER_CORE_LAYER_COLUMNS,
+                    required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
+                    layer_id="charger_core",
+                )
+                restored_core_df["color_core"] = _normalize_rgba_series(
+                    restored_core_df["color_core"], default_core_rgba
+                )
+                merged_core_records = [
+                    *existing_core_records,
+                    *restored_core_df.to_dict(orient="records"),
+                ]
+                charger_core_layer = _build_charger_core_pdk_layer(merged_core_records)
+                lod_notes["chargers_rendered"] = len(merged_core_records)
+
+                if len(merged_core_records) <= MAX_HALO_CHARGERS:
+                    existing_halo_records = (
+                        list(charger_halo_layer.data)
+                        if charger_halo_layer is not None
+                        and isinstance(charger_halo_layer.data, list)
+                        else []
+                    )
+                    restored_halo_df = _project_layer_df(
+                        restored_chargers,
+                        CHARGER_HALO_LAYER_COLUMNS,
+                        required_visual_columns=CHARGER_HALO_LAYER_COLUMNS,
+                        layer_id="charger_halo",
+                    )
+                    restored_halo_df["color_halo"] = _normalize_rgba_series(
+                        restored_halo_df["color_halo"], default_halo_rgba
+                    )
+                    merged_halo_records = [
+                        *existing_halo_records,
+                        *restored_halo_df.to_dict(orient="records"),
+                    ]
+                    charger_halo_layer = _build_charger_halo_pdk_layer(merged_halo_records)
+                    lod_notes["halos_guarded"] = False
+                else:
+                    charger_halo_layer = None
+                    lod_notes["halos_guarded"] = True
+
     layers: list[pdk.Layer] = []
-    lod_notes: dict[str, Any] = {
-        "candidates_rendered": 0,
-        "chargers_rendered": 0,
-        "transmission_rendered": 0,
-        "arcs_rendered": 0,
-        "arcs_sampled": 0,
-        "pinned_rendered": 0,
-        "selected_rendered": 0,
-        "bucketed": False,
-        "arcs_guarded": False,
-        "halos_guarded": False,
-        "mode": render_mode,
-    }
-
-    is_uncapped_point_mode = bool(
-        uncapped_all_points or render_mode == "Uncapped Scatter / Columns (All Points)"
-    )
-
-    if show_transmission and not trans_df.empty:
-        trans_render = trans_df
-        if zoom < 6.5 and not is_uncapped_point_mode and "voltage" in trans_render.columns:
-            backbone = trans_render[trans_render["voltage"] >= 230]
-            if not backbone.empty:
-                trans_render = backbone
-        if len(trans_render) > LOD_TRANSMISSION_RENDER_CAP:
-            trans_render = trans_render.iloc[:LOD_TRANSMISSION_RENDER_CAP]
-        trans_layer_df = _project_layer_df(
-            trans_render,
-            TRANSMISSION_LAYER_COLUMNS,
-            required_visual_columns=TRANSMISSION_LAYER_COLUMNS,
-            layer_id="transmission_lines_layer",
-        )
-        lod_notes["transmission_rendered"] = len(trans_layer_df)
-        layers.append(
-            pdk.Layer(
-                "PathLayer",
-                id="transmission_lines_layer",
-                data=trans_layer_df,
-                get_path="path",
-                get_color="color",
-                width_units="pixels",
-                width_scale=1,
-                width_min_pixels=1.5,
-                width_max_pixels=5,
-                get_width="width",
-                pickable=False,
-            )
-        )
-
-    # Full-dataset aggregated density views (ZERO rows dropped)
-    if render_mode in ("HexagonLayer (All Points)", "HeatmapLayer (All Points)"):
-        density_df = _build_all_points_density_df(
-            candidates_df=candidates_df,
-            chargers_df=chargers_df,
-            show_candidates=show_candidates,
-            show_chargers=show_chargers,
-            is_stress_mode=is_stress_mode,
-        )
-        lod_notes["candidates_rendered"] = len(candidates_df) if show_candidates else 0
-        lod_notes["chargers_rendered"] = len(chargers_df) if show_chargers else 0
-
-        if not density_df.empty:
-            if render_mode == "HexagonLayer (All Points)":
-                zoom_radius = hex_radius_m if zoom < 7 else max(350, int(hex_radius_m * 0.45))
-                layers.append(
-                    pdk.Layer(
-                        "HexagonLayer",
-                        id="all_points_hexagon",
-                        data=density_df,
-                        get_position=["lon", "lat"],
-                        get_elevation_weight="weight",
-                        get_color_weight="weight",
-                        elevation_scale=hex_elevation_scale,
-                        elevation_range=[0, 1200],
-                        extruded=True,
-                        radius=zoom_radius,
-                        coverage=0.78,
-                        pickable=True,
-                        auto_highlight=True,
-                    )
-                )
-            else:
-                layers.append(
-                    pdk.Layer(
-                        "HeatmapLayer",
-                        id="all_points_heatmap",
-                        data=density_df,
-                        get_position=["lon", "lat"],
-                        get_weight="weight",
-                        radius_pixels=22,
-                        intensity=1.1,
-                        threshold=0.05,
-                        opacity=0.82,
-                    )
-                )
-
-        _append_guarded_arc_layer(
-            layers=layers,
-            candidates_df=candidates_df,
-            show_arcs=show_arcs,
-            show_candidates=show_candidates,
-            force_arcs=force_arcs,
-            lod_notes=lod_notes,
-            top_n_arcs=top_n_arcs,
-            is_stress_mode=is_stress_mode,
-            basemap_style=basemap_style,
-            selected_site=selected_site,
-            pinned_sites=pinned_sites,
-        )
-        _append_pinned_sites_highlight_layer(
-            layers, pinned_sites, lod_notes, basemap_style=basemap_style
-        )
-        _append_selected_site_beacon_layer(
-            layers, selected_site, lod_notes, basemap_style=basemap_style
-        )
-        return layers, lod_notes
-
-    # Point/Column views (bucketed LOD default or uncapped all points)
-    if is_uncapped_point_mode:
-        cand_render = candidates_df
-        charger_render = chargers_df
-        lod_notes["bucketed"] = False
+    if base.transmission_layer is not None:
+        layers.append(base.transmission_layer)
+    if base.is_density_mode:
+        if base.density_layer is not None:
+            layers.append(base.density_layer)
+        if arc_layer is not None:
+            layers.append(arc_layer)
     else:
-        cand_render, cand_bucketed = _bucket_points_for_lod(
-            candidates_df,
-            lat_col="source_lat",
-            lon_col="source_lon",
-            max_rows=LOD_CANDIDATE_RENDER_CAP,
-            priority_col=(
-                "suitability_score"
-                if "suitability_score" in candidates_df.columns
-                else ("real_grid_stress" if "real_grid_stress" in candidates_df.columns else None)
-            ),
-            focus_point=focus_point,
-        )
-        charger_render, chg_bucketed = _bucket_points_for_lod(
-            chargers_df,
-            lat_col="lat",
-            lon_col="lon",
-            max_rows=LOD_CHARGER_RENDER_CAP,
-            focus_point=focus_point,
-        )
-        lod_notes["bucketed"] = bool(cand_bucketed or chg_bucketed)
-
-    cand_render = _ensure_priority_candidates_included(
-        cand_render=cand_render,
-        candidates_df=candidates_df,
-        selected_site=selected_site,
-        pinned_sites=pinned_sites,
-    )
-
-    effective_top_n_arcs = (
-        min(int(top_n_arcs), 350)
-        if (is_uncapped_point_mode and cand_render is not None and len(cand_render) > 5000)
-        else int(top_n_arcs)
-    )
-
-    _append_guarded_arc_layer(
-        layers=layers,
-        candidates_df=cand_render,
-        show_arcs=show_arcs,
-        show_candidates=show_candidates,
-        force_arcs=force_arcs,
-        lod_notes=lod_notes,
-        top_n_arcs=effective_top_n_arcs,
-        is_stress_mode=is_stress_mode,
-        basemap_style=basemap_style,
-        selected_site=selected_site,
-        pinned_sites=pinned_sites,
-    )
-
-    if show_chargers and lod_notes["bucketed"]:
-        charger_render = _ensure_arc_target_chargers_included(
-            charger_render=charger_render,
-            chargers_df=chargers_df,
-            layers=layers,
-        )
-
-    if show_candidates and cand_render is not None and not cand_render.empty:
-        lod_notes["candidates_rendered"] = len(cand_render)
-        ngs_mod = sys.modules.get("national_grid_simulator")
-        effective_max_safe_arcs = (
-            getattr(ngs_mod, "MAX_SAFE_ARCS", MAX_SAFE_ARCS)
-            if ngs_mod is not None
-            else MAX_SAFE_ARCS
-        )
-        if len(cand_render) > effective_max_safe_arcs:
-            cand_layer_df = _project_layer_df(
-                cand_render,
-                CANDIDATE_LAYER_COLUMNS,
-                required_visual_columns=CANDIDATE_SCATTER_REQUIRED_COLUMNS,
-                layer_id="candidate_sites",
-            )
-            layers.append(
-                pdk.Layer(
-                    "ScatterplotLayer",
-                    id="candidate_sites",
-                    data=cand_layer_df,
-                    get_position=["source_lon", "source_lat"],
-                    filled=True,
-                    get_fill_color="pillar_color",
-                    radius_units="meters",
-                    get_radius=180,
-                    radius_min_pixels=4,
-                    radius_max_pixels=9,
-                    pickable=True,
-                    auto_highlight=True,
-                )
-            )
-        else:
-            cand_layer_df = _project_layer_df(
-                cand_render,
-                CANDIDATE_LAYER_COLUMNS,
-                required_visual_columns=CANDIDATE_COLUMN_REQUIRED_COLUMNS,
-                layer_id="candidate_sites",
-            )
-            layers.append(
-                pdk.Layer(
-                    "ColumnLayer",
-                    id="candidate_sites",
-                    data=cand_layer_df,
-                    get_position=["source_lon", "source_lat"],
-                    get_elevation="elevation",
-                    elevation_scale=1,
-                    radius=45,
-                    radius_scale=1,
-                    radius_min_pixels=4,
-                    radius_max_pixels=12,
-                    disk_resolution=12,
-                    get_fill_color="pillar_color",
-                    extruded=True,
-                    pickable=True,
-                    auto_highlight=True,
-                )
-            )
-
-    if show_chargers and charger_render is not None and not charger_render.empty:
-        lod_notes["chargers_rendered"] = len(charger_render)
-        palette = get_basemap_palette(basemap_style)
-        default_core_rgba = [int(v) for v in palette["hub_rgba"]]
-        default_halo_rgba = [int(v) for v in palette["hub_halo_rgba"]]
-
-        def _resolve_rgba(color: Any, fallback_rgba: list[int]) -> list[int]:
-            if isinstance(color, (list, tuple, np.ndarray)) and len(color) >= 4:
-                return [int(color[0]), int(color[1]), int(color[2]), int(color[3])]
-            if isinstance(color, (list, tuple, np.ndarray)) and len(color) == 3:
-                return [int(color[0]), int(color[1]), int(color[2]), fallback_rgba[3]]
-            return list(fallback_rgba)
-
-        core_df = _project_layer_df(
-            charger_render,
-            CHARGER_CORE_LAYER_COLUMNS,
-            required_visual_columns=CHARGER_CORE_REQUIRED_COLUMNS,
-            layer_id="charger_core",
-        )
-        core_df["color_core"] = [_resolve_rgba(c, default_core_rgba) for c in core_df["color_core"]]
-
-        if len(core_df) <= MAX_HALO_CHARGERS:
-            halo_df = _project_layer_df(
-                charger_render,
-                CHARGER_HALO_LAYER_COLUMNS,
-                required_visual_columns=CHARGER_HALO_LAYER_COLUMNS,
-                layer_id="charger_halo",
-            )
-            halo_df["color_halo"] = [
-                _resolve_rgba(c, default_halo_rgba) for c in halo_df["color_halo"]
-            ]
-            layers.append(
-                pdk.Layer(
-                    "ScatterplotLayer",
-                    id="charger_halo",
-                    data=halo_df,
-                    get_position=["lon", "lat"],
-                    filled=False,
-                    stroked=True,
-                    get_line_color="color_halo",
-                    get_line_width=1.5,
-                    line_width_units="pixels",
-                    line_width_min_pixels=1,
-                    line_width_max_pixels=2,
-                    radius_units="meters",
-                    get_radius=350,
-                    radius_min_pixels=5,
-                    radius_max_pixels=11,
-                    pickable=False,
-                )
-            )
-        else:
-            lod_notes["halos_guarded"] = True
-
-        layers.append(
-            pdk.Layer(
-                "ScatterplotLayer",
-                id="charger_core",
-                data=core_df,
-                get_position=["lon", "lat"],
-                filled=True,
-                get_fill_color="color_core",
-                radius_units="meters",
-                get_radius=140,
-                radius_min_pixels=5,
-                radius_max_pixels=10,
-                pickable=True,
-                auto_highlight=True,
-            )
-        )
+        if arc_layer is not None:
+            layers.append(arc_layer)
+        if candidate_layer is not None:
+            layers.append(candidate_layer)
+        if charger_halo_layer is not None:
+            layers.append(charger_halo_layer)
+        if charger_core_layer is not None:
+            layers.append(charger_core_layer)
 
     _append_pinned_sites_highlight_layer(
         layers, pinned_sites, lod_notes, basemap_style=basemap_style
