@@ -1264,3 +1264,144 @@ def test_fetch_loads_for_iso_codes_enforces_batch_deadline_when_worker_hangs():
     finally:
         release_hung.set()
         clear_last_good_iso_loads()
+
+
+def test_redact_eia_secret_scrubs_query_bounded_key_param():
+    """redact_eia_secret scrubs ?key= and &key= query params without corrupting unrelated words."""
+    census_marker = "CENSUS+KEY/999"
+    text = (
+        "403 Client Error: Forbidden for url: "
+        f"https://api.census.gov/data/2024/acs/acs5?get=NAME&key={census_marker}&monkey=keepme"
+    )
+    redacted = redact_eia_secret(text, census_marker)
+    assert census_marker not in redacted
+    assert "&key=[REDACTED]" in redacted
+    assert "monkey=keepme" in redacted
+
+    first_param = "https://api.census.gov/data/2024/acs/acs5?key=TOP_SECRET_123&get=NAME"
+    redacted_first = redact_eia_secret(first_param)
+    assert "TOP_SECRET_123" not in redacted_first
+    assert "?key=[REDACTED]&get=NAME" in redacted_first
+
+
+def test_federal_benchmarks_redact_api_keys_in_errors_and_debug_logs(monkeypatch, caplog):
+    """HTTP 403 failures in federal_benchmarks never leak API keys into notes, provenance, or logs."""
+    import logging
+    from urllib.parse import quote, urlencode
+
+    from grid_domain import federal_benchmarks as fb
+
+    afdc_marker = "AFDC_INERT+KEY/001"
+    openei_marker = "OPENEI_INERT+KEY/002"
+    eia_marker = "EIA_INERT+KEY/003"
+    census_marker = "CENSUS_INERT+KEY/004"
+
+    class _Mock403Session:
+        def get(self, url, params=None, headers=None, timeout=None):
+            query = urlencode(params or {}, doseq=True)
+            full_url = f"{url}?{query}" if query else url
+            resp = requests.Response()
+            resp.status_code = 403
+            resp.reason = "Forbidden"
+            resp.url = full_url
+            return resp
+
+    session_403 = _Mock403Session()
+
+    with caplog.at_level(logging.DEBUG, logger="grid_domain.federal_benchmarks"):
+        comp = fb.fetch_competitive_landscape(
+            39.7392,
+            -104.9903,
+            nrel_api_key=afdc_marker,
+            allow_live_api=True,
+            session=session_403,
+        )
+        assert comp.status == "UNAVAILABLE"
+        assert afdc_marker not in comp.notes
+        assert quote(afdc_marker, safe="") not in comp.notes
+        assert "[REDACTED]" in comp.notes
+
+        monkeypatch.setenv("NREL_API_KEY", afdc_marker)
+        monkeypatch.setenv("OPENEI_API_KEY", openei_marker)
+        monkeypatch.setenv("EIA_API_KEY", eia_marker)
+        monkeypatch.setenv("CENSUS_API_KEY", census_marker)
+        intel = fb.evaluate_site_federal_intelligence(
+            {
+                "site_title": "Test Site",
+                "lat": 39.7392,
+                "lon": -104.9903,
+                "county_fips": "08031",
+                "state_abbr": "ZZ",
+            },
+            allow_live_api=True,
+            session=session_403,
+        )
+        assert afdc_marker not in intel.competition.notes
+        assert quote(afdc_marker, safe="") not in intel.competition.notes
+        for item in intel.provenance:
+            for marker in (afdc_marker, openei_marker, eia_marker, census_marker):
+                assert marker not in item.notes
+                assert quote(marker, safe="") not in item.notes
+
+        fb.fetch_site_tariff(
+            39.7392,
+            -104.9903,
+            state_abbr="ZZ",
+            allow_live_api=True,
+            openei_api_key=openei_marker,
+            eia_api_key=eia_marker,
+            session=session_403,
+        )
+        fb.fetch_county_acs_context(
+            "08031",
+            allow_live_api=True,
+            census_api_key=census_marker,
+            session=session_403,
+        )
+
+    debug_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "grid_domain.federal_benchmarks"
+    ]
+    assert debug_logs, "Expected debug logs from failed federal benchmark HTTP 403 lookups"
+    for marker in (afdc_marker, openei_marker, eia_marker, census_marker):
+        encoded = quote(marker, safe="")
+        assert all(marker not in msg and encoded not in msg for msg in debug_logs)
+
+
+def test_federal_benchmarks_standalone_fallback_redactor(monkeypatch):
+    """Standalone loading of federal_benchmarks.py works without grid_domain.iso and redacts keys."""
+    import builtins
+    import importlib.util
+    import sys
+
+    real_import = builtins.__import__
+
+    def _blocking_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "grid_domain.iso" or (name == "grid_domain" and "iso" in (fromlist or ())):
+            raise ImportError("Simulated standalone CI environment without grid_domain.iso")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    module_path = REPO_ROOT / "grid_domain" / "federal_benchmarks.py"
+    spec = importlib.util.spec_from_file_location("_test_standalone_fb", module_path)
+    assert spec is not None and spec.loader is not None
+    standalone_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = standalone_mod
+    try:
+        spec.loader.exec_module(standalone_mod)
+        secret = "STANDALONE+SECRET/42"
+        sample = (
+            f"403 for https://example.gov/api?api_key=LEAK1&key={secret}&monkey=ok "
+            f"and {secret} and STANDALONE%2BSECRET%2F42"
+        )
+        redacted = standalone_mod._redact_api_secret(sample, secret)
+        assert "LEAK1" not in redacted
+        assert secret not in redacted
+        assert "STANDALONE%2BSECRET%2F42" not in redacted
+        assert "api_key=[REDACTED]" in redacted
+        assert "&key=[REDACTED]" in redacted
+        assert "monkey=ok" in redacted
+    finally:
+        sys.modules.pop(spec.name, None)

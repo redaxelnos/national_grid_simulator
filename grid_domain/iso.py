@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import numpy as np
 import requests
@@ -45,7 +45,7 @@ EIA_BACKGROUND_MAX_RETRIES = 1
 EIA_BACKGROUND_BACKOFFS: tuple[float, ...] = (0.25,)
 EIA_FAILURE_RETRY_COOLDOWN_SECONDS = 60.0
 _EIA_PLACEHOLDER_KEY = "YOUR_EIA_API_KEY_HERE"
-_API_KEY_QUERY_RE = re.compile(r"(api_key=)[^&\s'\"]+", re.IGNORECASE)
+_API_KEY_QUERY_RE = re.compile(r"((?:[?&]key|api_key)=)[^&\s'\"]+", re.IGNORECASE)
 _KNOWN_ISO_CODES: frozenset[str] = frozenset(data["code"] for data in ISO_FOOTPRINTS.values())
 
 DEFAULT_EIA_CONNECT_TIMEOUT_SECONDS: float = 2.0
@@ -175,14 +175,14 @@ def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
 
 
 def redact_eia_secret(text: str, secret: str | None = None) -> str:
-    """Scrub EIA API keys and api_key query parameters from error or log strings."""
+    """Scrub API keys and api_key/key query parameters from error or log strings."""
     redacted = _API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text or "")
     clean_secret = str(secret).strip() if secret else ""
     if clean_secret:
         redacted = redacted.replace(clean_secret, "[REDACTED]")
-        encoded_secret = quote(clean_secret, safe="")
-        if encoded_secret != clean_secret:
-            redacted = redacted.replace(encoded_secret, "[REDACTED]")
+        for encoded_secret in (quote(clean_secret, safe=""), quote_plus(clean_secret)):
+            if encoded_secret != clean_secret:
+                redacted = redacted.replace(encoded_secret, "[REDACTED]")
     return redacted
 
 
