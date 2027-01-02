@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -39,10 +40,13 @@ from shortlist_utils import (  # noqa: E402
     enrich_dataframe_with_financials,
     export_shortlist_csv,
     export_shortlist_geojson,
+    lookup_row_with_index_by_key,
     make_site_key,
 )
 from simulator.url_state import (  # noqa: E402
     MAX_SHARE_URL_LENGTH,
+    PENDING_URL_PINS_STATE_KEY,
+    PENDING_URL_SITE_STATE_KEY,
     URL_WARNINGS_STATE_KEY,
     build_share_query_params,
     build_share_url,
@@ -577,4 +581,208 @@ def test_site_and_comparison_html_briefs_surface_demand_charges_and_dynamic_disc
     assert (
         "Utility peak demand charges are set to $0.00/kW-mo across all compared sites"
         in comp_zero_html
+    )
+
+
+def test_resolve_pending_url_selections_duplicate_keys_and_non_default_index():
+    dup_ranked_df = pd.DataFrame(
+        [
+            {
+                "site_title": "Duplicate Hub",
+                "site_name": "Duplicate Hub",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "suitability_score": 71.0,
+                "rank": 1,
+            },
+            {
+                "site_title": "Duplicate Hub",
+                "site_name": "Duplicate Hub",
+                "source_lat": 40.4406,
+                "source_lon": -79.9959,
+                "suitability_score": 96.5,
+                "rank": 2,
+            },
+        ],
+        index=[101, 202],
+    )
+    dup_key = make_site_key(dup_ranked_df.iloc[0].to_dict())
+
+    # lookup_row_with_index_by_key returns the FIRST matching (index_label, row_dict)
+    first_match = lookup_row_with_index_by_key(dup_ranked_df, dup_key)
+    assert first_match is not None
+    idx_label, row_dict = first_match
+    assert idx_label == 101
+    assert row_dict["suitability_score"] == 71.0
+    assert row_dict["rank"] == 1
+
+    # Edge-case safety for None, empty DataFrame, and blank/non-string keys
+    assert lookup_row_with_index_by_key(None, dup_key) is None
+    assert lookup_row_with_index_by_key(pd.DataFrame(), dup_key) is None
+    assert lookup_row_with_index_by_key(dup_ranked_df, "   ") is None
+
+    # Duplicate key with missing titles: pins keep LAST match, pending_site keeps FIRST match
+    no_title_ranked = pd.DataFrame(
+        [
+            {"source_lat": 40.4406, "source_lon": -79.9959, "suitability_score": 60.0},
+            {"source_lat": 40.4406, "source_lon": -79.9959, "suitability_score": 88.0},
+        ],
+        index=["cand-alpha", "cand-beta"],
+    )
+    unknown_key = make_site_key(no_title_ranked.iloc[0].to_dict())
+    assert unknown_key == "unknown site|40.44060|-79.99590"
+
+    session_state: dict = {
+        COMPARISON_BASKET_STATE_KEY: [],
+        PENDING_URL_PINS_STATE_KEY: [unknown_key],
+        PENDING_URL_SITE_STATE_KEY: unknown_key,
+    }
+    warnings = resolve_pending_url_selections(session_state, no_title_ranked, pd.DataFrame())
+    assert warnings == []
+    # Pins use keep="last"
+    assert len(session_state[COMPARISON_BASKET_STATE_KEY]) == 1
+    assert session_state[COMPARISON_BASKET_STATE_KEY][0]["suitability_score"] == 88.0
+    # Selected site uses first match and preserves non-default index in fallback title
+    expected_id = "candidate:Candidate Site #cand-alpha:40.44060:-79.99590"
+    assert session_state["nat_keyboard_site_selector"] == expected_id
+    assert session_state["national_site_selected_id"] == expected_id
+    assert session_state["national_site_source"] == "selector"
+
+
+def test_resolve_pending_url_selections_charger_selection_and_missing_titles():
+    chargers_df = pd.DataFrame(
+        [
+            {
+                "site_title": "Turnpike Fast Plaza",
+                "station_name": "Turnpike Station",
+                "lat": 40.12345,
+                "lon": -79.54321,
+            },
+            {
+                "site_title": None,
+                "station_name": "Station Name Fallback",
+                "lat": 41.25000,
+                "lon": -80.75000,
+            },
+            {
+                "site_title": "",
+                "station_name": None,
+                "lat": 42.50000,
+                "lon": -81.12500,
+            },
+        ],
+        index=[10, 25, 42],
+    )
+
+    # 1. Charger with explicit site_title (uses lat/lon instead of source_lat/source_lon)
+    charger_key_1 = make_site_key(chargers_df.iloc[0].to_dict())
+    state_1: dict = {PENDING_URL_SITE_STATE_KEY: charger_key_1}
+    assert resolve_pending_url_selections(state_1, pd.DataFrame(), chargers_df) == []
+    assert state_1["nat_keyboard_site_selector"] == "charger:Turnpike Fast Plaza:40.12345:-79.54321"
+    assert state_1["national_site_selected_id"] == "charger:Turnpike Fast Plaza:40.12345:-79.54321"
+    assert state_1["national_site_source"] == "selector"
+
+    # 2. Charger with missing site_title falls back to station_name in catalog ID
+    charger_key_2 = make_site_key(chargers_df.iloc[1].to_dict())
+    assert charger_key_2 == "unknown site|41.25000|-80.75000"
+    state_2: dict = {PENDING_URL_SITE_STATE_KEY: charger_key_2}
+    assert resolve_pending_url_selections(state_2, None, chargers_df) == []
+    assert (
+        state_2["nat_keyboard_site_selector"] == "charger:Station Name Fallback:41.25000:-80.75000"
+    )
+
+    # 3. Charger with neither site_title nor station_name falls back to Active Hub #{idx}
+    charger_key_3 = make_site_key(chargers_df.iloc[2].to_dict())
+    state_3: dict = {PENDING_URL_SITE_STATE_KEY: charger_key_3}
+    assert resolve_pending_url_selections(state_3, None, chargers_df) == []
+    assert state_3["nat_keyboard_site_selector"] == "charger:Active Hub #42:42.50000:-81.12500"
+
+    # 4. None DataFrames emit warnings cleanly without raising
+    state_none: dict = {
+        COMPARISON_BASKET_STATE_KEY: [],
+        PENDING_URL_PINS_STATE_KEY: [charger_key_1],
+        PENDING_URL_SITE_STATE_KEY: charger_key_1,
+    }
+    none_warnings = resolve_pending_url_selections(state_none, None, None)
+    assert len(none_warnings) == 2
+    assert any("pinned finalist" in w for w in none_warnings)
+    assert any("Selected site" in w for w in none_warnings)
+
+
+def test_resolve_pending_url_selections_never_calls_to_dict_or_iterrows(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    n = 2000
+    ranked_df = pd.DataFrame(
+        {
+            "site_name": [f"Candidate {i:04d}" for i in range(n)],
+            "site_title": [f"Candidate {i:04d}" for i in range(n)],
+            "source_lat": [35.0 + i * 0.001 for i in range(n)],
+            "source_lon": [-100.0 + i * 0.001 for i in range(n)],
+            "suitability_score": [float(i % 100) for i in range(n)],
+        },
+        index=[10_000 + i for i in range(n)],
+    )
+    chargers_df = pd.DataFrame(
+        {
+            "site_title": [f"Charger Hub {i:04d}" for i in range(n)],
+            "station_name": [f"Charger Hub {i:04d}" for i in range(n)],
+            "lat": [30.0 + i * 0.001 for i in range(n)],
+            "lon": [-95.0 + i * 0.001 for i in range(n)],
+        },
+        index=[20_000 + i for i in range(n)],
+    )
+
+    pin_positions = (0, 400, 999, 1500, 1999)
+    pin_keys = [
+        make_site_key(
+            {
+                "site_title": ranked_df["site_title"].iat[pos],
+                "source_lat": ranked_df["source_lat"].iat[pos],
+                "source_lon": ranked_df["source_lon"].iat[pos],
+            }
+        )
+        for pos in pin_positions
+    ]
+    selected_candidate_key = pin_keys[2]
+    selected_charger_key = make_site_key(
+        {
+            "site_title": chargers_df["site_title"].iat[1750],
+            "lat": chargers_df["lat"].iat[1750],
+            "lon": chargers_df["lon"].iat[1750],
+        }
+    )
+
+    def _forbid_to_dict(self, *args, **kwargs):
+        raise AssertionError("DataFrame.to_dict() must not be called in URL selection resolution")
+
+    def _forbid_iterrows(self, *args, **kwargs):
+        raise AssertionError("DataFrame.iterrows() must not be called in URL selection resolution")
+
+    monkeypatch.setattr(pd.DataFrame, "to_dict", _forbid_to_dict)
+    monkeypatch.setattr(pd.DataFrame, "iterrows", _forbid_iterrows)
+
+    # Candidate site + 5 pins resolution
+    candidate_state: dict = {
+        COMPARISON_BASKET_STATE_KEY: [],
+        PENDING_URL_PINS_STATE_KEY: pin_keys,
+        PENDING_URL_SITE_STATE_KEY: selected_candidate_key,
+    }
+    assert resolve_pending_url_selections(candidate_state, ranked_df, chargers_df) == []
+    assert len(candidate_state[COMPARISON_BASKET_STATE_KEY]) == 5
+    assert [s["site_title"] for s in candidate_state[COMPARISON_BASKET_STATE_KEY]] == [
+        f"Candidate {pos:04d}" for pos in pin_positions
+    ]
+    assert candidate_state["nat_keyboard_site_selector"] == (
+        "candidate:Candidate 0999:35.99900:-99.00100"
+    )
+
+    # Charger site fallback resolution
+    charger_state: dict = {
+        COMPARISON_BASKET_STATE_KEY: [],
+        PENDING_URL_SITE_STATE_KEY: selected_charger_key,
+    }
+    assert resolve_pending_url_selections(charger_state, ranked_df, chargers_df) == []
+    assert charger_state["nat_keyboard_site_selector"] == (
+        "charger:Charger Hub 1750:31.75000:-93.25000"
     )
