@@ -1839,8 +1839,16 @@ def evaluate_site_federal_intelligence(
 
     tract_geoid = str(site.get("tract_geoid") or "").strip()
     county_fips = _extract_county_fips_from_tract(tract_geoid)
+    if not county_fips:
+        raw_county = str(site.get("county_fips") or "").strip()
+        if raw_county.isdigit() and len(raw_county) == 5:
+            county_fips = raw_county
     state_abbr = STATE_FIPS_TO_ABBR.get(county_fips[:2], "") if len(county_fips) == 5 else ""
-    county_name = ""
+    if not state_abbr:
+        raw_state = str(site.get("state_abbr") or "").strip().upper()
+        if len(raw_state) == 2 and raw_state in STATE_FIPS_TO_ABBR.values():
+            state_abbr = raw_state
+    county_name = str(site.get("county_name") or "").strip()
 
     if (
         not county_fips

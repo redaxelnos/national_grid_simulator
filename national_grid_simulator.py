@@ -9,6 +9,7 @@ import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pandas as pd
 import psycopg2
@@ -43,7 +44,14 @@ from a11y_helpers import (
     render_semantic_list,
     render_viz_summary,
 )
-from custom_sites import MAX_CUSTOM_UPLOAD_SITES
+from custom_sites import (
+    MAX_CUSTOM_UPLOAD_SITES,
+    SAMPLE_CUSTOM_SITES_CSV,
+    build_buffered_bounding_polygon,
+    parse_uploaded_file,
+    serialize_custom_points_payload,
+    validate_custom_sites,
+)
 from grid_domain import (
     ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
     CONTROL_CUSTOM_BOUNDARY,
@@ -218,6 +226,7 @@ from simulator import (
     MAX_HALO_CHARGERS,
     MAX_SAFE_ARCS,
     MAX_TRANSMISSION_ROWS,
+    OFFLINE_UNAVAILABLE_LABEL,
     PDK_STYLE_MAP,
     URL_WARNINGS_STATE_KEY,
     _build_site_index_cached,
@@ -234,6 +243,7 @@ from simulator import (
     canonicalize_polygon_geojson,
     clear_focus_state,
     compute_zoom_for_bounds,
+    enrich_custom_sites_offline,
     fetch_custom_sites_dataset,
     fetch_real_time_grid_load,
     fetch_regional_dataset,
@@ -565,6 +575,39 @@ def _build_pydeck_widget_key(
     return f"national_map_{digest}"
 
 
+def _load_bundled_offline_sample_sites() -> tuple[
+    Any, str, pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str]
+]:
+    """Load and locally enrich the bundled 8-site sample for offline exploration."""
+    parsed = parse_uploaded_file(
+        SAMPLE_CUSTOM_SITES_CSV.encode("utf-8"),
+        "sample_custom_sites.csv",
+    )
+    validated = validate_custom_sites(
+        parsed,
+        name_col="site_name",
+        lat_col="lat",
+        lon_col="lon",
+    )
+    sample_polygon = build_buffered_bounding_polygon(validated.valid_df)
+    sample_points_json = serialize_custom_points_payload(validated.valid_df)
+    sample_df, sample_chargers_df, sample_trans_df, sample_tract_ok, sample_trunc, _ = (
+        enrich_custom_sites_offline(
+            sample_points_json,
+            candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+        )
+    )
+    return (
+        sample_polygon,
+        sample_points_json,
+        sample_df,
+        sample_chargers_df,
+        sample_trans_df,
+        sample_tract_ok,
+        sample_trunc,
+    )
+
+
 def render_app() -> None:
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
@@ -756,6 +799,9 @@ def render_app() -> None:
     chg_cap = FULL_ISO_CHARGER_CAP if sidebar_state.full_iso_mode else MAX_CHARGER_ROWS
     trans_cap = FULL_ISO_TRANSMISSION_CAP if sidebar_state.full_iso_mode else MAX_TRANSMISSION_ROWS
     truncated_layers: list[str] = []
+
+    offline_mode = False
+    offline_sample_active = False
 
     spinner_label = (
         "Enriching uploaded custom sites against EV chargers, transmission lines, and census tracts..."
@@ -968,6 +1014,15 @@ def render_app() -> None:
                 truncated_layers.extend(trans_trunc)
             else:
                 trans_df = pd.DataFrame()
+
+            if not df.empty and "data_mode" in df.columns and (df["data_mode"] == "offline").any():
+                offline_mode = True
+                st.warning(
+                    "📡 **Offline Mode Active:** `DATABASE_URL` is not configured. Scoring uploaded "
+                    "custom sites with bundled local federal datasets (tract eligibility, county cost "
+                    "indices, and state commercial rates). PostGIS transmission lines and EV charger "
+                    "proximity layers are unavailable offline."
+                )
         except psycopg2.pool.PoolError:
             _finalize_primary_telemetry()
             alert_live.announce("Database connection pool is currently exhausted.")
@@ -987,22 +1042,58 @@ def render_app() -> None:
             if isinstance(exc, RuntimeError) and str(exc) == "MISSING_DATABASE_URL":
                 alert_live.announce("DATABASE_URL secret is not configured.")
                 st.warning(
-                    "⚠️ Spatial database is running in degraded mode because `DATABASE_URL` is not configured in Streamlit secrets."
+                    "📡 **Offline Mode Active:** `DATABASE_URL` is not configured in Streamlit "
+                    "secrets. Loaded the bundled 8-site sample using local federal datasets "
+                    "(`tract_eligibility.csv.gz`, `county_cost_indices.csv.gz`, "
+                    "`state_commercial_rates.json`). Use **Upload Custom Sites** in the sidebar "
+                    "to score your own CSV or GeoJSON sites offline."
                 )
             else:
                 logger.exception("Database query failed")
                 alert_live.announce("Unable to load spatial grid data right now.")
                 st.error("Unable to load spatial grid data right now. Please try again later.")
-            if st.button("Retry Connection", key="retry_db_connection"):
-                reset_db_connection()
-                st.session_state.pop("_loaded_regional_with_trans", None)
-                st.session_state.pop("_loaded_regional_no_trans", None)
-                st.session_state.pop("_loaded_custom_with_trans", None)
-                st.session_state.pop("_loaded_custom_no_trans", None)
-                st.cache_resource.clear()
-                st.cache_data.clear()
-                st.rerun()
-            st.stop()
+                st.info(
+                    "📡 **Offline Mode Fallback:** Switched to bundled local federal datasets "
+                    "while PostGIS is unreachable. PostGIS transmission lines and EV charger "
+                    "proximity layers are unavailable offline."
+                )
+                if st.button("Retry Connection", key="retry_db_connection"):
+                    reset_db_connection()
+                    st.session_state.pop("_loaded_regional_with_trans", None)
+                    st.session_state.pop("_loaded_regional_no_trans", None)
+                    st.session_state.pop("_loaded_custom_with_trans", None)
+                    st.session_state.pop("_loaded_custom_no_trans", None)
+                    st.cache_resource.clear()
+                    st.cache_data.clear()
+                    st.rerun()
+
+            offline_mode = True
+            if input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None:
+                (
+                    df,
+                    chargers_df,
+                    trans_df,
+                    tract_table_available,
+                    site_trunc,
+                    _,
+                ) = enrich_custom_sites_offline(
+                    custom_points_json,
+                    candidate_cap=MAX_CUSTOM_UPLOAD_SITES,
+                )
+                truncated_layers.extend(site_trunc)
+            else:
+                (
+                    active_polygon,
+                    custom_points_json,
+                    df,
+                    chargers_df,
+                    trans_df,
+                    tract_table_available,
+                    site_trunc,
+                ) = _load_bundled_offline_sample_sites()
+                polygon_str = canonicalize_polygon_geojson(active_polygon)
+                offline_sample_active = True
+                truncated_layers.extend(site_trunc)
 
     _finalize_primary_telemetry()
 
@@ -1024,7 +1115,9 @@ def render_app() -> None:
     # ---------------------------------------------------------
     # Enrichment & Ranking (Full ISO Dataset)
     # ---------------------------------------------------------
-    is_custom_upload = input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None
+    is_custom_upload = (
+        input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None
+    ) or offline_sample_active
     base_dataset_key = (
         f"custom:{custom_points_json}:{polygon_str}" if is_custom_upload else polygon_str
     )
@@ -1147,17 +1240,36 @@ def render_app() -> None:
                 )
         else:
             st.metric(metric_label, f"{metric_val:,}", delta="Clear", delta_color="off")
-    col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
-    col4.metric(
-        KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
-        (
-            format_stress_index(df["real_grid_stress"].mean())
-            if (is_stress_mode and not df.empty)
-            else ("N/A" if df.empty else f"{format_distance(df['dist_miles'].mean())} mi")
-        ),
-    )
+    if offline_mode:
+        col3.metric(
+            "Existing Active EV Hubs",
+            "N/A",
+            delta=OFFLINE_UNAVAILABLE_LABEL,
+            delta_color="off",
+        )
+    else:
+        col3.metric("Existing Active EV Hubs", f"{len(chargers_df):,}")
+    if is_stress_mode and not df.empty:
+        col4.metric(
+            KPI_AVG_STRESS_INDEX,
+            format_stress_index(df["real_grid_stress"].mean()),
+        )
+    elif offline_mode:
+        col4.metric(
+            KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
+            "N/A",
+            delta=OFFLINE_UNAVAILABLE_LABEL,
+            delta_color="off",
+        )
+    else:
+        col4.metric(
+            KPI_AVG_STRESS_INDEX if is_stress_mode else KPI_AVG_CHARGER_DISTANCE,
+            "N/A" if df.empty else f"{format_distance(df['dist_miles'].mean())} mi",
+        )
     kpi_live.announce(
-        f"Loaded {len(df):,} candidate sites and {len(chargers_df):,} active EV hubs."
+        f"Loaded {len(df):,} candidate sites; active EV hubs unavailable offline."
+        if offline_mode
+        else f"Loaded {len(df):,} candidate sites and {len(chargers_df):,} active EV hubs."
     )
 
     iso_summary_items = []
@@ -1351,6 +1463,13 @@ def render_app() -> None:
         ),
         unsafe_allow_html=True,
     )
+
+    if offline_mode:
+        st.info(
+            "🗺️ **Offline Map Layers:** Displaying candidate sites scored with bundled local "
+            "federal datasets. PostGIS transmission lines and active EV charger proximity layers "
+            "are unavailable offline."
+        )
 
     map_selection = st.pydeck_chart(
         r,

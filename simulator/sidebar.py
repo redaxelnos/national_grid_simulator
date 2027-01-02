@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import MutableMapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -70,6 +73,10 @@ from simulator.map_rendering import (
 
 CUSTOM_UPLOAD_PARSE_CACHE_KEY = "_custom_upload_parse_cache"
 CUSTOM_UPLOAD_VALIDATION_CACHE_KEY = "_custom_upload_validation_cache"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_MANIFEST_PATH = _REPO_ROOT / "data_manifest.json"
+DEFAULT_FEDERAL_METADATA_PATH = _REPO_ROOT / "data" / "federal_cost_metadata.json"
+MANIFEST_STALE_DAYS = 14
 
 
 def _clear_custom_upload_caches(session_state: MutableMapping[str, Any]) -> None:
@@ -829,6 +836,237 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
     )
 
 
+def _format_manifest_timestamp(raw_ts: Any) -> str:
+    """Format an ISO-8601 or UTC timestamp string concisely for sidebar display."""
+    text = str(raw_ts or "").strip()
+    if not text:
+        return "Unknown"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return text
+
+
+def _extract_latest_ppi_period(bls_ppi: Any) -> str:
+    """Extract the most recent YYYY-MM period across BLS PPI series entries."""
+    if not isinstance(bls_ppi, dict):
+        return "Unavailable"
+    periods = [
+        str(entry.get("latest_period") or "").strip()
+        for entry in bls_ppi.values()
+        if isinstance(entry, dict) and str(entry.get("latest_period") or "").strip()
+    ]
+    return max(periods) if periods else "Unavailable"
+
+
+def load_dataset_freshness_summary(
+    manifest_path: Path | str | None = None,
+    metadata_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Safely load data_manifest.json and data/federal_cost_metadata.json for sidebar display.
+
+    Never raises on missing, unreadable, or malformed JSON files.
+    """
+    m_path = Path(manifest_path) if manifest_path is not None else DEFAULT_DATA_MANIFEST_PATH
+    f_path = Path(metadata_path) if metadata_path is not None else DEFAULT_FEDERAL_METADATA_PATH
+
+    summary: dict[str, Any] = {
+        "manifest_status": "missing",
+        "manifest_health_label": "Unavailable",
+        "manifest_generated_at": "Unavailable",
+        "manifest_error": None,
+        "sources_healthy": 0,
+        "sources_checked": 0,
+        "sources_waf_blocked": 0,
+        "datasets": [],
+        "metadata_status": "missing",
+        "metadata_generated_at": "Unavailable",
+        "qcew_period": "Unavailable",
+        "ppi_period": "Unavailable",
+        "eia_period": "Unavailable",
+        "eia_refresh_status": None,
+        "eia_fallback_reason": None,
+        "county_count": 0,
+        "eia_state_count": 0,
+    }
+
+    if m_path.is_file():
+        try:
+            raw_manifest = json.loads(m_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_manifest, dict):
+                raise ValueError("Manifest root must be a JSON object")
+            datasets_raw = raw_manifest.get("datasets")
+            datasets = (
+                [d for d in datasets_raw if isinstance(d, dict)]
+                if isinstance(datasets_raw, list)
+                else []
+            )
+            checked_raw = raw_manifest.get("sources_checked")
+            healthy_raw = raw_manifest.get("sources_healthy")
+            checked = (
+                int(checked_raw)
+                if isinstance(checked_raw, int) and not isinstance(checked_raw, bool)
+                else len(datasets)
+            )
+            healthy = (
+                int(healthy_raw)
+                if isinstance(healthy_raw, int) and not isinstance(healthy_raw, bool)
+                else sum(1 for d in datasets if d.get("status") == "ok")
+            )
+            waf_blocked = sum(1 for d in datasets if d.get("status") == "waf_blocked")
+
+            gen_raw = raw_manifest.get("generated_at")
+            is_stale = False
+            if isinstance(gen_raw, str) and gen_raw.strip():
+                try:
+                    parsed_dt = datetime.fromisoformat(gen_raw.strip().replace("Z", "+00:00"))
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                    age_days = (
+                        datetime.now(UTC) - parsed_dt.astimezone(UTC)
+                    ).total_seconds() / 86400.0
+                    is_stale = age_days > MANIFEST_STALE_DAYS
+                except ValueError:
+                    is_stale = False
+
+            if checked > 0 and healthy == checked and not is_stale:
+                health_label = "Healthy"
+                m_status = "ok"
+            elif is_stale:
+                health_label = "Stale"
+                m_status = "stale"
+            elif checked > 0 and healthy < checked:
+                health_label = "Degraded"
+                m_status = "degraded"
+            else:
+                health_label = "Unknown"
+                m_status = "degraded"
+
+            summary.update(
+                {
+                    "manifest_status": m_status,
+                    "manifest_health_label": health_label,
+                    "manifest_generated_at": _format_manifest_timestamp(gen_raw),
+                    "sources_healthy": healthy,
+                    "sources_checked": checked,
+                    "sources_waf_blocked": waf_blocked,
+                    "datasets": datasets,
+                }
+            )
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            summary["manifest_status"] = "malformed"
+            summary["manifest_health_label"] = "Malformed"
+            summary["manifest_error"] = f"Unable to parse data_manifest.json ({type(exc).__name__})"
+
+    if f_path.is_file():
+        try:
+            raw_meta = json.loads(f_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_meta, dict):
+                raise ValueError("Metadata root must be a JSON object")
+            summary.update(
+                {
+                    "metadata_status": "ok",
+                    "metadata_generated_at": _format_manifest_timestamp(
+                        raw_meta.get("generated_at")
+                    ),
+                    "qcew_period": str(raw_meta.get("qcew_period") or "Unavailable"),
+                    "ppi_period": _extract_latest_ppi_period(raw_meta.get("bls_ppi")),
+                    "eia_period": str(raw_meta.get("eia_period") or "Unavailable"),
+                    "eia_refresh_status": raw_meta.get("eia_refresh_status"),
+                    "eia_fallback_reason": raw_meta.get("eia_fallback_reason"),
+                    "county_count": int(raw_meta.get("county_count") or 0),
+                    "eia_state_count": int(raw_meta.get("eia_state_count") or 0),
+                }
+            )
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            summary["metadata_status"] = "malformed"
+
+    return summary
+
+
+def render_sidebar_manifest_freshness(
+    st_mod: Any = None,
+    *,
+    manifest_path: Path | str | None = None,
+    metadata_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Render dataset freshness and upstream health summary in the sidebar."""
+    s = st if st_mod is None else st_mod
+    summary = load_dataset_freshness_summary(
+        manifest_path=manifest_path,
+        metadata_path=metadata_path,
+    )
+
+    health_label = summary["manifest_health_label"]
+    healthy = summary["sources_healthy"]
+    checked = summary["sources_checked"]
+    gen_at = summary["manifest_generated_at"]
+
+    if summary["manifest_status"] in {"missing", "malformed"}:
+        badge_cls = "fallback-badge"
+        headline = f"MANIFEST: {health_label.upper()}"
+    elif summary["manifest_status"] == "ok":
+        badge_cls = "live-badge"
+        headline = f"MANIFEST: {healthy}/{checked} HEALTHY"
+    else:
+        badge_cls = "fallback-badge"
+        headline = f"MANIFEST ({health_label.upper()}): {healthy}/{checked} HEALTHY"
+
+    s.sidebar.markdown(
+        f"<span class='{badge_cls}'>{headline}</span>",
+        unsafe_allow_html=True,
+    )
+    s.sidebar.caption(
+        f"Manifest checked: {gen_at} · BLS QCEW {summary['qcew_period']} · "
+        f"PPI {summary['ppi_period']} · EIA Rates {summary['eia_period']}"
+    )
+
+    with s.sidebar.expander("Dataset Freshness & Health", expanded=False):
+        if summary["manifest_error"]:
+            s.caption(summary["manifest_error"])
+        elif summary["manifest_status"] == "missing":
+            s.caption("`data_manifest.json` not found in workspace.")
+        else:
+            waf_note = (
+                f" ({summary['sources_waf_blocked']} WAF-blocked)"
+                if summary["sources_waf_blocked"] > 0
+                else ""
+            )
+            s.markdown(
+                f"**Upstream Manifest ({health_label}):** `{healthy}/{checked}` sources healthy{waf_note}  \n"
+                f"**Generated:** `{gen_at}`"
+            )
+            source_bullets: list[str] = []
+            for item in summary["datasets"]:
+                src_name = str(item.get("source") or "unknown")
+                src_status = str(item.get("status") or "unknown")
+                if src_status == "ok":
+                    status_tag = "Healthy"
+                elif src_status == "waf_blocked":
+                    status_tag = "WAF Blocked"
+                elif src_status.startswith("skipped"):
+                    status_tag = "Degraded / Skipped"
+                else:
+                    status_tag = "Degraded / Error"
+                source_bullets.append(f"`{src_name}`: **{status_tag}** (`{src_status}`)")
+            if source_bullets:
+                render_semantic_list(source_bullets, container=s)
+
+        s.markdown(
+            "**Bundled Federal Benchmarks:**  \n"
+            f"- **BLS QCEW:** `{summary['qcew_period']}` ({summary['county_count']:,} counties)  \n"
+            f"- **BLS PPI:** `{summary['ppi_period']}`  \n"
+            f"- **EIA Commercial Rates:** `{summary['eia_period']}` ({summary['eia_state_count']} states/DC)"
+        )
+        if summary.get("eia_fallback_reason"):
+            s.caption(f"EIA rate fallback note: {summary['eia_fallback_reason']}")
+
+    return summary
+
+
 def render_sidebar_telemetry_status(
     primary_iso_code: str,
     primary_load: float,
@@ -871,3 +1109,5 @@ def render_sidebar_telemetry_status(
             unsafe_allow_html=True,
         )
         s.sidebar.caption(primary_load_source)
+
+    render_sidebar_manifest_freshness(st_mod=s)

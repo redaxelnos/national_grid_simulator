@@ -1042,6 +1042,234 @@ def fetch_iso_full_dataset(
     return df, chargers_df, tract_table_available, site_truncated
 
 
+OFFLINE_UNAVAILABLE_LABEL = "Unavailable offline"
+
+# Approximate (lat, lon) centroids for all 50 U.S. states + DC used only as a
+# lightweight local fallback when PostGIS / Census Geocoder is unavailable offline.
+_US_STATE_CENTROIDS: tuple[tuple[str, float, float], ...] = (
+    ("AL", 32.8067, -86.7911),
+    ("AK", 61.3707, -152.4044),
+    ("AZ", 33.7298, -111.4312),
+    ("AR", 34.9697, -92.3731),
+    ("CA", 36.1162, -119.6816),
+    ("CO", 39.0598, -105.3111),
+    ("CT", 41.5978, -72.7554),
+    ("DE", 39.3185, -75.5071),
+    ("DC", 38.8974, -77.0365),
+    ("FL", 27.7663, -81.6868),
+    ("GA", 33.0406, -83.6431),
+    ("HI", 21.0943, -157.4983),
+    ("ID", 44.2405, -114.4788),
+    ("IL", 40.3495, -88.9861),
+    ("IN", 39.8494, -86.2583),
+    ("IA", 42.0115, -93.2105),
+    ("KS", 38.5266, -96.7265),
+    ("KY", 37.6681, -84.6701),
+    ("LA", 31.1695, -91.8678),
+    ("ME", 44.6939, -69.3819),
+    ("MD", 39.0639, -76.8021),
+    ("MA", 42.2302, -71.5301),
+    ("MI", 43.3266, -84.5361),
+    ("MN", 45.6945, -93.9002),
+    ("MS", 32.7416, -89.6787),
+    ("MO", 38.4561, -92.2884),
+    ("MT", 46.9219, -110.4544),
+    ("NE", 41.1254, -98.2681),
+    ("NV", 38.3135, -117.0554),
+    ("NH", 43.4525, -71.5639),
+    ("NJ", 40.2989, -74.5210),
+    ("NM", 34.8405, -106.2485),
+    ("NY", 42.1657, -74.9481),
+    ("NC", 35.6301, -79.8064),
+    ("ND", 47.5289, -99.7840),
+    ("OH", 40.3888, -82.7649),
+    ("OK", 35.5653, -96.9289),
+    ("OR", 44.5720, -122.0709),
+    ("PA", 40.5908, -77.2098),
+    ("RI", 41.6809, -71.5118),
+    ("SC", 33.8569, -80.9450),
+    ("SD", 44.2998, -99.4388),
+    ("TN", 35.7478, -86.6923),
+    ("TX", 31.0545, -97.5635),
+    ("UT", 40.1500, -111.8624),
+    ("VT", 44.0459, -72.7107),
+    ("VA", 37.7693, -78.1700),
+    ("WA", 47.4009, -121.4905),
+    ("WV", 38.4912, -80.9545),
+    ("WI", 44.2685, -89.6165),
+    ("WY", 42.7559, -107.3025),
+)
+
+
+def _estimate_state_abbr_offline(lat: float, lon: float) -> str:
+    """Resolve approximate 2-letter U.S. state code from coordinates without network/DB."""
+    if not (np.isfinite(lat) and np.isfinite(lon)):
+        return ""
+    best_state = ""
+    best_dist_sq = float("inf")
+    cos_lat = float(np.cos(np.radians(lat)))
+    for state_abbr, st_lat, st_lon in _US_STATE_CENTROIDS:
+        d_lat = lat - st_lat
+        d_lon = (lon - st_lon) * cos_lat
+        dist_sq = d_lat * d_lat + d_lon * d_lon
+        if dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_state = state_abbr
+    return best_state
+
+
+def enrich_custom_sites_offline(
+    points_json: str,
+    candidate_cap: int = MAX_CUSTOM_UPLOAD_SITES,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
+    """Score custom candidate sites strictly in memory using bundled local federal datasets.
+
+    Uses ``data/tract_eligibility.csv.gz``, ``data/county_cost_indices.csv.gz``, and
+    ``data/state_commercial_rates.json`` without invoking ``get_db_pool()``.
+    Never fabricates PostGIS-only fields (transmission line distance or nearest EV charger).
+    """
+    from grid_domain import federal_benchmarks as _fb
+
+    safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
+    try:
+        raw_points = json.loads(points_json) if points_json else []
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raw_points = []
+    if not isinstance(raw_points, list):
+        raw_points = []
+
+    truncated: list[str] = []
+    if len(raw_points) > safe_candidate_cap:
+        truncated.append(f"candidate sites (capped at {safe_candidate_cap:,})")
+        raw_points = raw_points[:safe_candidate_cap]
+
+    if not raw_points:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), False, truncated, []
+
+    county_map, state_rates, _meta = _fb.load_local_federal_artifacts()
+    eligibility_table = get_tract_eligibility_table() if HAS_TRACT_LOOKUP else {}
+
+    # Compute state-level median electrical wage ratio from bundled county_cost_indices.csv.gz
+    state_wage_ratios: dict[str, list[float]] = {}
+    for county_row in county_map.values():
+        st_code = str(county_row.get("state_abbr") or "").strip().upper()
+        ratio_val = _safe_float(county_row.get("electrical_wage_ratio"), float("nan"))
+        if st_code and np.isfinite(ratio_val) and ratio_val > 0:
+            state_wage_ratios.setdefault(st_code, []).append(ratio_val)
+    state_median_wage_ratio: dict[str, float] = {
+        st_code: round(float(np.median(vals)), 4)
+        for st_code, vals in state_wage_ratios.items()
+        if vals
+    }
+
+    records: list[dict[str, Any]] = []
+    any_tract_verified = False
+
+    for idx, pt in enumerate(raw_points, start=1):
+        if not isinstance(pt, dict):
+            continue
+        lat = _safe_float(pt.get("lat", pt.get("source_lat")), float("nan"))
+        lon = _safe_float(pt.get("lon", pt.get("source_lon")), float("nan"))
+        if not (np.isfinite(lat) and np.isfinite(lon)):
+            continue
+        site_name = normalize_text_field(pt.get("site_name"), f"Custom Site #{idx}")
+
+        raw_tract = str(pt.get("tract_geoid") or pt.get("geoid") or "").strip()
+        tract_digits = "".join(ch for ch in raw_tract if ch.isdigit())
+        tract_geoid = tract_digits.zfill(11) if len(tract_digits) == 11 else None
+
+        raw_county = str(pt.get("county_fips") or "").strip()
+        county_digits = "".join(ch for ch in raw_county if ch.isdigit())
+        county_fips = (
+            county_digits.zfill(5)
+            if len(county_digits) == 5
+            else (tract_geoid[:5] if tract_geoid else "")
+        )
+
+        raw_state = str(pt.get("state_abbr") or "").strip().upper()
+        state_abbr = (
+            raw_state
+            if len(raw_state) == 2 and raw_state in _fb.STATE_FIPS_TO_ABBR.values()
+            else (
+                _fb.STATE_FIPS_TO_ABBR.get(county_fips[:2], "")
+                if len(county_fips) == 5
+                else _estimate_state_abbr_offline(lat, lon)
+            )
+        )
+
+        # Verify against bundled data/tract_eligibility.csv.gz when tract_geoid is supplied
+        tract_entry = eligibility_table.get(tract_geoid) if tract_geoid else None
+        if isinstance(tract_entry, dict):
+            any_tract_verified = True
+            is_j40_dac = bool(tract_entry.get("is_j40_dac", False))
+            is_30c_eligible = bool(tract_entry.get("is_30c_eligible", False))
+            dataset_vintage = str(tract_entry.get("dataset_vintage") or "")
+            j40_basis = "CEJST v1.0 DAC (Local Artifact)" if is_j40_dac else None
+            section_30c_basis = (
+                "IRS 30C Eligible Tract (Local Artifact)" if is_30c_eligible else None
+            )
+        else:
+            is_j40_dac = False
+            is_30c_eligible = False
+            dataset_vintage = None
+            j40_basis = None
+            section_30c_basis = None
+
+        # Join local county_cost_indices.csv.gz (direct county or state median benchmark)
+        county_row = county_map.get(county_fips) if county_fips else None
+        if isinstance(county_row, dict):
+            wage_ratio = _safe_float(county_row.get("electrical_wage_ratio"), float("nan"))
+            qcew_period = str(county_row.get("qcew_period") or "")
+            county_name = str(county_row.get("county_name") or "")
+        else:
+            wage_ratio = state_median_wage_ratio.get(state_abbr, float("nan"))
+            qcew_period = str(_meta.get("qcew_period") or "")
+            county_name = ""
+
+        # Join local state_commercial_rates.json
+        rate_row = state_rates.get(state_abbr) if state_abbr else None
+        rate_usd = (
+            _safe_float(rate_row.get("price_usd_kwh"), float("nan"))
+            if isinstance(rate_row, dict)
+            else float("nan")
+        )
+        rate_period = str(rate_row.get("period") or "") if isinstance(rate_row, dict) else ""
+
+        records.append(
+            {
+                "site_name": site_name,
+                "source_lon": float(lon),
+                "source_lat": float(lat),
+                "nearest_charger": OFFLINE_UNAVAILABLE_LABEL,
+                "nearest_charger_ports": None,
+                "nearest_charger_network": None,
+                "target_lon": float("nan"),
+                "target_lat": float("nan"),
+                "dist_miles": float("nan"),
+                "trans_dist_miles": float("nan"),
+                "tract_geoid": tract_geoid,
+                "is_j40_dac": is_j40_dac,
+                "j40_basis": j40_basis,
+                "is_30c_eligible": is_30c_eligible,
+                "section_30c_basis": section_30c_basis,
+                "dataset_vintage": dataset_vintage,
+                "county_fips": county_fips,
+                "county_name": county_name,
+                "state_abbr": state_abbr,
+                "county_wage_ratio": wage_ratio,
+                "qcew_period": qcew_period,
+                "state_commercial_rate_usd_kwh": rate_usd,
+                "state_commercial_rate_period": rate_period,
+                "data_mode": "offline",
+            }
+        )
+
+    df = pd.DataFrame(records)
+    if not df.empty:
+        _resolve_dataset_isos(df, pd.DataFrame())
+    return df, pd.DataFrame(), pd.DataFrame(), any_tract_verified, truncated, []
+
+
 @st.cache_data(ttl=SPATIAL_CACHE_TTL, max_entries=SPATIAL_CACHE_MAX_ENTRIES, show_spinner=False)
 def fetch_custom_sites_dataset(
     points_json: str,
@@ -1052,9 +1280,15 @@ def fetch_custom_sites_dataset(
     show_transmission: bool = False,
     simplify_tolerance: float = DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
-    """Enrich uploaded custom points via read-only parameterized PostGIS CTE and load nearby hubs."""
+    """Enrich uploaded custom points via PostGIS CTE or local federal datasets when offline."""
     safe_candidate_cap = max(1, min(int(candidate_cap), MAX_CUSTOM_UPLOAD_SITES))
     tolerance = max(0.0, float(simplify_tolerance))
+
+    pool_hook = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)
+    if pool_hook is _ORIG_GET_DB_POOL:
+        db_url = _resolve_hook("_get_secret", _get_secret, _ORIG_GET_SECRET)("DATABASE_URL")
+        if not db_url:
+            return enrich_custom_sites_offline(points_json, candidate_cap=safe_candidate_cap)
 
     def _execute() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool, list[str], list[str]]:
         if not callable(build_custom_sites_query):
@@ -1067,7 +1301,7 @@ def fetch_custom_sites_dataset(
         if not callable(exec_regional):
             raise RuntimeError("db_pool.execute_regional_queries is unavailable")
 
-        pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
+        pool = pool_hook()
         charger_cols = _resolve_hook(
             "get_ev_chargers_columns", get_ev_chargers_columns, _ORIG_GET_EV_CHARGERS_COLUMNS
         )()
@@ -1361,6 +1595,27 @@ def enrich_candidate_sites(
 
     enriched["arc_target_color"] = [list(palette["arc_target_rgba"])] * len(enriched)
     enriched["site_title"] = enriched["site_name"]
+
+    if "data_mode" in enriched.columns and (enriched["data_mode"] == "offline").any():
+        offline_mask = enriched["data_mode"] == "offline"
+        if "dist_miles_str" in enriched.columns:
+            enriched.loc[offline_mask, "dist_miles_str"] = OFFLINE_UNAVAILABLE_LABEL
+        if "trans_dist_miles_str" in enriched.columns:
+            enriched.loc[offline_mask, "trans_dist_miles_str"] = OFFLINE_UNAVAILABLE_LABEL
+        if "nearest_charger" in enriched.columns:
+            enriched.loc[offline_mask, "nearest_charger"] = OFFLINE_UNAVAILABLE_LABEL
+        if not is_stress_mode:
+            enriched.loc[offline_mask, "elevation"] = 450.0
+            enriched.loc[offline_mask, "status"] = "Offline Mode (PostGIS proximity unavailable)"
+            enriched.loc[offline_mask, "insight"] = (
+                "Scored with local federal datasets (tract eligibility, county cost indices, "
+                "state commercial rates); EV charger & transmission distances unavailable offline."
+            )
+        else:
+            enriched.loc[offline_mask, "insight"] = (
+                "Regional grid load baseline only; transmission line distance unavailable offline."
+            )
+
     return enriched, iso_loads, metric_label, metric_val, tract_warnings
 
 
