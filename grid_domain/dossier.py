@@ -78,6 +78,85 @@ def _format_ports_display(value: Any) -> str:
     return f"{count} DCFC port" if count == 1 else f"{count} DCFC ports"
 
 
+def _format_candidate_ports_display(value: Any, ports_display: Any = None) -> str:
+    """Format nearest-charger port count for the candidate Site Dossier."""
+    raw_disp = _clean_text(ports_display, "")
+    if raw_disp and raw_disp.lower() not in {
+        "unknown",
+        "port count not reported",
+        "ports unreported",
+    }:
+        try:
+            disp_num = float(raw_disp)
+        except ValueError:
+            return raw_disp
+        if math.isfinite(disp_num) and disp_num > 0:
+            count = round(disp_num)
+            return "1 port" if count == 1 else f"{count:,} ports"
+
+    if value is None or isinstance(value, bool):
+        return "Ports Unreported"
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return "Ports Unreported"
+    if not math.isfinite(numeric) or numeric <= 0:
+        return "Ports Unreported"
+    count = round(numeric)
+    return "1 port" if count == 1 else f"{count:,} ports"
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    """Convert value to a non-negative integer, or None when missing/non-finite."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return round(numeric)
+
+
+def _render_catchment_card_html(
+    radius_label: str,
+    hubs_count: int | None,
+    ports_count: int | None,
+    top_network: str | None,
+    *,
+    is_offline: bool = False,
+) -> str:
+    """Build accessible dark-theme HTML for a 5-mi or 10-mi Local Competitive Catchment card."""
+    safe_radius = html.escape(radius_label)
+    if is_offline or hubs_count is None:
+        kpi_text = "Unavailable offline" if is_offline else "Not computed"
+        top_text = "PostGIS required" if is_offline else "No catchment data"
+    else:
+        hub_word = "hub" if hubs_count == 1 else "hubs"
+        if ports_count is None:
+            ports_part = "Ports Unreported"
+        else:
+            port_word = "port" if ports_count == 1 else "ports"
+            ports_part = f"{ports_count:,} {port_word}"
+        kpi_text = f"{hubs_count:,} {hub_word} · {ports_part}"
+        if hubs_count == 0:
+            top_text = "Top: None"
+        else:
+            resolved_net = _clean_text(top_network, "Unspecified Network")
+            top_text = f"Top: {resolved_net}"
+
+    return (
+        "<div class='catchment-card'>"
+        f"<div class='catchment-radius'>{safe_radius}</div>"
+        f"<div class='catchment-kpi'>{html.escape(kpi_text)}</div>"
+        f"<div class='catchment-top'>{html.escape(top_text)}</div>"
+        "</div>"
+    )
+
+
 def _format_load_display(load_pct: float, is_live: bool, iso_code: str) -> str:
     if is_unmapped_iso(iso_code):
         return f"{load_pct:.1f}% (Baseline — Unmapped BA)"
@@ -544,15 +623,40 @@ def _render_candidate_dossier(
             str(site.get("data_mode") or "").strip().lower() == "offline"
             or nearest_name.strip().lower() == "unavailable offline"
         )
+        nearest_network = _clean_text(
+            site.get("nearest_charger_network") or site.get("ev_network"),
+            "Unspecified Network",
+        )
+        nearest_ports_str = _format_candidate_ports_display(
+            site.get("nearest_charger_ports"),
+            site.get("nearest_charger_ports_display") or site.get("ports_display"),
+        )
+        has_nearest_charger = (
+            not is_offline_site
+            and math.isfinite(dist_miles)
+            and site.get("nearest_charger") is not None
+            and not (
+                isinstance(site.get("nearest_charger"), float)
+                and math.isnan(site.get("nearest_charger"))
+            )
+            and str(site.get("nearest_charger")).strip() != ""
+        )
+
         m1, m2, m3 = st.columns(3)
         with m1:
             st.markdown(f"**Coordinates**\n\n`{s_lat:.5f}, {s_lon:.5f}`")
         with m2:
-            if is_offline_site or not math.isfinite(dist_miles):
+            if is_offline_site:
                 st.markdown("**Nearest Fast Charger**\n\n`Unavailable offline` (PostGIS required)")
+            elif not has_nearest_charger:
+                st.markdown(
+                    "**Nearest Fast Charger**\n\n`No matching hub` (adjust Competition Filters)"
+                )
             else:
                 st.markdown(
-                    f"**Nearest Fast Charger**\n\n`{format_distance(dist_miles)} mi` ({nearest_name})"
+                    f"**Nearest Fast Charger**\n\n"
+                    f"`{format_distance(dist_miles)} mi` ({nearest_name})  \n"
+                    f"{nearest_network} · {nearest_ports_str}"
                 )
         with m3:
             if is_offline_site or not math.isfinite(trans_dist_miles):
@@ -563,6 +667,39 @@ def _render_candidate_dossier(
                 st.markdown(
                     f"**Nearest Transmission Line**\n\n`{format_distance(trans_dist_miles)} mi`"
                 )
+
+        st.markdown("---")
+        render_heading("Local Competitive Catchment", level=4)
+        hubs_5mi = _safe_nonneg_int(site.get("hubs_5mi"))
+        ports_5mi = _safe_nonneg_int(site.get("ports_5mi"))
+        top_net_5mi = site.get("top_network_5mi")
+        hubs_10mi = _safe_nonneg_int(site.get("hubs_10mi"))
+        ports_10mi = _safe_nonneg_int(site.get("ports_10mi"))
+        top_net_10mi = site.get("top_network_10mi")
+
+        c5, c10 = st.columns(2)
+        with c5:
+            st.markdown(
+                _render_catchment_card_html(
+                    "5-mi Radius",
+                    hubs_5mi,
+                    ports_5mi,
+                    top_net_5mi,
+                    is_offline=is_offline_site,
+                ),
+                unsafe_allow_html=True,
+            )
+        with c10:
+            st.markdown(
+                _render_catchment_card_html(
+                    "10-mi Radius",
+                    hubs_10mi,
+                    ports_10mi,
+                    top_net_10mi,
+                    is_offline=is_offline_site,
+                ),
+                unsafe_allow_html=True,
+            )
         if is_offline_site:
             st.info(
                 "📡 **Offline Mode Disclosure:** PostGIS transmission line distances and nearby EV "

@@ -88,6 +88,19 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_MANIFEST_PATH = _REPO_ROOT / "data_manifest.json"
 DEFAULT_FEDERAL_METADATA_PATH = _REPO_ROOT / "data" / "federal_cost_metadata.json"
 MANIFEST_STALE_DAYS = 14
+MAX_MIN_PORTS_FILTER = 24
+DEFAULT_EV_NETWORK_OPTIONS: tuple[str, ...] = (
+    "Blink Network",
+    "ChargePoint Network",
+    "EVgo",
+    "Electrify America",
+    "FLO",
+    "Francis Energy",
+    "Non-Networked",
+    "Rivian Adventure Network",
+    "SHELL_RECHARGE",
+    "Tesla",
+)
 
 
 def _clear_custom_upload_caches(session_state: MutableMapping[str, Any]) -> None:
@@ -292,6 +305,8 @@ class SidebarState:
     show_arcs: bool
     camera_pitch: int
     camera_bearing: int
+    selected_networks: tuple[str, ...] = ()
+    min_ports: int = 0
 
 
 def reset_drawn_boundary_state(state: MutableMapping[str, Any]) -> None:
@@ -949,6 +964,85 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
 
     s.sidebar.markdown("---")
     render_heading(
+        "Competition Filters",
+        level=2,
+        visual_level=3,
+        emoji="🎛️",
+        container=s.sidebar,
+    )
+    network_col_available = s.session_state.get("_ev_network_column_available", True)
+    has_multiselect = hasattr(s.sidebar, "multiselect")
+    if network_col_available is False:
+        s.session_state["competition_ev_networks"] = []
+        if has_multiselect:
+            selected_networks_list = s.sidebar.multiselect(
+                "EV Network",
+                options=[],
+                key="competition_ev_networks",
+                disabled=True,
+                help="EV network metadata is unavailable for the active dataset (Unspecified Network).",
+            )
+        else:
+            selected_networks_list = []
+        s.sidebar.caption(
+            "EV network metadata is absent or unreported for this dataset; "
+            "falling back to Unspecified Network."
+        )
+    else:
+        raw_available = s.session_state.get("_available_ev_networks")
+        base_network_options = (
+            [str(n).strip() for n in raw_available if str(n).strip()]
+            if isinstance(raw_available, (list, tuple)) and raw_available
+            else list(DEFAULT_EV_NETWORK_OPTIONS)
+        )
+        existing_selected_raw = s.session_state.get("competition_ev_networks")
+        existing_selected = (
+            [str(n).strip() for n in existing_selected_raw if str(n).strip()]
+            if isinstance(existing_selected_raw, (list, tuple))
+            else []
+        )
+        if "competition_ev_networks" in s.session_state:
+            s.session_state["competition_ev_networks"] = existing_selected
+        network_options = sorted(set(base_network_options) | set(existing_selected))
+        if has_multiselect:
+            selected_networks_list = s.sidebar.multiselect(
+                "EV Network",
+                options=network_options,
+                key="competition_ev_networks",
+                placeholder="All EV networks",
+                help=(
+                    "Filter active DC fast-charging hubs and candidate 5-mi / 10-mi catchment "
+                    "totals to selected networks. Leave empty to include all networks."
+                ),
+            )
+        else:
+            selected_networks_list = list(existing_selected)
+
+    if "competition_min_ports" in s.session_state:
+        try:
+            s.session_state["competition_min_ports"] = max(
+                0, min(MAX_MIN_PORTS_FILTER, round(float(s.session_state["competition_min_ports"])))
+            )
+        except (TypeError, ValueError):
+            s.session_state["competition_min_ports"] = 0
+    min_ports_kwargs: dict[str, Any] = (
+        {} if "competition_min_ports" in s.session_state else {"value": 0}
+    )
+    min_ports = s.sidebar.slider(
+        "Minimum Fast-Charging Ports",
+        min_value=0,
+        max_value=MAX_MIN_PORTS_FILTER,
+        step=1,
+        key="competition_min_ports",
+        help=(
+            "Isolate larger DC fast-charging hubs by minimum port count "
+            "(0 includes all hubs, including unreported port counts)."
+        ),
+        **min_ports_kwargs,
+    )
+
+    s.sidebar.markdown("---")
+    render_heading(
         "Map Overlays",
         level=2,
         visual_level=3,
@@ -1125,6 +1219,8 @@ def render_sidebar(st_mod: Any = None, live_channels: Any = None) -> SidebarStat
         show_arcs=show_arcs,
         camera_pitch=camera_pitch,
         camera_bearing=camera_bearing,
+        selected_networks=tuple(str(n).strip() for n in selected_networks_list if str(n).strip()),
+        min_ports=int(min_ports),
     )
 
 

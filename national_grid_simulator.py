@@ -244,10 +244,12 @@ from simulator import (
     clear_focus_state,
     compute_zoom_for_bounds,
     enrich_custom_sites_offline,
+    extract_available_ev_networks,
     fetch_custom_sites_dataset,
     fetch_real_time_grid_load,
     fetch_regional_dataset,
     fetch_transmission_lines,
+    filter_active_chargers,
     format_load_display,
     get_voltage_color,
     hydrate_session_from_query_params,
@@ -561,15 +563,19 @@ def _build_pydeck_widget_key(
     nav_zoom: float,
     focus_point: tuple[float, float] | None,
     mount_nonce: int,
+    selected_networks: tuple[str, ...] = (),
+    min_ports: int = 0,
 ) -> str:
     """Force st.pydeck_chart to remount cleanly on structural toggles or camera jumps."""
     focus_sig = f"{focus_point[0]:.4f},{focus_point[1]:.4f}" if focus_point is not None else "iso"
+    net_sig = ",".join(selected_networks)
     raw = (
         f"{mount_nonce}|{scope_signature}|{render_mode}|"
         f"{int(uncapped_all_points)}|{int(force_arcs)}|{int(show_arcs)}|"
         f"{int(show_transmission)}|{int(j40_filter)}|{basemap_style}|"
         f"{layer_focus}|{int(is_stress_mode)}|"
-        f"{nav_lat:.4f},{nav_lon:.4f},{nav_zoom:.2f}|{focus_sig}"
+        f"{nav_lat:.4f},{nav_lon:.4f},{nav_zoom:.2f}|{focus_sig}|"
+        f"{net_sig}|{int(min_ports)}"
     )
     digest = hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
     return f"national_map_{digest}"
@@ -675,6 +681,8 @@ def render_app() -> None:
             j40_filter=sidebar_state.j40_filter,
             weights=sidebar_state.shortlist_weights,
             focus_point=st.session_state.get("lod_focus_point"),
+            selected_networks=sidebar_state.selected_networks,
+            min_ports=sidebar_state.min_ports,
             include_iso=(input_mode == CONTROL_SELECT_REGION),
         )
         sync_state_to_query_params(query_params_proxy, early_share_params)
@@ -807,6 +815,12 @@ def render_app() -> None:
 
     offline_mode = False
     offline_sample_active = False
+    comp_filter_kwargs: dict[str, Any] = {}
+    if sidebar_state.selected_networks or sidebar_state.min_ports > 0:
+        comp_filter_kwargs = {
+            "selected_networks": sidebar_state.selected_networks,
+            "min_ports": sidebar_state.min_ports,
+        }
 
     spinner_label = (
         "Enriching uploaded custom sites against EV chargers, transmission lines, and census tracts..."
@@ -816,11 +830,16 @@ def render_app() -> None:
     with st.spinner(spinner_label):
         try:
             if input_mode == CONTROL_UPLOAD_CUSTOM_SITES and custom_points_json is not None:
-                loaded_custom_with_trans: set[tuple[str, str, int, int, int]] = (
-                    st.session_state.setdefault("_loaded_custom_with_trans", set())
+                loaded_custom_with_trans: set[tuple[Any, ...]] = st.session_state.setdefault(
+                    "_loaded_custom_with_trans", set()
                 )
-                loaded_custom_no_trans: set[tuple[str, str, int, int]] = (
-                    st.session_state.setdefault("_loaded_custom_no_trans", set())
+                loaded_custom_no_trans: set[tuple[Any, ...]] = st.session_state.setdefault(
+                    "_loaded_custom_no_trans", set()
+                )
+                comp_cache_suffix: tuple[Any, ...] = (
+                    (sidebar_state.selected_networks, sidebar_state.min_ports)
+                    if comp_filter_kwargs
+                    else ()
                 )
                 custom_trans_cache_key = (
                     custom_points_json,
@@ -828,12 +847,14 @@ def render_app() -> None:
                     MAX_CUSTOM_UPLOAD_SITES,
                     chg_cap,
                     trans_cap,
+                    *comp_cache_suffix,
                 )
                 custom_site_cache_key = (
                     custom_points_json,
                     polygon_str,
                     MAX_CUSTOM_UPLOAD_SITES,
                     chg_cap,
+                    *comp_cache_suffix,
                 )
 
                 if sidebar_state.show_transmission:
@@ -856,6 +877,7 @@ def render_app() -> None:
                             transmission_cap=trans_cap,
                             show_transmission=False,
                             simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                            **comp_filter_kwargs,
                         )
                         cached_trans_df, trans_trunc = fetch_transmission_lines(
                             polygon_str, transmission_cap=trans_cap
@@ -876,6 +898,7 @@ def render_app() -> None:
                             transmission_cap=trans_cap,
                             show_transmission=True,
                             simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                            **comp_filter_kwargs,
                         )
                         loaded_custom_with_trans.add(custom_trans_cache_key)
                 else:
@@ -895,6 +918,7 @@ def render_app() -> None:
                             transmission_cap=trans_cap,
                             show_transmission=True,
                             simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                            **comp_filter_kwargs,
                         )
                     else:
                         (
@@ -912,19 +936,36 @@ def render_app() -> None:
                             transmission_cap=trans_cap,
                             show_transmission=False,
                             simplify_tolerance=DEFAULT_TRANSMISSION_SIMPLIFY_TOLERANCE,
+                            **comp_filter_kwargs,
                         )
                         loaded_custom_no_trans.add(custom_site_cache_key)
                     cached_trans_df = pd.DataFrame()
                     trans_trunc = []
             else:
-                loaded_with_trans: set[tuple[str, int, int, int]] = st.session_state.setdefault(
+                loaded_with_trans: set[tuple[Any, ...]] = st.session_state.setdefault(
                     "_loaded_regional_with_trans", set()
                 )
-                loaded_no_trans: set[tuple[str, int, int]] = st.session_state.setdefault(
+                loaded_no_trans: set[tuple[Any, ...]] = st.session_state.setdefault(
                     "_loaded_regional_no_trans", set()
                 )
-                trans_cache_key = (polygon_str, cand_cap, chg_cap, trans_cap)
-                site_cache_key = (polygon_str, cand_cap, chg_cap)
+                comp_cache_suffix = (
+                    (sidebar_state.selected_networks, sidebar_state.min_ports)
+                    if comp_filter_kwargs
+                    else ()
+                )
+                trans_cache_key = (
+                    polygon_str,
+                    cand_cap,
+                    chg_cap,
+                    trans_cap,
+                    *comp_cache_suffix,
+                )
+                site_cache_key = (
+                    polygon_str,
+                    cand_cap,
+                    chg_cap,
+                    *comp_cache_suffix,
+                )
 
                 if sidebar_state.show_transmission:
                     if (
@@ -944,6 +985,7 @@ def render_app() -> None:
                             charger_cap=chg_cap,
                             transmission_cap=trans_cap,
                             show_transmission=False,
+                            **comp_filter_kwargs,
                         )
                         cached_trans_df, trans_trunc = fetch_transmission_lines(
                             polygon_str, transmission_cap=trans_cap
@@ -962,6 +1004,7 @@ def render_app() -> None:
                             charger_cap=chg_cap,
                             transmission_cap=trans_cap,
                             show_transmission=True,
+                            **comp_filter_kwargs,
                         )
                         loaded_with_trans.add(trans_cache_key)
                 else:
@@ -979,6 +1022,7 @@ def render_app() -> None:
                             charger_cap=chg_cap,
                             transmission_cap=trans_cap,
                             show_transmission=True,
+                            **comp_filter_kwargs,
                         )
                     else:
                         (
@@ -994,6 +1038,7 @@ def render_app() -> None:
                             charger_cap=chg_cap,
                             transmission_cap=trans_cap,
                             show_transmission=False,
+                            **comp_filter_kwargs,
                         )
                         loaded_no_trans.add(site_cache_key)
                     cached_trans_df = pd.DataFrame()
@@ -1198,13 +1243,22 @@ def render_app() -> None:
         ranked_df,
     )
     st.session_state[COMPARISON_BASKET_STATE_KEY] = comparison_basket
-    chargers_df = _enrich_active_chargers_cached(
+    unfiltered_chargers_df = _enrich_active_chargers_cached(
         chg_dataset_key,
         effective_cand_cap,
         chg_cap,
         iso_loads_key,
         chargers_df,
         basemap_style=sidebar_state.basemap_style,
+    )
+    if not offline_mode and not unfiltered_chargers_df.empty:
+        available_networks, has_network_meta = extract_available_ev_networks(unfiltered_chargers_df)
+        st.session_state["_available_ev_networks"] = available_networks
+        st.session_state["_ev_network_column_available"] = has_network_meta
+    chargers_df = filter_active_chargers(
+        unfiltered_chargers_df,
+        selected_networks=sidebar_state.selected_networks,
+        min_ports=sidebar_state.min_ports,
     )
 
     resolve_pending_url_selections(st.session_state, ranked_df, chargers_df)
@@ -1361,6 +1415,8 @@ def render_app() -> None:
         nav_zoom=effective_zoom,
         focus_point=effective_focus_point,
         mount_nonce=mount_nonce,
+        selected_networks=sidebar_state.selected_networks,
+        min_ports=sidebar_state.min_ports,
     )
     prev_map_widget_key = st.session_state.get("_active_map_widget_key", "national_map")
     map_remounted = map_widget_key != prev_map_widget_key
@@ -1701,6 +1757,8 @@ def render_app() -> None:
         focus_point=st.session_state.get("lod_focus_point"),
         selected_site_key=active_site_key,
         pinned_site_keys=active_pin_keys,
+        selected_networks=sidebar_state.selected_networks,
+        min_ports=sidebar_state.min_ports,
         include_iso=(input_mode == CONTROL_SELECT_REGION),
     )
     sync_state_to_query_params(query_params_proxy, share_params)
