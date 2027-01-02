@@ -284,6 +284,12 @@ from simulator import (
     LOD_TRANSMISSION_RENDER_CAP as LOD_TRANSMISSION_RENDER_CAP,
 )
 from simulator import (
+    MAP_LAYER_CACHE_MAX_ENTRIES as MAP_LAYER_CACHE_MAX_ENTRIES,
+)
+from simulator import (
+    MAP_LAYER_CACHE_TTL as MAP_LAYER_CACHE_TTL,
+)
+from simulator import (
     MAX_ARC_SPAN_MILES as MAX_ARC_SPAN_MILES,
 )
 from simulator import (
@@ -348,6 +354,9 @@ from simulator import (
 )
 from simulator import (
     _build_fallback_candidates_query as _build_fallback_candidates_query,
+)
+from simulator import (
+    _build_static_viewport_base_layers_cached as _build_static_viewport_base_layers_cached,
 )
 from simulator import (
     _charger_column_flags as _charger_column_flags,
@@ -1449,6 +1458,15 @@ def render_app() -> None:
         "active_selected_site_record"
     )
 
+    map_base_layer_cache_key = (
+        candidate_enrichment_key,
+        normalized_weights,
+        chg_dataset_key,
+        tuple(sidebar_state.selected_networks),
+        int(sidebar_state.min_ports),
+        _dataset_frame_signature(trans_df),
+    )
+
     layers, lod_notes = build_viewport_deck_layers(
         trans_df=trans_df,
         candidates_df=ranked_df,
@@ -1469,6 +1487,7 @@ def render_app() -> None:
         pinned_sites=comparison_basket,
         basemap_style=sidebar_state.basemap_style,
         selected_site=active_beacon_site,
+        base_layer_cache_key=map_base_layer_cache_key,
     )
 
     guard_bits: list[str] = []
