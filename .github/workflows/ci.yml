@@ -16,6 +16,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -106,11 +107,15 @@ jobs:
           print('All national_grid_simulator dependencies imported successfully')
           "
 
+      - name: Verify workflow job timeouts
+        run: python -m pytest -v tests/test_workflow_timeouts.py
+
       - name: Run unit tests
         run: python -m pytest -v -m "not live and not postgis"
 
   verify-lockfile:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
