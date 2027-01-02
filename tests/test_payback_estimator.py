@@ -540,3 +540,182 @@ def test_compute_site_financial_summary_matches_default_dossier_across_isos():
         assert energy_only["demand_charge_kw_mo"] == 0.0
         assert energy_only["annual_demand_cost"] == 0.0
         assert energy_only["annual_noi"] > summary["annual_noi"]
+
+
+def test_dac_only_tracts_receive_zero_section_30c_credit_and_shortlist_parity():
+    """Justice40 DAC tracts with is_30c_eligible=False/None/missing must receive $0 Section 30C credit."""
+    import pandas as pd
+    import pytest
+
+    from grid_domain.payback import compute_site_financial_summary
+    from shortlist_utils import FINANCIAL_EXPORT_COLUMNS, enrich_dataframe_with_financials
+
+    tract_df = pd.read_csv(REPO_ROOT / "data" / "tract_eligibility.csv.gz", dtype={"geoid": str})
+    dac_only_geoids = ("01003011202", "01003011502", "01007010002")
+    subset = tract_df[tract_df["geoid"].isin(dac_only_geoids)].set_index("geoid")
+    assert set(subset.index) == set(dac_only_geoids)
+    for geoid in dac_only_geoids:
+        assert bool(subset.loc[geoid, "is_j40_dac"]) is True
+        assert bool(subset.loc[geoid, "is_30c_eligible"]) is False
+
+    rows = [
+        {
+            "site_name": f"DAC Only {geoid}",
+            "site_title": f"DAC Only {geoid}",
+            "tract_geoid": geoid,
+            "site_iso_code": "MISO",
+            "dist_miles": 3.2,
+            "trans_dist_miles": 0.7,
+            "real_grid_stress": 70.0,
+            "is_j40_dac": True,
+            "is_30c_eligible": False,
+            "source_lat": 30.65,
+            "source_lon": -87.75,
+        }
+        for geoid in dac_only_geoids
+    ]
+    rows.extend(
+        [
+            {
+                "site_name": "DAC Missing 30C None",
+                "site_title": "DAC Missing 30C None",
+                "tract_geoid": "01003011202",
+                "site_iso_code": "PJM",
+                "dist_miles": 2.5,
+                "trans_dist_miles": 0.8,
+                "real_grid_stress": 65.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": None,
+                "source_lat": 40.44,
+                "source_lon": -79.99,
+            },
+            {
+                "site_name": "Non-DAC 30C Eligible",
+                "site_title": "Non-DAC 30C Eligible",
+                "tract_geoid": "06019001407",
+                "site_iso_code": "CISO",
+                "dist_miles": 2.8,
+                "trans_dist_miles": 1.1,
+                "real_grid_stress": 80.0,
+                "is_j40_dac": False,
+                "is_30c_eligible": True,
+                "source_lat": 37.20,
+                "source_lon": -119.50,
+            },
+        ]
+    )
+
+    df = pd.DataFrame(rows)
+    enriched = enrich_dataframe_with_financials(df, assumptions=None)
+
+    for idx, row in enumerate(rows):
+        summary = compute_site_financial_summary(row, assumptions=None)
+        if row["is_30c_eligible"] is True:
+            assert summary["eligible_for_30c"] is True
+            assert summary["section_30c_credit"] > 0.0
+            assert summary["net_capex"] < summary["gross_capex"]
+        else:
+            assert summary["eligible_for_30c"] is False
+            assert summary["section_30c_credit"] == 0.0
+            assert summary["net_capex"] == summary["gross_capex"]
+
+        for col in FINANCIAL_EXPORT_COLUMNS:
+            val = enriched.loc[idx, col]
+            exp = summary[col]
+            if exp is None:
+                assert pd.isna(val)
+            else:
+                assert float(val) == pytest.approx(float(exp), rel=1e-6, abs=1e-2)
+
+    # Also verify missing is_30c_eligible key in site dict defaults to False (never falls back to is_j40_dac)
+    omitted_site = {
+        "site_title": "DAC Omitted Key",
+        "site_iso_code": "MISO",
+        "dist_miles": 3.0,
+        "real_grid_stress": 60.0,
+        "is_j40_dac": True,
+    }
+    omitted_summary = compute_site_financial_summary(omitted_site, assumptions=None)
+    assert omitted_summary["eligible_for_30c"] is False
+    assert omitted_summary["section_30c_credit"] == 0.0
+
+
+def test_dossier_and_federal_benchmarks_restrict_30c_to_is_30c_eligible():
+    """Dossier UI and federal benchmark talking points must gate Section 30C strictly on is_30c_eligible."""
+    from streamlit.testing.v1 import AppTest
+
+    from grid_domain.federal_benchmarks import evaluate_site_federal_intelligence
+
+    dac_only_site = {
+        "site_title": "Baldwin County DAC-Only Station",
+        "tract_geoid": "01003011202",
+        "source_lat": 30.65,
+        "source_lon": -87.75,
+        "dist_miles": 3.1,
+        "is_j40_dac": True,
+        "is_30c_eligible": False,
+    }
+    dac_only_intel = evaluate_site_federal_intelligence(dac_only_site, allow_live_api=False)
+    assert not any("IRS Section 30C" in pt for pt in dac_only_intel.justification_bullets)
+
+    omitted_30c_site = {k: v for k, v in dac_only_site.items() if k != "is_30c_eligible"}
+    omitted_intel = evaluate_site_federal_intelligence(omitted_30c_site, allow_live_api=False)
+    assert not any("IRS Section 30C" in pt for pt in omitted_intel.justification_bullets)
+
+    non_dac_30c_site = {
+        **dac_only_site,
+        "is_j40_dac": False,
+        "is_30c_eligible": True,
+    }
+    non_dac_intel = evaluate_site_federal_intelligence(non_dac_30c_site, allow_live_api=False)
+    assert any("IRS Section 30C" in pt for pt in non_dac_intel.justification_bullets)
+
+    script = """
+import streamlit as st
+from grid_domain.dossier import render_site_dossier
+
+site = {
+    "site_title": "Baldwin County DAC-Only Station",
+    "source_lon": -87.75,
+    "source_lat": 30.65,
+    "nearest_charger": "Mobile DCFC",
+    "status": "EV Desert (>2.0 mi)",
+    "dist_miles": 3.1,
+    "trans_dist_miles": 0.9,
+    "real_grid_stress": 72.0,
+    "tract_geoid": "01003011202",
+    "j40_status": "Yes (CEJST v1.0 DAC)",
+    "section_30c_status": "No (Ineligible Tract)",
+    "is_j40_dac": True,
+    "is_30c_eligible": False,
+}
+render_site_dossier(
+    selected_site=site,
+    site_type="candidate",
+    iso_loads={"MISO": (62.0, True, "EIA-930")},
+)
+"""
+    at = AppTest.from_string(script, default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    all_md = "\n".join(m.value for m in at.markdown)
+    assert "Justice40 DAC Status: Yes (CEJST v1.0 DAC)" in all_md
+    assert "IRS Section 30C Status: No (Ineligible Tract)" in all_md
+    assert "- $0" in all_md
+
+    sec_30c_cb = next(c for c in at.checkbox if "Section 30C" in c.label)
+    assert "Justice40 DAC" not in sec_30c_cb.label
+    assert sec_30c_cb.value is False
+
+    # Manually enabling the checkbox on an ineligible tract still yields $0 and shows the updated banner
+    sec_30c_cb.set_value(True).run()
+    assert not at.exception
+    all_md_after = "\n".join(m.value for m in at.markdown)
+    all_info_after = "\n".join(i.value for i in at.info)
+    assert "- $0" in all_md_after
+    assert (
+        "Site is not verified as an eligible Section 30C tract (Section 30C planning credit = $0)."
+        in all_info_after
+    )
+    assert "Justice40 DAC" not in all_info_after

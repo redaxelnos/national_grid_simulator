@@ -243,11 +243,7 @@ def enrich_dataframe_with_financials(
 
     gross_capex = np.round(hw_arr + mr_arr + civ_arr, 2)
 
-    is_j40 = _bool_series_or_false(df, "is_j40_dac")
-    is_30c = (
-        _bool_series_or_false(df, "is_30c_eligible") if "is_30c_eligible" in df.columns else is_j40
-    )
-    eligible_30c = is_j40 | is_30c
+    eligible_30c = _bool_series_or_false(df, "is_30c_eligible")
 
     credit_rate = 0.30 if cfg.pwa_met else 0.06
     max_credit = ports * 100000.0

@@ -2252,7 +2252,12 @@ def build_rfp_justification_points(
                 + "."
             )
 
-    if bool(site.get("is_j40_dac")) or bool(site.get("is_30c_eligible")):
+    raw_30c = site.get("is_30c_eligible", False)
+    if (
+        raw_30c is not None
+        and not (isinstance(raw_30c, float) and math.isnan(raw_30c))
+        and bool(raw_30c)
+    ):
         points.append(
             "Federal Credit & PWA Alignment: Tract flagged eligible for IRS Section 30C; "
             f"verify county Davis-Bacon prevailing wage schedule at {SAM_WAGE_DETERMINATIONS_URL} for 30% credit tier."
