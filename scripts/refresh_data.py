@@ -139,29 +139,79 @@ def sanitize_manifest(value: Any, secrets: Iterable[str] | None = None) -> Any:
     return value
 
 
+def _get_carto_style_slugs() -> tuple[str, ...]:
+    """Return deduplicated CARTO raster tile slugs configured in STYLE_MAP."""
+    repo_root_str = str(REPO_ROOT)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+    from simulator.map_rendering import STYLE_MAP
+
+    return tuple(dict.fromkeys(STYLE_MAP.values()))
+
+
 def check_carto_tiles() -> dict[str, Any]:
     checked_at = datetime.now(UTC).isoformat()
-    url = "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png"
+    style_slugs = _get_carto_style_slugs()
+    url_template = "https://basemaps.cartocdn.com/rastertiles/{style}/4/4/6.png"
+    styles_checked: dict[str, dict[str, Any]] = {}
+    failures: list[tuple[str, int | None, str]] = []
+
+    for slug in style_slugs:
+        url = url_template.format(style=slug)
+        try:
+            resp = requests.head(url, timeout=TIMEOUT_SECONDS)
+            if resp.ok:
+                styles_checked[slug] = {"status": "ok", "http_status": resp.status_code}
+            else:
+                err_msg = f"CARTO tile endpoint returned HTTP {resp.status_code}"
+                styles_checked[slug] = {
+                    "status": "error",
+                    "http_status": resp.status_code,
+                    "error": err_msg,
+                }
+                failures.append((slug, resp.status_code, err_msg))
+        except (requests.RequestException, OSError) as exc:
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                status_code = exc.response.status_code
+                err_msg = f"CARTO tile endpoint returned HTTP {status_code}"
+                styles_checked[slug] = {
+                    "status": "error",
+                    "http_status": status_code,
+                    "error": err_msg,
+                }
+                failures.append((slug, status_code, err_msg))
+            else:
+                err_msg = f"CARTO tile request failed ({type(exc).__name__})"
+                styles_checked[slug] = {"status": "error", "error": err_msg}
+                failures.append((slug, None, err_msg))
+
+    healthy_count = sum(1 for item in styles_checked.values() if item["status"] == "ok")
     entry: dict[str, Any] = {
         "source": "carto_basemap_tiles",
-        "url": url,
+        "url": url_template,
         "checked_at": checked_at,
-        "status": "ok",
-        "record_count": 3,
+        "status": "ok" if not failures else "error",
+        "record_count": healthy_count,
+        "styles": styles_checked,
     }
-    try:
-        resp = requests.head(url, timeout=TIMEOUT_SECONDS)
-        entry["http_status"] = resp.status_code
-        if not resp.ok:
-            entry["status"] = "error"
-            entry["error"] = f"CARTO tile endpoint returned HTTP {resp.status_code}"
-    except (requests.RequestException, OSError) as exc:
-        entry["status"] = "error"
-        if isinstance(exc, requests.HTTPError) and exc.response is not None:
-            entry["http_status"] = exc.response.status_code
-            entry["error"] = f"CARTO tile endpoint returned HTTP {exc.response.status_code}"
+    if not failures:
+        first_status = next(
+            (item["http_status"] for item in styles_checked.values() if "http_status" in item),
+            200,
+        )
+        entry["http_status"] = first_status
+    else:
+        first_http_status = next((status for _, status, _ in failures if status is not None), None)
+        if first_http_status is not None:
+            entry["http_status"] = first_http_status
+        unique_errors = list(dict.fromkeys(err for _, _, err in failures))
+        if len(unique_errors) == 1 and len(failures) == len(style_slugs):
+            entry["error"] = unique_errors[0]
+        elif len(unique_errors) == 1:
+            failed_slugs = ", ".join(slug for slug, _, _ in failures)
+            entry["error"] = f"{unique_errors[0]} ({failed_slugs})"
         else:
-            entry["error"] = f"CARTO tile request failed ({type(exc).__name__})"
+            entry["error"] = "; ".join(f"{slug}: {err}" for slug, _, err in failures)
     return entry
 
 

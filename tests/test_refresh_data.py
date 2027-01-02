@@ -131,7 +131,68 @@ def test_check_carto_tiles_connection_error_uses_fixed_summary():
 
     assert entry["status"] == "error"
     assert entry["error"] == "CARTO tile request failed (ConnectionError)"
+    assert entry["record_count"] == 0
     assert "secret_tile_tok" not in json.dumps(entry)
+    assert "?" not in entry["error"]
+
+
+def test_check_carto_tiles_probes_all_style_map_slugs():
+    probed_urls: list[str] = []
+
+    def _fake_head(url: str, timeout: int):
+        probed_urls.append(url)
+        return _make_response(url, 200, b"")
+
+    with patch("scripts.refresh_data.requests.head", side_effect=_fake_head):
+        entry = refresh_data.check_carto_tiles()
+
+    assert entry["status"] == "ok"
+    assert entry["http_status"] == 200
+    assert entry["record_count"] == 3
+    assert probed_urls == [
+        "https://basemaps.cartocdn.com/rastertiles/light_all/4/4/6.png",
+        "https://basemaps.cartocdn.com/rastertiles/voyager/4/4/6.png",
+        "https://basemaps.cartocdn.com/rastertiles/dark_all/4/4/6.png",
+    ]
+    assert set(entry["styles"]) == {"light_all", "voyager", "dark_all"}
+    assert all(item["status"] == "ok" for item in entry["styles"].values())
+
+
+def test_check_carto_tiles_fails_when_single_style_returns_404():
+    def _fake_head(url: str, timeout: int):
+        status = 404 if "/dark_all/" in url else 200
+        return _make_response(url, status, b"")
+
+    with patch("scripts.refresh_data.requests.head", side_effect=_fake_head):
+        entry = refresh_data.check_carto_tiles()
+
+    assert entry["status"] == "error"
+    assert entry["http_status"] == 404
+    assert entry["record_count"] == 2
+    assert entry["styles"]["voyager"]["status"] == "ok"
+    assert entry["styles"]["light_all"]["status"] == "ok"
+    assert entry["styles"]["dark_all"]["status"] == "error"
+    assert entry["styles"]["dark_all"]["http_status"] == 404
+    assert "404" in entry["error"]
+    assert "dark_all" in entry["error"]
+    assert "?" not in entry["error"]
+
+
+def test_check_carto_tiles_fails_when_single_style_raises_timeout():
+    def _fake_head(url: str, timeout: int):
+        if "/light_all/" in url:
+            raise requests.Timeout(f"Timed out fetching {url}?token=secret_tok")
+        return _make_response(url, 200, b"")
+
+    with patch("scripts.refresh_data.requests.head", side_effect=_fake_head):
+        entry = refresh_data.check_carto_tiles()
+
+    assert entry["status"] == "error"
+    assert entry["record_count"] == 2
+    assert entry["styles"]["light_all"]["status"] == "error"
+    assert "Timeout" in entry["error"]
+    assert "light_all" in entry["error"]
+    assert "secret_tok" not in json.dumps(entry)
     assert "?" not in entry["error"]
 
 
