@@ -1,12 +1,14 @@
 {
-  "generated_at": "2027-01-01 06:36 UTC",
+  "generated_at": "2027-01-02 18:41 UTC",
   "qcew_period": "2026 Q2",
   "qcew_naics_code": "23821",
   "qcew_national_23821_weekly_wage": 1740.0,
+  "qcew_national_238_weekly_wage": 1546.0,
   "county_count": 3115,
   "county_23821_direct_count": 1504,
   "county_238_fallback_count": 1237,
   "state_23821_fallback_count": 374,
+  "dod_acf_populated_count": 0,
   "ppi_base_year": 2024,
   "bls_ppi": {
     "PCU335313335313": {
@@ -34,11 +36,14 @@
       "ratio": 1.0909
     }
   },
+  "ppi_refresh_status": "ok",
   "eia_state_count": 51,
+  "eia_period": "2026-10",
+  "eia_refresh_status": "fallback_preserved",
   "sources": {
     "bls_qcew": "https://data.bls.gov/cew/data/api/",
     "bls_ppi": "https://api.bls.gov/publicAPI/v2/timeseries/data/",
     "eia_retail_sales": "https://api.eia.gov/v2/electricity/retail-sales/data/"
   },
-  "eia_period": "2026-10"
+  "eia_fallback_reason": "EIA refresh skipped: EIA_API_KEY not configured.; EIA EPM Table 5.6.A returned HTTP 403"
 }
