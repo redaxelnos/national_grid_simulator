@@ -61,6 +61,7 @@ from grid_domain import (
     KPI_AVG_CHARGER_DISTANCE,
     KPI_AVG_STRESS_INDEX,
     MODE_STRESS_INDEX,
+    TELEMETRY_FRESHNESS_STALE,
     build_map_legend_html,
     fetch_loads_for_iso_codes,
     format_distance,
@@ -68,6 +69,7 @@ from grid_domain import (
     get_iso_for_point,
     get_last_good_iso_load,
     get_or_fetch_iso_load,
+    infer_telemetry_freshness,
     resolve_site_iso,
 )
 from grid_domain import (
@@ -261,6 +263,7 @@ from simulator import (
     render_share_link_control,
     render_sidebar,
     render_sidebar_telemetry_status,
+    render_telemetry_cold_start_poller,
     reset_db_connection,
     resolve_effective_render_mode,
     resolve_pending_url_selections,
@@ -732,15 +735,18 @@ def render_app() -> None:
             0.0,
             DEFAULT_EIA_BATCH_DEADLINE_SECONDS - (time.monotonic() - primary_telemetry_start),
         )
+        freshness_val = None
         try:
             load_val, is_live_val, source_val = primary_telemetry_future.result(timeout=remaining)
+            freshness_val = infer_telemetry_freshness(is_live_val, source_val)
         except concurrent.futures.TimeoutError:
             primary_telemetry_future.cancel()
             cached_good = get_last_good_iso_load(primary_iso_code)
             if cached_good is not None:
                 stale_pct, stale_source = cached_good
                 load_val = float(stale_pct)
-                is_live_val = True
+                is_live_val = False
+                freshness_val = TELEMETRY_FRESHNESS_STALE
                 source_val = (
                     f"Stale cache · {stale_source} "
                     f"(retry failed: EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
@@ -752,6 +758,7 @@ def render_app() -> None:
                     f"Baseline Fallback ({primary_iso_code}, "
                     f"EIA-930 timeout ({DEFAULT_EIA_BATCH_DEADLINE_SECONDS:.1f}s))"
                 )
+                freshness_val = infer_telemetry_freshness(is_live_val, source_val)
         except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
             logger.warning(
                 "Primary EIA-930 telemetry failed for %s (%s); using fallback",
@@ -762,7 +769,8 @@ def render_app() -> None:
             if cached_good is not None:
                 stale_pct, stale_source = cached_good
                 load_val = float(stale_pct)
-                is_live_val = True
+                is_live_val = False
+                freshness_val = TELEMETRY_FRESHNESS_STALE
                 source_val = (
                     f"Stale cache · {stale_source} "
                     f"(retry failed: worker error ({type(exc).__name__}))"
@@ -771,6 +779,7 @@ def render_app() -> None:
                 load_val = BASELINE_REGION_LOAD_PCT
                 is_live_val = False
                 source_val = f"Baseline Fallback ({primary_iso_code}, EIA-930 offline)"
+                freshness_val = infer_telemetry_freshness(is_live_val, source_val)
         finally:
             primary_telemetry_executor.shutdown(wait=False, cancel_futures=True)
 
@@ -781,6 +790,7 @@ def render_app() -> None:
                 primary_load=load_val,
                 primary_is_live=is_live_val,
                 primary_load_source=source_val,
+                primary_freshness=freshness_val,
                 st_mod=st,
             )
             if not is_live_val and not _get_secret("EIA_API_KEY"):
@@ -1334,10 +1344,12 @@ def render_app() -> None:
     iso_summary_items = []
     summary_iso_loads = dict(resolved_iso_loads)
     for code, name in active_isos.items():
-        load_val, is_live, _ = get_or_fetch_iso_load(
+        load_val, is_live, load_source = get_or_fetch_iso_load(
             summary_iso_loads, code, fetch_real_time_grid_load
         )
-        iso_summary_items.append(f"{name} ({code}: {format_load_display(load_val, is_live, code)})")
+        iso_summary_items.append(
+            f"{name} ({code}: {format_load_display(load_val, is_live, code, load_source)})"
+        )
     iso_names_str = "; ".join(iso_summary_items)
     render_semantic_list(
         [
@@ -1349,6 +1361,12 @@ def render_app() -> None:
         intro="**Active Evaluation Settings:**",
     )
     briefing_live.announce(f"Balancing authorities in view: {iso_names_str}.")
+
+    render_telemetry_cold_start_poller(
+        [primary_iso_code, *active_isos.keys()],
+        iso_loads=summary_iso_loads,
+        st_mod=st,
+    )
 
     # ---------------------------------------------------------
     # PyDeck 3D Visualization Layer (Bucketed LOD Default)

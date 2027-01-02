@@ -68,7 +68,13 @@ def test_theme_tokens_meet_wcag_aa_contrast() -> None:
         (THEME_TOKENS["accent_soft"], THEME_TOKENS["bg_primary"]),
         (THEME_TOKENS["badge_fg"], THEME_TOKENS["badge_bg"]),
         (THEME_TOKENS["fallback_badge_fg"], THEME_TOKENS["fallback_badge_bg"]),
+        (THEME_TOKENS["fallback_badge_light_fg"], THEME_TOKENS["fallback_badge_light_bg"]),
         (THEME_TOKENS["live_badge_fg"], THEME_TOKENS["live_badge_bg"]),
+        (THEME_TOKENS["live_badge_light_fg"], THEME_TOKENS["live_badge_light_bg"]),
+        (THEME_TOKENS["stale_badge_fg"], THEME_TOKENS["stale_badge_bg"]),
+        (THEME_TOKENS["stale_badge_light_fg"], THEME_TOKENS["stale_badge_light_bg"]),
+        (THEME_TOKENS["refreshing_badge_fg"], THEME_TOKENS["refreshing_badge_bg"]),
+        (THEME_TOKENS["refreshing_badge_light_fg"], THEME_TOKENS["refreshing_badge_light_bg"]),
         (THEME_TOKENS["focus_ring"], THEME_TOKENS["focus_offset"]),
         (THEME_TOKENS["focus_ring"], THEME_TOKENS["bg_secondary"]),
     ]
@@ -132,6 +138,8 @@ def test_accessible_css_omits_stapp_override_and_pixel_fonts() -> None:
     assert ".iso-badge" in css
     assert ".fallback-badge" in css
     assert ".live-badge" in css
+    assert ".stale-badge" in css
+    assert ".refreshing-badge" in css
     assert "font-size: 0.75rem" in css
     assert "outline: none" not in css.lower()
     assert ":focus-visible" in css

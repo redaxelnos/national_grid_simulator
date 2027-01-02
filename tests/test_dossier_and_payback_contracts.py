@@ -738,6 +738,14 @@ def test_simulator_charger_core_map_click_hydrates_full_hub_telemetry_and_parity
         patch(
             "psycopg2.connect", side_effect=_make_fake_connect(sample_candidates, sample_chargers)
         ),
+        patch(
+            "simulator.fetch_real_time_grid_load",
+            return_value=(70.0, False, "Baseline Fallback (CISO, EIA-930 offline)"),
+        ),
+        patch(
+            "simulator.data_access.fetch_real_time_grid_load",
+            return_value=(70.0, False, "Baseline Fallback (CISO, EIA-930 offline)"),
+        ),
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=charger_click_selection),
     ):
@@ -777,6 +785,14 @@ def test_simulator_charger_core_map_click_hydrates_full_hub_telemetry_and_parity
     with (
         patch(
             "psycopg2.connect", side_effect=_make_fake_connect(sample_candidates, sample_chargers)
+        ),
+        patch(
+            "simulator.fetch_real_time_grid_load",
+            return_value=(70.0, False, "Baseline Fallback (CISO, EIA-930 offline)"),
+        ),
+        patch(
+            "simulator.data_access.fetch_real_time_grid_load",
+            return_value=(70.0, False, "Baseline Fallback (CISO, EIA-930 offline)"),
         ),
         patch("streamlit_folium.st_folium", return_value={}),
         patch("streamlit.pydeck_chart", return_value=empty_selection),

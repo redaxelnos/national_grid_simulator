@@ -1202,10 +1202,10 @@ def test_fetch_loads_for_iso_codes_worker_threads_use_thread_safe_stale_cache():
             )
             assert fallback_loads["PJM"][0] == 85.0 and fallback_loads["PJM"][1] is True
             assert fallback_loads["MISO"][0] == 76.5
-            assert fallback_loads["MISO"][1] is True
+            assert fallback_loads["MISO"][1] is False
             assert "Stale cache" in fallback_loads["MISO"][2]
             assert fallback_loads["ERCO"][0] == 91.3
-            assert fallback_loads["ERCO"][1] is True
+            assert fallback_loads["ERCO"][1] is False
             assert "Stale cache" in fallback_loads["ERCO"][2]
     finally:
         da.get_eia_telemetry_manager().shutdown(wait=True, timeout=2.0)
@@ -1259,7 +1259,7 @@ def test_fetch_loads_for_iso_codes_enforces_batch_deadline_when_worker_hangs():
         assert loads_stale["PJM"] == (83.0, True, "Live EIA-930 (PJM)")
         assert loads_stale["MISO"] == (75.5, True, "Live EIA-930 (MISO)")
         assert loads_stale["ERCO"][0] == 89.4
-        assert loads_stale["ERCO"][1] is True
+        assert loads_stale["ERCO"][1] is False
         assert "Stale cache" in loads_stale["ERCO"][2]
     finally:
         release_hung.set()

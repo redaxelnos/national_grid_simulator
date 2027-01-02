@@ -19,6 +19,10 @@ from __future__ import annotations
 #   - badge_fg (#58a6ff) on badge_bg (#1f2937): 5.81:1 (passes G18 >= 4.5:1)
 #   - fallback_badge_fg (#f5c542) on fallback_badge_bg (#3b2e13): 8.16:1 (passes G18 >= 4.5:1)
 #   - live_badge_fg (#3fb950) on live_badge_bg (#133124): 5.54:1 (passes G18 >= 4.5:1)
+#   - stale_badge_fg (#ffb347) on stale_badge_bg (#3d240b): 8.10:1 (passes G18 >= 4.5:1)
+#   - refreshing_badge_fg (#d1d5db) on refreshing_badge_bg (#1f2937): 9.96:1 (passes G18 >= 4.5:1)
+#   - stale_badge_light_fg (#7a3e00) on stale_badge_light_bg (#fff3db): 7.59:1 (passes G18 >= 4.5:1)
+#   - refreshing_badge_light_fg (#374151) on refreshing_badge_light_bg (#f3f4f6): 9.37:1 (passes G18 >= 4.5:1)
 #   - border_subtle (#6e7681): 4.12:1 on #0d1117 / 3.77:1 on #161b22 (passes SC 1.4.11 >= 3.0:1)
 #   - focus_ring (#58a6ff) on focus_offset (#0d1117): 7.49:1 (passes C40 >= 3.0:1)
 #   - focus_ring_light (#1f6feb) on #ffffff: 4.63:1 (passes SC 1.4.11 >= 3.0:1)
@@ -37,9 +41,27 @@ THEME_TOKENS: dict[str, str] = {
     "fallback_badge_bg": "#3b2e13",
     "fallback_badge_fg": "#f5c542",
     "fallback_badge_border": "#d29922",
+    "fallback_badge_light_bg": "#fff8c5",
+    "fallback_badge_light_fg": "#6f4f00",
+    "fallback_badge_light_border": "#9a6700",
     "live_badge_bg": "#133124",
     "live_badge_fg": "#3fb950",
     "live_badge_border": "#2ea043",
+    "live_badge_light_bg": "#dafbe1",
+    "live_badge_light_fg": "#116329",
+    "live_badge_light_border": "#1a7f37",
+    "stale_badge_bg": "#3d240b",
+    "stale_badge_fg": "#ffb347",
+    "stale_badge_border": "#f59e0b",
+    "stale_badge_light_bg": "#fff3db",
+    "stale_badge_light_fg": "#7a3e00",
+    "stale_badge_light_border": "#b45309",
+    "refreshing_badge_bg": "#1f2937",
+    "refreshing_badge_fg": "#d1d5db",
+    "refreshing_badge_border": "#8b949e",
+    "refreshing_badge_light_bg": "#f3f4f6",
+    "refreshing_badge_light_fg": "#374151",
+    "refreshing_badge_light_border": "#6b7280",
     "focus_ring": "#58a6ff",
     "focus_offset": "#0d1117",
     "focus_ring_light": "#1f6feb",
@@ -203,6 +225,40 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         line-height: 1.4;
         font-family: 'Consolas', monospace;
         border: 1px solid var(--grid-live-badge-border);
+        display: inline-block;
+        margin: 0.2rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+
+    .stale-badge {
+        background-color: var(--grid-stale-badge-bg);
+        color: var(--grid-stale-badge-fg);
+        padding: 0.25rem 0.6rem;
+        border-radius: 0.25rem;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid var(--grid-stale-badge-border);
+        display: inline-block;
+        margin: 0.2rem 0;
+        font-weight: 600;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+
+    .refreshing-badge {
+        background-color: var(--grid-refreshing-badge-bg);
+        color: var(--grid-refreshing-badge-fg);
+        padding: 0.25rem 0.6rem;
+        border-radius: 0.25rem;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        font-family: 'Consolas', monospace;
+        border: 1px solid var(--grid-refreshing-badge-border);
         display: inline-block;
         margin: 0.2rem 0;
         font-weight: 600;
@@ -438,6 +494,12 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         --grid-live-badge-bg: {t["live_badge_bg"]};
         --grid-live-badge-fg: {t["live_badge_fg"]};
         --grid-live-badge-border: {t["live_badge_border"]};
+        --grid-stale-badge-bg: {t["stale_badge_bg"]};
+        --grid-stale-badge-fg: {t["stale_badge_fg"]};
+        --grid-stale-badge-border: {t["stale_badge_border"]};
+        --grid-refreshing-badge-bg: {t["refreshing_badge_bg"]};
+        --grid-refreshing-badge-fg: {t["refreshing_badge_fg"]};
+        --grid-refreshing-badge-border: {t["refreshing_badge_border"]};
         --grid-focus-ring: {t["focus_ring"]};
         --grid-focus-offset: {t["focus_offset"]};
         --grid-focus-ring-light: {t["focus_ring_light"]};
@@ -529,6 +591,21 @@ def get_accessible_css(include_iso_badge: bool = True) -> str:
         outline-offset: 2px !important;
         box-shadow: 0 0 0 2px var(--grid-focus-offset), 0 0 0 4px var(--grid-focus-ring) !important;
         border-radius: 0.25rem;
+    }}
+
+    [data-theme="light"] {{
+        --grid-fallback-badge-bg: {t["fallback_badge_light_bg"]};
+        --grid-fallback-badge-fg: {t["fallback_badge_light_fg"]};
+        --grid-fallback-badge-border: {t["fallback_badge_light_border"]};
+        --grid-live-badge-bg: {t["live_badge_light_bg"]};
+        --grid-live-badge-fg: {t["live_badge_light_fg"]};
+        --grid-live-badge-border: {t["live_badge_light_border"]};
+        --grid-stale-badge-bg: {t["stale_badge_light_bg"]};
+        --grid-stale-badge-fg: {t["stale_badge_light_fg"]};
+        --grid-stale-badge-border: {t["stale_badge_light_border"]};
+        --grid-refreshing-badge-bg: {t["refreshing_badge_light_bg"]};
+        --grid-refreshing-badge-fg: {t["refreshing_badge_light_fg"]};
+        --grid-refreshing-badge-border: {t["refreshing_badge_light_border"]};
     }}
 
     @media (prefers-color-scheme: light) {{

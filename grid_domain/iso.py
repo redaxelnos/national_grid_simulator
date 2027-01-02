@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import numpy as np
@@ -58,6 +58,39 @@ DEFAULT_EIA_RETRIES: int = 1
 DEFAULT_EIA_BACKOFFS: tuple[float, ...] = (0.5,)
 DEFAULT_EIA_TOTAL_BUDGET_SECONDS: float = 8.0
 DEFAULT_EIA_BATCH_DEADLINE_SECONDS: float = 8.5
+
+TelemetryFreshness = Literal["live", "stale", "refreshing", "fallback"]
+TELEMETRY_FRESHNESS_LIVE: TelemetryFreshness = "live"
+TELEMETRY_FRESHNESS_STALE: TelemetryFreshness = "stale"
+TELEMETRY_FRESHNESS_REFRESHING: TelemetryFreshness = "refreshing"
+TELEMETRY_FRESHNESS_FALLBACK: TelemetryFreshness = "fallback"
+VALID_TELEMETRY_FRESHNESS_STATES: frozenset[str] = frozenset(
+    {
+        TELEMETRY_FRESHNESS_LIVE,
+        TELEMETRY_FRESHNESS_STALE,
+        TELEMETRY_FRESHNESS_REFRESHING,
+        TELEMETRY_FRESHNESS_FALLBACK,
+    }
+)
+
+
+def infer_telemetry_freshness(
+    is_live: bool,
+    source: str = "",
+    freshness: TelemetryFreshness | None = None,
+) -> TelemetryFreshness:
+    """Resolve canonical 4-state telemetry freshness from an explicit state or (is_live, source)."""
+    if freshness is not None and freshness in VALID_TELEMETRY_FRESHNESS_STATES:
+        return freshness
+    source_lower = str(source or "").strip().lower()
+    if "stale cache" in source_lower or source_lower.startswith("stale"):
+        return TELEMETRY_FRESHNESS_STALE
+    if is_live:
+        return TELEMETRY_FRESHNESS_LIVE
+    if "refreshing" in source_lower:
+        return TELEMETRY_FRESHNESS_REFRESHING
+    return TELEMETRY_FRESHNESS_FALLBACK
+
 
 _EIA_LAST_GOOD_LOCK = threading.Lock()
 _EIA_LAST_GOOD_CACHE: dict[str, tuple[float, str]] = {}
@@ -423,6 +456,21 @@ class EIATelemetrySnapshot:
     fetched_wall_time: float
 
 
+@dataclass(frozen=True)
+class EIATelemetryReading:
+    """Typed non-blocking telemetry reading with explicit 4-state freshness."""
+
+    load_pct: float
+    is_live: bool
+    source: str
+    freshness: TelemetryFreshness
+    in_flight: bool = False
+
+    def as_tuple(self) -> tuple[float, bool, str]:
+        """Return backward-compatible ``(load_pct, is_live, source)`` 3-tuple."""
+        return (self.load_pct, self.is_live, self.source)
+
+
 def _format_utc_timestamp(wall_time: float | None) -> str | None:
     if wall_time is None:
         return None
@@ -619,81 +667,136 @@ class EIATelemetryManager:
             thread_to_start.start()
         return True
 
-    def get_load(
+    def get_load_reading(
         self,
         respondent: str,
         probe_fn: Callable[[str], dict[str, Any]],
-    ) -> tuple[float, bool, str]:
-        """Return the latest in-memory load snapshot immediately and refresh in background if needed."""
+    ) -> EIATelemetryReading:
+        """Return a typed telemetry snapshot immediately and refresh in background if needed."""
         clean_respondent = self._normalize_respondent(respondent)
         if not self._is_valid_respondent(clean_respondent):
-            return (
-                BASELINE_REGION_LOAD_PCT,
-                False,
-                f"Baseline Load ({UNMAPPED_ISO_NAME})",
+            return EIATelemetryReading(
+                load_pct=BASELINE_REGION_LOAD_PCT,
+                is_live=False,
+                source=f"Baseline Load ({UNMAPPED_ISO_NAME})",
+                freshness=TELEMETRY_FRESHNESS_FALLBACK,
+                in_flight=False,
             )
 
         now = self._clock()
         needs_refresh = False
-        result: tuple[float, bool, str]
+        reading: EIATelemetryReading
 
         with self._lock:
             snap = self._snapshots.get(clean_respondent)
             last_good = self._last_good.get(clean_respondent)
+            already_in_flight = clean_respondent in self._in_flight
 
             if snap is not None:
                 effective_ttl = self._ttl_seconds if snap.is_live else self._failure_ttl_seconds
                 is_fresh = (now - snap.fetched_at) < effective_ttl
                 if is_fresh:
                     if snap.is_live:
-                        return snap.load_pct, True, snap.source
-                    if last_good is not None:
-                        return (
-                            float(last_good.load_pct),
-                            True,
-                            f"Stale cache · {last_good.source} (retry failed: {snap.source})",
+                        return EIATelemetryReading(
+                            load_pct=snap.load_pct,
+                            is_live=True,
+                            source=snap.source,
+                            freshness=TELEMETRY_FRESHNESS_LIVE,
+                            in_flight=already_in_flight,
                         )
-                    return BASELINE_REGION_LOAD_PCT, False, snap.source
+                    if last_good is not None:
+                        return EIATelemetryReading(
+                            load_pct=float(last_good.load_pct),
+                            is_live=False,
+                            source=f"Stale cache · {last_good.source} (retry failed: {snap.source})",
+                            freshness=TELEMETRY_FRESHNESS_STALE,
+                            in_flight=already_in_flight,
+                        )
+                    return EIATelemetryReading(
+                        load_pct=BASELINE_REGION_LOAD_PCT,
+                        is_live=False,
+                        source=snap.source,
+                        freshness=TELEMETRY_FRESHNESS_FALLBACK,
+                        in_flight=already_in_flight,
+                    )
 
             needs_refresh = True
-            if last_good is not None:
-                result = (
-                    float(last_good.load_pct),
-                    True,
-                    f"Stale cache · {last_good.source} (refreshing in background)",
-                )
-            else:
-                result = (
-                    BASELINE_REGION_LOAD_PCT,
-                    False,
-                    f"Baseline Fallback ({clean_respondent} — refreshing live EIA-930 in background)",
-                )
+            has_last_good = last_good is not None
+            last_good_snap = last_good
 
+        scheduled = False
         if needs_refresh:
-            self.schedule_refresh(clean_respondent, probe_fn)
-        return result
+            scheduled = self.schedule_refresh(clean_respondent, probe_fn)
+
+        in_flight = scheduled or self.is_in_flight(clean_respondent)
+        if has_last_good and last_good_snap is not None:
+            reading = EIATelemetryReading(
+                load_pct=float(last_good_snap.load_pct),
+                is_live=False,
+                source=f"Stale cache · {last_good_snap.source} (refreshing in background)",
+                freshness=TELEMETRY_FRESHNESS_STALE,
+                in_flight=in_flight,
+            )
+        elif in_flight:
+            reading = EIATelemetryReading(
+                load_pct=BASELINE_REGION_LOAD_PCT,
+                is_live=False,
+                source=f"Baseline Fallback ({clean_respondent} — refreshing live EIA-930 in background)",
+                freshness=TELEMETRY_FRESHNESS_REFRESHING,
+                in_flight=True,
+            )
+        else:
+            reading = EIATelemetryReading(
+                load_pct=BASELINE_REGION_LOAD_PCT,
+                is_live=False,
+                source=f"Baseline Fallback ({clean_respondent}, EIA-930 unavailable)",
+                freshness=TELEMETRY_FRESHNESS_FALLBACK,
+                in_flight=False,
+            )
+        return reading
+
+    def get_load(
+        self,
+        respondent: str,
+        probe_fn: Callable[[str], dict[str, Any]],
+    ) -> tuple[float, bool, str]:
+        """Return the latest in-memory load snapshot immediately and refresh in background if needed."""
+        return self.get_load_reading(respondent, probe_fn).as_tuple()
 
     def get_diagnostics(self, respondent: str) -> dict[str, Any]:
         """Return stored diagnostic metadata for ``respondent`` without issuing network requests."""
         clean_respondent = self._normalize_respondent(respondent)
+        now = self._clock()
         with self._lock:
             stored = self._diagnostics.get(clean_respondent)
             snap = self._snapshots.get(clean_respondent)
             last_good = self._last_good.get(clean_respondent)
             in_flight = clean_respondent in self._in_flight
 
+        is_fresh_live = bool(
+            snap is not None and snap.is_live and (now - snap.fetched_at) < self._ttl_seconds
+        )
+        if is_fresh_live:
+            freshness: TelemetryFreshness = TELEMETRY_FRESHNESS_LIVE
+        elif last_good is not None:
+            freshness = TELEMETRY_FRESHNESS_STALE
+        elif in_flight:
+            freshness = TELEMETRY_FRESHNESS_REFRESHING
+        else:
+            freshness = TELEMETRY_FRESHNESS_FALLBACK
+
         if stored is not None:
             info = dict(stored)
             info["in_flight"] = in_flight
             info["has_last_good"] = last_good is not None
-            info["status"] = (
-                "refreshing" if in_flight else ("live" if snap and snap.is_live else "fallback")
-            )
+            info["freshness"] = freshness
+            info["status"] = "refreshing" if in_flight else freshness
             return info
 
         return {
             "respondent": clean_respondent or str(respondent or ""),
             "status": "refreshing" if in_flight else "not_probed",
+            "freshness": freshness,
             "in_flight": in_flight,
             "has_last_good": last_good is not None,
             "last_probe_utc": None,
@@ -775,7 +878,7 @@ def _fallback_iso_load(code: str, reason: str) -> tuple[float, bool, str]:
     cached_good = get_last_good_iso_load(code)
     if cached_good is not None:
         stale_pct, stale_source = cached_good
-        return float(stale_pct), True, f"Stale cache · {stale_source} (retry failed: {reason})"
+        return float(stale_pct), False, f"Stale cache · {stale_source} (retry failed: {reason})"
     return (
         BASELINE_REGION_LOAD_PCT,
         False,
@@ -893,11 +996,19 @@ __all_local__ = (
     "EIA_CACHE_TTL_SECONDS",
     "EIA_FAILURE_RETRY_COOLDOWN_SECONDS",
     "EIATelemetryManager",
+    "EIATelemetryReading",
     "EIATelemetrySnapshot",
+    "TELEMETRY_FRESHNESS_FALLBACK",
+    "TELEMETRY_FRESHNESS_LIVE",
+    "TELEMETRY_FRESHNESS_REFRESHING",
+    "TELEMETRY_FRESHNESS_STALE",
+    "TelemetryFreshness",
+    "VALID_TELEMETRY_FRESHNESS_STATES",
     "clear_last_good_iso_loads",
     "fetch_eia_region_load",
     "fetch_loads_for_iso_codes",
     "get_last_good_iso_load",
+    "infer_telemetry_freshness",
     "probe_eia_region_load",
     "record_last_good_iso_load",
     "redact_eia_secret",
