@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from collections import Counter
 from collections.abc import Mapping
@@ -35,8 +36,26 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import requests
+
+try:
+    from grid_domain.iso import redact_eia_secret as _redact_api_secret
+except ImportError:
+    _FALLBACK_API_KEY_QUERY_RE = re.compile(r"((?:[?&]key|api_key)=)[^&\s'\"]+", re.IGNORECASE)
+
+    def _redact_api_secret(text: str, secret: str | None = None) -> str:
+        """Fallback secret redactor when federal_benchmarks.py is loaded standalone."""
+        redacted = _FALLBACK_API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text or "")
+        clean_secret = str(secret).strip() if secret else ""
+        if clean_secret:
+            redacted = redacted.replace(clean_secret, "[REDACTED]")
+            for encoded_secret in (quote(clean_secret, safe=""), quote_plus(clean_secret)):
+                if encoded_secret != clean_secret:
+                    redacted = redacted.replace(encoded_secret, "[REDACTED]")
+        return redacted
+
 
 logger = logging.getLogger(__name__)
 
@@ -606,7 +625,7 @@ def fetch_bls_ppi_series(
                 "ratio": ratio,
             }
     except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
-        logger.debug("BLS PPI API fetch failed: %s", exc)
+        logger.debug("BLS PPI API fetch failed: %s", _redact_api_secret(str(exc), key))
     return out
 
 
@@ -909,7 +928,7 @@ def fetch_site_tariff(
                             notes="Approved commercial rate schedule retrieved by site coordinates from DOE/OpenEI URDB v8.",
                         )
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
-            logger.debug("OpenEI URDB v8 lookup failed: %s", exc)
+            logger.debug("OpenEI URDB v8 lookup failed: %s", _redact_api_secret(str(exc), urdb_key))
 
     # Tier 2A: Cached monthly EIA v2 commercial retail price artifact
     st_code = str(state_abbr or "").strip().upper()
@@ -991,7 +1010,11 @@ def fetch_site_tariff(
                         notes=f"Live monthly commercial electricity price ({cents:.2f} cents/kWh, period {period}) from EIA API v2.",
                     )
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
-            logger.debug("EIA API v2 retail-sales lookup failed for %s: %s", st_code, exc)
+            logger.debug(
+                "EIA API v2 retail-sales lookup failed for %s: %s",
+                st_code,
+                _redact_api_secret(str(exc), eia_key),
+            )
 
     return TariffBenchmark(
         source="Unverified",
@@ -1435,7 +1458,7 @@ def fetch_competitive_landscape(
                 payload = body
                 break
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
-            last_err = str(exc)
+            last_err = _redact_api_secret(str(exc), api_key)
             continue
 
     if payload is None:
@@ -1645,7 +1668,12 @@ def fetch_county_acs_context(
             TypeError,
             IndexError,
         ) as exc:
-            logger.debug("Census ACS %s fetch failed for %s: %s", acs_year, fips, exc)
+            logger.debug(
+                "Census ACS %s fetch failed for %s: %s",
+                acs_year,
+                fips,
+                _redact_api_secret(str(exc), key),
+            )
             continue
     return empty
 
