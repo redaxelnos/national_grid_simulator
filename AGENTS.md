@@ -89,11 +89,12 @@ print('All national_grid_simulator dependencies imported successfully')
 "
 ```
 
-### 5. Unit Test Suite
+### 5. Workflow Timeout & Unit Test Suite
 
-Run the full offline unit and AppTest suite inside the same environment via `python -m pytest` (ensuring the repository root is on `sys.path`). Tests that require live network APIs or a live PostGIS database are tagged with `@pytest.mark.live` or `@pytest.mark.postgis` (enforced with `--strict-markers` in `pyproject.toml`) and excluded from offline CI and scheduled tract-refresh runs using the shared marker filter:
+Run the workflow timeout enforcement check and full offline unit and AppTest suite inside the same environment via `python -m pytest` (ensuring the repository root is on `sys.path`). Tests that require live network APIs or a live PostGIS database are tagged with `@pytest.mark.live` or `@pytest.mark.postgis` (enforced with `--strict-markers` in `pyproject.toml`) and excluded from offline CI and scheduled tract-refresh runs using the shared marker filter:
 
 ```bash
+python -m pytest -v tests/test_workflow_timeouts.py
 python -m pytest -v -m "not live and not postgis"
 ```
 

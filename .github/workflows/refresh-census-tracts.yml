@@ -27,6 +27,7 @@ concurrency:
 jobs:
   refresh-postgis-tracts:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -106,6 +107,7 @@ jobs:
     needs: refresh-postgis-tracts
     if: ${{ needs.refresh-postgis-tracts.outputs.metadata_changed == 'true' && inputs.dry_run != true && inputs.dry_run != 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
