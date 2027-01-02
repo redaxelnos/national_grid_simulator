@@ -166,14 +166,6 @@ def _coerce_float_array(
     return arr
 
 
-def _coerce_coordinate_array(values: Iterable[Any]) -> np.ndarray:
-    """Convert an iterable of coordinates into a 1D float64 array without raising on bad entries."""
-    return _coerce_float_array(
-        values,
-        error_message="Coordinate sequences must be one-dimensional.",
-    )
-
-
 def redact_eia_secret(text: str, secret: str | None = None) -> str:
     """Scrub API keys and api_key/key query parameters from error or log strings."""
     redacted = _API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text or "")

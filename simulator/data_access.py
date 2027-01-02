@@ -132,7 +132,6 @@ from ui_theme import DEFAULT_BASEMAP_STYLE, get_basemap_palette
 
 # Optional / sibling modules loaded defensively across PR revisions
 try:
-    import db_pool as _db_pool_mod
     from db_pool import (
         DB_POOL_MAXCONN,
         DB_POOL_MINCONN,
@@ -140,16 +139,10 @@ try:
         execute_regional_queries,
     )
 except ImportError:
-    _db_pool_mod = None
     DB_POOL_MINCONN = 1
     DB_POOL_MAXCONN = 12
     create_connection_pool = None
     execute_regional_queries = None
-
-_ORIG_PD_READ_SQL = pd.read_sql
-_ORIG_DB_POOL_FETCH_DATAFRAME = (
-    getattr(_db_pool_mod, "fetch_dataframe", None) if _db_pool_mod is not None else None
-)
 
 
 try:
@@ -514,45 +507,6 @@ def get_ev_chargers_columns(_conn=None) -> set[str]:
                     rollback_exc,
                 )
         return set()
-
-
-def _query_dataframe(conn, sql: str, params=None) -> pd.DataFrame:
-    """Execute a read-only SQL query and return a DataFrame across psycopg2 and SQLAlchemy 2.x connections."""
-    if pd.read_sql is not _ORIG_PD_READ_SQL or getattr(pd.read_sql, "__module__", "").startswith(
-        "unittest.mock"
-    ):
-        return pd.read_sql(sql, conn, params=params)
-    if (
-        _db_pool_mod is not None
-        and _db_pool_mod.fetch_dataframe is not _ORIG_DB_POOL_FETCH_DATAFRAME
-    ):
-        pool = _resolve_hook("get_db_pool", get_db_pool, _ORIG_GET_DB_POOL)()
-        return _db_pool_mod.fetch_dataframe(pool, sql, params=params)
-    if hasattr(conn, "cursor"):
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-            cols = [desc[0] for desc in (cur.description or [])]
-        return pd.DataFrame(rows, columns=cols)
-    if hasattr(conn, "exec_driver_sql"):
-        result = (
-            conn.exec_driver_sql(sql, params) if params is not None else conn.exec_driver_sql(sql)
-        )
-        try:
-            rows = [tuple(row) for row in result.fetchall()]
-            cols = list(result.keys())
-        finally:
-            close_fn = getattr(result, "close", None)
-            if callable(close_fn):
-                close_fn()
-        return pd.DataFrame(rows, columns=cols)
-    if hasattr(conn, "connection") and hasattr(conn.connection, "cursor"):
-        with conn.connection.cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-            cols = [desc[0] for desc in (cur.description or [])]
-        return pd.DataFrame(rows, columns=cols)
-    raise TypeError(f"Unsupported database connection object: {type(conn).__name__}")
 
 
 # ---------------------------------------------------------
