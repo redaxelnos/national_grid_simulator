@@ -1646,7 +1646,9 @@ def _render_candidate_dossier(
             f"· **Blended Utility:** `{effective_utility_str}`"
         )
 
-        # Persist active dossier assumptions for shortlist/comparison exports
+        # Persist portfolio-level dossier assumptions for shortlist/comparison exports;
+        # leave site-specific tariff and utilization fields unset so each site retains
+        # its own regional ISO defaults in multi-site exports and comparisons.
         st.session_state[ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY] = {
             "ports": int(ports),
             "power_kw": int(kw_val),
@@ -1654,12 +1656,11 @@ def _render_candidate_dossier(
             "apply_30c": bool(apply_30c),
             "pwa_met": bool(pwa_met),
             "monthly_om_per_port": float(monthly_om),
-            "utilization_pct": float(util_pct),
-            "retail_price_kwh": float(retail_price),
-            "utility_cost_kwh": float(utility_cost),
-            "demand_charge_kw_mo": float(demand_charge),
-            "peak_coincidence_pct": float(peak_coincidence),
-            "monthly_fixed_utility_charge": float(fixed_utility_mo),
+            "utilization_pct": None,
+            "retail_price_kwh": None,
+            "utility_cost_kwh": None,
+            "demand_charge_kw_mo": None,
+            "peak_coincidence_pct": None,
             "apply_county_cost_index": bool(apply_county_cost),
             "discount_rate_pct": float(discount_rate_pct),
             "analysis_horizon_years": int(horizon_years),

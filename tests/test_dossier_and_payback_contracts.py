@@ -808,3 +808,106 @@ def test_simulator_charger_core_map_click_hydrates_full_hub_telemetry_and_parity
     kb_telemetry = [line for line in kb_hub_md.splitlines() if line.startswith(telemetry_prefixes)]
     assert len(map_telemetry) == 6
     assert map_telemetry == kb_telemetry
+
+
+def test_dossier_session_assumptions_preserve_other_iso_defaults_in_exports():
+    from shortlist_utils import enrich_dataframe_with_financials
+
+    script = """
+import streamlit as st
+from grid_domain.dossier import render_site_dossier
+
+site = {
+    "site_title": "CAISO Portfolio Test Station",
+    "source_lon": -119.5,
+    "source_lat": 37.2,
+    "nearest_charger": "Fresno DCFC",
+    "status": "EV Desert (>2.0 mi)",
+    "dist_miles": 2.8,
+    "trans_dist_miles": 1.1,
+    "real_grid_stress": 94.3,
+    "tract_geoid": "06019001407",
+    "j40_status": "Yes (CEJST v1.0 DAC)",
+    "section_30c_status": "Yes (Eligible 30C Tract)",
+    "is_j40_dac": True,
+    "is_30c_eligible": True,
+}
+render_site_dossier(
+    selected_site=site,
+    site_type="candidate",
+    iso_loads={"CISO": (78.4, True, "EIA-930")},
+)
+"""
+    at = AppTest.from_string(script, default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    # Update portfolio-level port count inside CISO dossier
+    ports_input = next(n for n in at.number_input if n.label == "Active Ports")
+    ports_input.set_value(6).run()
+    assert not at.exception
+
+    saved = at.session_state[payback.ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY]
+    assert saved["ports"] == 6
+    assert saved["power_kw"] == 150
+    assert saved["utilization_pct"] is None
+    assert saved["retail_price_kwh"] is None
+    assert saved["utility_cost_kwh"] is None
+    assert saved["demand_charge_kw_mo"] is None
+    assert saved["peak_coincidence_pct"] is None
+    assert "monthly_fixed_utility_charge" not in saved
+
+    # Verify other ISO sites inherit ports=6 while keeping their own regional tariff defaults
+    other_sites = pd.DataFrame(
+        [
+            {
+                "site_name": "PJM Finalist",
+                "site_title": "PJM Finalist",
+                "site_iso_code": "PJM",
+                "dist_miles": 3.2,
+                "real_grid_stress": 68.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
+                "source_lat": 40.44,
+                "source_lon": -79.99,
+            },
+            {
+                "site_name": "MISO Finalist",
+                "site_title": "MISO Finalist",
+                "site_iso_code": "MISO",
+                "dist_miles": 4.4,
+                "real_grid_stress": 52.0,
+                "is_j40_dac": False,
+                "is_30c_eligible": False,
+                "source_lat": 41.88,
+                "source_lon": -87.63,
+            },
+            {
+                "site_name": "ERCOT Finalist",
+                "site_title": "ERCOT Finalist",
+                "site_iso_code": "ERCO",
+                "dist_miles": 1.8,
+                "real_grid_stress": 60.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
+                "source_lat": 30.27,
+                "source_lon": -97.74,
+            },
+        ]
+    )
+
+    enriched = enrich_dataframe_with_financials(other_sites, assumptions=saved)
+    for idx, iso_code in enumerate(("PJM", "MISO", "ERCO")):
+        summary = payback.compute_site_financial_summary(
+            other_sites.iloc[idx].to_dict(), assumptions=saved
+        )
+        assert summary["ports"] == 6
+        assert math.isclose(
+            summary["utility_cost_kwh"], payback.ISO_COMMERCIAL_RATE_PRESETS[iso_code]
+        )
+        assert math.isclose(
+            summary["demand_charge_kw_mo"], payback.ISO_DEMAND_CHARGE_PRESETS[iso_code]
+        )
+        assert math.isclose(
+            float(enriched.loc[idx, "annual_noi"]), float(summary["annual_noi"]), abs_tol=1e-2
+        )

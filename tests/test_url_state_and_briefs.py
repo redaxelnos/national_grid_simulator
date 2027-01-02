@@ -516,3 +516,65 @@ render_share_link_control(params, input_mode={mode!r})
             assert "cannot fit in a URL" in warnings_text
         else:
             assert warnings_text == ""
+
+
+def test_site_and_comparison_html_briefs_surface_demand_charges_and_dynamic_disclaimers():
+    df = _sample_candidates_df()
+    df.loc[1, "site_iso_code"] = "CISO"
+    df.loc[1, "site_iso_name"] = "CAISO (California ISO)"
+    ranked = compute_suitability_scores(df, DEFAULT_WEIGHTS)
+    sites = ranked.to_dict(orient="records")
+    best_flags = compute_comparison_best_flags(sites)
+
+    # 1. Single-site brief with active regional ISO demand charge (PJM = $15.00/kW-mo)
+    pjm_site = next(s for s in sites if s["site_iso_code"] == "PJM")
+    pjm_fin = compute_site_financial_summary(pjm_site, assumptions=None)
+    site_html = render_site_brief_html(pjm_site, pjm_fin, generated_at="2027-01-02 00:00 UTC")
+    assert "Demand Charge / Peak Coincidence" in site_html
+    assert "$15.00/kW-mo" in site_html
+    assert "Annual Demand Cost" in site_html
+    assert f"${round(pjm_fin['annual_demand_cost']):,}/yr" in site_html
+    assert "Annual Operating Cost (Energy + Demand + O&amp;M)" in site_html
+    assert (
+        "Utility peak demand charges are included in the pro-forma totals at $15.00/kW-mo"
+        in site_html
+    )
+    assert "exclude utility peak demand charges" not in site_html.lower()
+
+    # 2. Single-site brief with explicit $0.00/kW-mo demand charge override
+    zero_assumptions = FinancialAssumptions(demand_charge_kw_mo=0.0)
+    site_zero_html = render_site_brief_html(
+        pjm_site, assumptions=zero_assumptions, generated_at="2027-01-02 00:00 UTC"
+    )
+    assert "$0.00/kW-mo" in site_zero_html
+    assert "Utility peak demand charges are set to $0.00/kW-mo" in site_zero_html
+
+    # 3. Comparison brief across PJM ($15/kW-mo) and CISO ($22/kW-mo) with active demand charges
+    comp_html = render_comparison_brief_html(
+        sites,
+        primary_iso_code="PJM",
+        best_flags=best_flags,
+        site_key_fn=make_site_key,
+        generated_at="2027-01-02 00:00 UTC",
+    )
+    assert "Util. / Tariff &amp; Demand" in comp_html
+    assert "$15.00/kW-mo" in comp_html
+    assert "$22.00/kW-mo" in comp_html
+    assert "$18.50/kW-mo avg" in comp_html
+    assert "Utility peak demand charges are included in modeled operating costs" in comp_html
+    assert "exclude dcf discounting, peak demand charges" not in comp_html.lower()
+
+    # 4. Comparison brief with explicit $0.00/kW-mo override
+    comp_zero_html = render_comparison_brief_html(
+        sites,
+        assumptions=zero_assumptions,
+        primary_iso_code="PJM",
+        best_flags=best_flags,
+        site_key_fn=make_site_key,
+        generated_at="2027-01-02 00:00 UTC",
+    )
+    assert "$0.00/kW-mo" in comp_zero_html
+    assert (
+        "Utility peak demand charges are set to $0.00/kW-mo across all compared sites"
+        in comp_zero_html
+    )

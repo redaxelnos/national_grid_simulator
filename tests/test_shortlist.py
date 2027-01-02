@@ -1188,3 +1188,91 @@ def test_basket_sync_and_site_lookup_never_call_full_dataframe_to_dict(
     # Verify ranked_df columns are not mutated (no site_key column added)
     assert list(ranked_df.columns) == original_columns
     assert "site_key" not in ranked_df.columns
+
+
+def test_enrich_dataframe_with_financials_applies_iso_demand_defaults_and_zero_override():
+    from grid_domain.payback import FinancialAssumptions, compute_site_financial_summary
+    from shortlist_utils import FINANCIAL_EXPORT_COLUMNS, enrich_dataframe_with_financials
+
+    multi_iso_df = pd.DataFrame(
+        [
+            {
+                "site_name": "PJM Site",
+                "site_title": "PJM Site",
+                "site_iso_code": "PJM",
+                "dist_miles": 3.5,
+                "trans_dist_miles": 0.6,
+                "real_grid_stress": 72.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
+                "source_lat": 40.44,
+                "source_lon": -79.99,
+            },
+            {
+                "site_name": "CISO Site",
+                "site_title": "CISO Site",
+                "site_iso_code": "CISO",
+                "dist_miles": 2.8,
+                "trans_dist_miles": 1.1,
+                "real_grid_stress": 94.3,
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
+                "source_lat": 37.20,
+                "source_lon": -119.50,
+            },
+            {
+                "site_name": "MISO Site",
+                "site_title": "MISO Site",
+                "site_iso_code": "MISO",
+                "dist_miles": 4.6,
+                "trans_dist_miles": 0.4,
+                "real_grid_stress": 55.0,
+                "is_j40_dac": False,
+                "is_30c_eligible": False,
+                "source_lat": 41.88,
+                "source_lon": -87.63,
+            },
+            {
+                "site_name": "ERCOT Site",
+                "site_title": "ERCOT Site",
+                "site_iso_code": "ERCO",
+                "dist_miles": 1.9,
+                "trans_dist_miles": 0.9,
+                "real_grid_stress": 64.0,
+                "is_j40_dac": True,
+                "is_30c_eligible": True,
+                "source_lat": 30.27,
+                "source_lon": -97.74,
+            },
+        ]
+    )
+
+    enriched_default = enrich_dataframe_with_financials(multi_iso_df, assumptions=None)
+    enriched_zero = enrich_dataframe_with_financials(
+        multi_iso_df, assumptions=FinancialAssumptions(demand_charge_kw_mo=0.0)
+    )
+
+    for idx in range(len(multi_iso_df)):
+        site_dict = multi_iso_df.iloc[idx].to_dict()
+        expected_default = compute_site_financial_summary(site_dict, assumptions=None)
+        expected_zero = compute_site_financial_summary(
+            site_dict, assumptions=FinancialAssumptions(demand_charge_kw_mo=0.0)
+        )
+        for col in FINANCIAL_EXPORT_COLUMNS:
+            val_def = enriched_default.loc[idx, col]
+            exp_def = expected_default[col]
+            if exp_def is None:
+                assert pd.isna(val_def)
+            else:
+                assert float(val_def) == pytest.approx(float(exp_def), rel=1e-6, abs=1e-2)
+
+            val_zero = enriched_zero.loc[idx, col]
+            exp_zero = expected_zero[col]
+            if exp_zero is None:
+                assert pd.isna(val_zero)
+            else:
+                assert float(val_zero) == pytest.approx(float(exp_zero), rel=1e-6, abs=1e-2)
+
+        assert float(enriched_zero.loc[idx, "annual_noi"]) > float(
+            enriched_default.loc[idx, "annual_noi"]
+        )
