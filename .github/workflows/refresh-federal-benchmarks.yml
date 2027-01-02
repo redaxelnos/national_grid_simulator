@@ -16,7 +16,7 @@ on:
           - "true"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: refresh-federal-benchmarks
@@ -25,33 +25,38 @@ concurrency:
 jobs:
   refresh-benchmarks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+          cache: pip
 
-      - name: Install minimal dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests psycopg2-binary
+          pip install -r requirements.txt
 
       - name: Fetch BLS QCEW, BLS PPI, and EIA Commercial Retail Rates
+        shell: bash
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
           BLS_API_KEY: ${{ secrets.BLS_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PUSH_POSTGIS: ${{ inputs.push_postgis }}
         run: |
-          EXTRA_ARGS=""
-          if [ "${{ github.event.inputs.push_postgis }}" = "true" ] && [ -n "$DATABASE_URL" ]; then
-            EXTRA_ARGS="--push-postgis"
+          if [ "${PUSH_POSTGIS:-}" = "true" ] && [ -n "${DATABASE_URL:-}" ]; then
+            python scripts/refresh_federal_benchmarks.py --base-year 2024 --push-postgis
+          else
+            python scripts/refresh_federal_benchmarks.py --base-year 2024
           fi
-          python scripts/refresh_federal_benchmarks.py --base-year 2024 $EXTRA_ARGS
 
       - name: Verify generated benchmark artifacts
         run: |
@@ -64,41 +69,45 @@ jobs:
           print('Verified county rows:', len(rows), 'QCEW period:', meta.get('qcew_period'))
           "
 
-      - name: Commit updated federal benchmark artifacts
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DATA_REFRESH_APP_ID }}
+          private-key: ${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
-          TARGETS=(
+      - name: Open Pull Request for federal benchmark updates
+        id: create-pr
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          commit-message: "chore(data): refresh federal BLS QCEW/PPI and EIA commercial rate benchmarks"
+          branch: "automated/refresh-federal-benchmarks"
+          title: "chore(data): refresh federal BLS QCEW/PPI and EIA commercial rate benchmarks"
+          body: |
+            Automated monthly refresh of federal BLS QCEW/PPI cost indices and EIA commercial retail electricity rate benchmarks.
+            Review `data/county_cost_indices.csv.gz`, `data/state_commercial_rates.json`, and `data/federal_cost_metadata.json` before merging.
+          add-paths: |
             data/county_cost_indices.csv.gz
             data/state_commercial_rates.json
             data/federal_cost_metadata.json
-          )
+          delete-branch: true
 
-          # Sync to latest origin/main so re-runs or concurrent pushes never fail with non-fast-forward
-          git fetch origin main
-          if ! git merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
-            TMP_DIR="$(mktemp -d)"
-            CHANGED_FILES=()
-            for f in "${TARGETS[@]}"; do
-              if [ -f "$f" ] && [ -n "$(git status --porcelain -- "$f")" ]; then
-                mkdir -p "$TMP_DIR/$(dirname "$f")"
-                cp "$f" "$TMP_DIR/$f"
-                CHANGED_FILES+=("$f")
-              fi
-            done
-            git reset --hard origin/main
-            for f in "${CHANGED_FILES[@]}"; do
-              mkdir -p "$(dirname "$f")"
-              cp "$TMP_DIR/$f" "$f"
-            done
-            rm -rf "$TMP_DIR"
-          fi
+      - name: Emit actionable error annotation on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        run: |
+          echo "::error title=Pull request creation blocked::Automated pull request creation failed. Verify that GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY) are configured with contents:write and pull-requests:write, or if using GITHUB_TOKEN, enable 'Allow GitHub Actions to create and approve pull requests' under Settings -> Actions -> General -> Workflow permissions. Updated benchmark artifacts are uploaded as a fallback artifact on this workflow run."
 
-          git add -- "${TARGETS[@]}"
-          if git diff --cached --quiet; then
-            echo "No benchmark artifact changes to commit."
-          else
-            git commit -m "chore(data): refresh federal BLS QCEW/PPI and EIA commercial rate benchmarks"
-            git push origin HEAD:main
-          fi
+      - name: Upload updated benchmark artifacts on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: federal-benchmarks-pr-fallback
+          path: |
+            data/county_cost_indices.csv.gz
+            data/state_commercial_rates.json
+            data/federal_cost_metadata.json
+          retention-days: 7
+          if-no-files-found: warn
