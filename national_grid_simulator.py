@@ -9,6 +9,7 @@ import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -626,10 +627,21 @@ def _load_bundled_offline_sample_sites() -> tuple[
     )
 
 
+def _render_contract_provenance_banner() -> None:
+    manifest_path = Path(__file__).resolve().parent / "data_manifest.json"
+    try:
+        from portfolio_data_contract.runtime import render_streamlit_provenance_banner
+
+        render_streamlit_provenance_banner(st, manifest_path)
+    except ImportError:
+        pass
+
+
 def render_app() -> None:
     """Render the Nationwide EV Grid Command & Corridor Reach Simulator."""
     st.set_page_config(layout="wide", page_title="National EV Grid Pro Terminal")
     _safe_inject_theme()
+    _render_contract_provenance_banner()
 
     alert_live = mount_live_region("national-alert-status", politeness="assertive")
     render_alert_live = mount_live_region("national-render-alert-status", politeness="assertive")

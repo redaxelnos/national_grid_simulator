@@ -1112,6 +1112,7 @@ def fetch_iso_full_dataset(
 
 
 OFFLINE_UNAVAILABLE_LABEL = "Unavailable offline"
+STATE_CENTROID_FALLBACK_PROVENANCE = "degraded_centroid_fallback"
 
 # Approximate (lat, lon) centroids for all 50 U.S. states + DC used only as a
 # lightweight local fallback when PostGIS / Census Geocoder is unavailable offline.

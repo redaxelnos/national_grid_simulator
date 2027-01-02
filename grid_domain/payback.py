@@ -242,6 +242,8 @@ def estimate_national_site_defaults(dist_miles: Any, iso_code: str | None) -> di
         "retail_price_kwh": retail_price_kwh,
         "demand_charge_kw_mo": demand_charge_kw_mo,
         "peak_coincidence_pct": peak_coincidence_pct,
+        "rate_provenance": "degraded_preset_fallback",
+        "provenance_status": "degraded",
     }
 
 

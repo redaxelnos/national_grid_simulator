@@ -724,6 +724,7 @@ def resolve_county_cost_index(
         wage_ratio = _safe_float(rec.get("electrical_wage_ratio"), None)
         dod_acf = _safe_float(rec.get("dod_acf"), None)
 
+        ppi_degraded = sw_ratio is None or civ_ratio is None or wage_ratio is None
         eff_sw_ratio = sw_ratio if sw_ratio is not None else 1.0
         eff_civ_ratio = civ_ratio if civ_ratio is not None else 1.0
         eff_labor = wage_ratio if wage_ratio is not None else 1.0
@@ -732,13 +733,19 @@ def resolve_county_cost_index(
         hw_mult = round(eff_sw_ratio, 4) if sw_ratio is not None else None
         civ_mult = (
             round(area_factor * eff_civ_ratio, 4)
-            if (wage_ratio is not None or dod_acf is not None)
+            if (wage_ratio is not None or dod_acf is not None) and civ_ratio is not None
             else None
         )
         mr_mult = (
-            round((0.55 * eff_labor) + (0.45 * eff_sw_ratio), 4) if wage_ratio is not None else None
+            round((0.55 * eff_labor) + (0.45 * eff_sw_ratio), 4)
+            if wage_ratio is not None and sw_ratio is not None
+            else None
         )
-        status = "VERIFIED" if res_level in _DIRECT_COUNTY_QCEW_LEVELS else "FALLBACK"
+        status = (
+            "VERIFIED"
+            if (res_level in _DIRECT_COUNTY_QCEW_LEVELS and not ppi_degraded)
+            else "FALLBACK"
+        )
         return CountyCostIndex(
             county_fips=fips,
             state_abbr=state_abbr or str(rec.get("state_abbr") or ""),
@@ -1898,10 +1905,7 @@ def fetch_competitive_landscape(
         if dist is None:
             continue
         ports = max(0, _safe_int(stn.get("ev_dc_fast_num"), 0))
-        if ports == 0 and status_code == "P":
-            ports = (
-                4  # Planned stations without published port counts still represent a pipeline site
-            )
+        # Do not fabricate synthetic port counts (e.g. ports = 4) when planned stations omit ev_dc_fast_num.
         net_name = str(stn.get("ev_network") or "Non-Networked").strip() or "Non-Networked"
         stn_name = str(stn.get("station_name") or "Unnamed Station").strip()
         upd = str(stn.get("updated_at") or "").strip()
@@ -1953,7 +1957,7 @@ def fetch_competitive_landscape(
         top_net_share = round((top_cnt / total_active_ports) * 100.0, 1)
         open_share = round((open_ports / total_active_ports) * 100.0, 1)
 
-    vintage_str = latest_updated[:10] if latest_updated else datetime.now(UTC).strftime("%Y-%m-%d")
+    vintage_str = latest_updated[:10] if latest_updated else "Unavailable"
     return CompetitiveLandscape(
         radius_miles=radius_miles,
         active_stations_5mi=a5_s,
