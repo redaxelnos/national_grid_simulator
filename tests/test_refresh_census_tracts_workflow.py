@@ -330,14 +330,27 @@ def test_invalid_states_fail_fast_without_running_python_or_injection(
 
 
 def test_refresh_workflows_mint_github_app_token_and_keep_github_token_read_only() -> None:
-    sha_pin_re = re.compile(r"actions/create-github-app-token@[0-9a-f]{40}\b")
+    app_token_pin_re = re.compile(r"actions/create-github-app-token@[0-9a-f]{40}\b")
+    checkout_pin_re = re.compile(r"actions/checkout@[0-9a-f]{40}\b")
+    setup_python_pin_re = re.compile(r"actions/setup-python@[0-9a-f]{40}\b")
     pr_pin = "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
 
-    for wf_name in ("data-refresh.yml", "refresh-census-tracts.yml"):
+    for wf_name in (
+        "data-refresh.yml",
+        "refresh-census-tracts.yml",
+        "refresh-federal-benchmarks.yml",
+    ):
         wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
         assert not re.search(r"^\s*contents:\s*write\b", wf_text, re.MULTILINE)
         assert not re.search(r"^\s*pull-requests:\s*write\b", wf_text, re.MULTILINE)
-        assert sha_pin_re.search(wf_text), f"Missing SHA-pinned app token action in {wf_name}"
+        assert checkout_pin_re.search(wf_text), f"Missing SHA-pinned checkout action in {wf_name}"
+        assert setup_python_pin_re.search(wf_text), (
+            f"Missing SHA-pinned setup-python action in {wf_name}"
+        )
+        assert not re.search(r"actions/(?:checkout|setup-python)@v\d+", wf_text), (
+            f"Unpinned tag found for checkout/setup-python in {wf_name}"
+        )
+        assert app_token_pin_re.search(wf_text), f"Missing SHA-pinned app token action in {wf_name}"
         assert "vars.DATA_REFRESH_APP_ID" in wf_text
         assert "secrets.DATA_REFRESH_APP_PRIVATE_KEY" in wf_text
         assert "permission-contents: write" in wf_text
@@ -345,6 +358,18 @@ def test_refresh_workflows_mint_github_app_token_and_keep_github_token_read_only
         assert pr_pin in wf_text
         assert "token: ${{ steps.app-token.outputs.token }}" in wf_text
         assert wf_text.index("actions/create-github-app-token@") < wf_text.index(pr_pin)
+
+        steps = _parse_workflow_steps(wf_text)
+        for step in steps:
+            run_script = step.get("run")
+            if isinstance(run_script, str):
+                assert "${{ inputs." not in run_script, (
+                    f"Step {step.get('name')!r} in {wf_name} interpolates inputs directly in run:"
+                )
+                assert "${{ github.event.inputs." not in run_script, (
+                    f"Step {step.get('name')!r} in {wf_name} interpolates "
+                    "github.event.inputs directly in run:"
+                )
 
     # Confirm refresh-census-tracts.yml keeps token minting only in commit-vintage-metadata.
     census_text = WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -360,11 +385,16 @@ def test_refresh_workflows_have_pr_failure_annotation_and_artifact_fallback() ->
     upload_pin = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 
     expected_paths = {
-        "data-refresh.yml": "data_manifest.json",
-        "refresh-census-tracts.yml": "data/census_tracts_metadata.json",
+        "data-refresh.yml": ("data_manifest.json",),
+        "refresh-census-tracts.yml": ("data/census_tracts_metadata.json",),
+        "refresh-federal-benchmarks.yml": (
+            "data/county_cost_indices.csv.gz",
+            "data/state_commercial_rates.json",
+            "data/federal_cost_metadata.json",
+        ),
     }
 
-    for wf_name, expected_path in expected_paths.items():
+    for wf_name, paths in expected_paths.items():
         wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
         section = (
             wf_text.split("  commit-vintage-metadata:", maxsplit=1)[1]
@@ -377,5 +407,110 @@ def test_refresh_workflows_have_pr_failure_annotation_and_artifact_fallback() ->
         assert "steps.create-pr.outcome == 'failure'" in section
         assert upload_pin in section
         assert "retention-days: 7" in section
-        assert expected_path in section
+        for expected_path in paths:
+            assert expected_path in section
         assert section.index(pr_pin) < section.index(upload_pin)
+
+
+def test_refresh_federal_benchmarks_workflow_hardening_and_env_binding() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "refresh-federal-benchmarks.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+
+    assert 'python-version: "3.11"' in wf_text
+    assert "cache: pip" in wf_text
+    assert "pip install -r requirements.txt" in wf_text
+    assert "git push" not in wf_text
+    assert 'branch: "automated/refresh-federal-benchmarks"' in wf_text
+    assert "delete-branch: true" in wf_text
+    assert "add-paths:" in wf_text
+
+    steps = _parse_workflow_steps(wf_text)
+    fetch_step = next(
+        (
+            step
+            for step in steps
+            if step.get("name") == "Fetch BLS QCEW, BLS PPI, and EIA Commercial Retail Rates"
+        ),
+        None,
+    )
+    assert fetch_step is not None
+    assert fetch_step.get("shell") == "bash"
+    env = fetch_step.get("env")
+    assert isinstance(env, dict)
+    assert env.get("PUSH_POSTGIS") == "${{ inputs.push_postgis }}"
+    assert env.get("DATABASE_URL") == "${{ secrets.DATABASE_URL }}"
+
+    run_script = fetch_step.get("run")
+    assert isinstance(run_script, str)
+    assert '"${PUSH_POSTGIS:-}"' in run_script
+    assert "${{ inputs." not in run_script
+    assert "${{ github.event.inputs." not in run_script
+
+
+@pytest.mark.parametrize(
+    ("push_postgis", "database_url", "expected_args"),
+    [
+        (
+            "true",
+            "postgresql://user:pass@localhost:5432/grid",
+            ["scripts/refresh_federal_benchmarks.py", "--base-year", "2024", "--push-postgis"],
+        ),
+        (
+            "true",
+            "",
+            ["scripts/refresh_federal_benchmarks.py", "--base-year", "2024"],
+        ),
+        (
+            "false",
+            "postgresql://user:pass@localhost:5432/grid",
+            ["scripts/refresh_federal_benchmarks.py", "--base-year", "2024"],
+        ),
+        (
+            "",
+            "postgresql://user:pass@localhost:5432/grid",
+            ["scripts/refresh_federal_benchmarks.py", "--base-year", "2024"],
+        ),
+    ],
+)
+def test_refresh_federal_benchmarks_fetch_step_push_postgis_env(
+    tmp_path: Path, push_postgis: str, database_url: str, expected_args: list[str]
+) -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "refresh-federal-benchmarks.yml"
+    steps = _parse_workflow_steps(wf_path.read_text(encoding="utf-8"))
+    fetch_step = next(
+        step
+        for step in steps
+        if step.get("name") == "Fetch BLS QCEW, BLS PPI, and EIA Commercial Retail Rates"
+    )
+    script = fetch_step["run"]
+    assert isinstance(script, str)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    args_file = tmp_path / "python_args.json"
+    python_stub = bin_dir / "python"
+    python_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "with open(os.environ['STUB_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
+        "    json.dump(sys.argv[1:], f)\n",
+        encoding="utf-8",
+    )
+    python_stub.chmod(python_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["STUB_ARGS_FILE"] = str(args_file)
+    env["PUSH_POSTGIS"] = push_postgis
+    env["DATABASE_URL"] = database_url
+
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(args_file.read_text(encoding="utf-8")) == expected_args
