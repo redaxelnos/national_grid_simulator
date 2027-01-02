@@ -27,10 +27,21 @@ from grid_domain.metrics import (
 )
 from grid_domain.payback import (
     ACTIVE_DOSSIER_ASSUMPTIONS_STATE_KEY,
+    DEFAULT_ANALYSIS_HORIZON_YEARS,
+    DEFAULT_DISCOUNT_RATE_PCT,
     DEFAULT_MONTHLY_OM_PER_PORT,
+    DEFAULT_YEAR1_RAMP_PCT,
+    MAX_ANALYSIS_HORIZON_YEARS,
+    MAX_DISCOUNT_RATE_PCT,
     MAX_PEAK_COINCIDENCE_PCT,
+    MAX_YEAR1_RAMP_PCT,
+    MIN_ANALYSIS_HORIZON_YEARS,
+    MIN_DISCOUNT_RATE_PCT,
     MIN_PEAK_COINCIDENCE_PCT,
+    MIN_YEAR1_RAMP_PCT,
+    calculate_dcf_metrics,
     calculate_national_section_30c_credit,
+    calculate_npv_sensitivity_matrix,
     calculate_payback_metrics,
     estimate_national_site_defaults,
 )
@@ -480,6 +491,197 @@ def _render_active_hub_dossier(
         )
 
 
+def _format_signed_currency(value: float) -> str:
+    """Format currency with explicit +/- sign and thousands separators."""
+    rounded = round(float(value))
+    if rounded > 0:
+        return f"+${rounded:,}"
+    if rounded < 0:
+        return f"-${abs(rounded):,}"
+    return "$0"
+
+
+def _format_compact_npv(value: float) -> str:
+    """Format NPV compactly for 5x5 matrix cells (e.g., +$148k, -$28k, +$1.2M)."""
+    num = float(value)
+    sign = "+" if num > 0 else ("-" if num < 0 else "")
+    abs_val = abs(num)
+    if abs_val >= 1_000_000.0:
+        return f"{sign}${abs_val / 1_000_000.0:.2f}M"
+    if abs_val >= 1_000.0:
+        return f"{sign}${round(abs_val / 1_000.0):,}k"
+    return f"{sign}${round(abs_val):,}"
+
+
+def _render_dcf_kpi_strip_html(dcf: dict[str, Any]) -> str:
+    """Render 4 tabular DCF KPI readouts with WCAG 2.2 AA dark-surface contrast."""
+    npv_val = float(dcf["npv"])
+    npv_str = _format_signed_currency(npv_val)
+    npv_color = "#4edea3" if npv_val > 0.0 else "#ffb4ab"
+    npv_status = "Viable" if npv_val > 0.0 else "Negative NPV"
+
+    irr_val = dcf.get("irr_pct")
+    irr_str = f"{float(irr_val):.1f}%" if irr_val is not None else "Not viable"
+    irr_color = "#4edea3" if irr_val is not None else "#ffb4ab"
+
+    disc_pb = dcf.get("discounted_payback_years")
+    disc_pb_str = f"{float(disc_pb):.2f} yrs" if disc_pb is not None else "Not recovered"
+
+    be_util = dcf.get("breakeven_utilization_pct")
+    be_util_str = f"{float(be_util):.1f}%" if be_util is not None else "N/A (>100%)"
+
+    return (
+        "<div style='display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0.625rem;"
+        "background:#161b22;border:1px solid #6e7681;border-radius:0.5rem;padding:0.75rem;"
+        "margin:0.5rem 0 0.75rem 0;'>"
+        "<div>"
+        "<div style='font-size:0.75rem;color:#8b949e;line-height:1.25;'>Net Present Value (NPV)</div>"
+        f"<div style='font-size:1.05rem;font-weight:700;color:{npv_color};"
+        f"font-variant-numeric:tabular-nums;margin-top:0.2rem;'>{html.escape(npv_str)}"
+        f"<span style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);'>"
+        f" ({npv_status})</span></div>"
+        "</div>"
+        "<div>"
+        "<div style='font-size:0.75rem;color:#8b949e;line-height:1.25;'>IRR</div>"
+        f"<div style='font-size:1.05rem;font-weight:700;color:{irr_color};"
+        f"font-variant-numeric:tabular-nums;margin-top:0.2rem;'>{html.escape(irr_str)}</div>"
+        "</div>"
+        "<div>"
+        "<div style='font-size:0.75rem;color:#8b949e;line-height:1.25;'>Discounted Payback</div>"
+        f"<div style='font-size:1.05rem;font-weight:700;color:#ffffff;"
+        f"font-variant-numeric:tabular-nums;margin-top:0.2rem;'>{html.escape(disc_pb_str)}</div>"
+        "</div>"
+        "<div>"
+        "<div style='font-size:0.75rem;color:#8b949e;line-height:1.25;'>Breakeven Utilization</div>"
+        f"<div style='font-size:1.05rem;font-weight:700;color:#ffffff;"
+        f"font-variant-numeric:tabular-nums;margin-top:0.2rem;'>{html.escape(be_util_str)}</div>"
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_dcf_schedule_table_html(dcf: dict[str, Any]) -> str:
+    """Render the multi-year DCF cash-flow schedule as an accessible dark-theme HTML table."""
+    horizon = int(dcf["horizon_years"])
+    rows_html: list[str] = []
+    for idx, row in enumerate(dcf["schedule"]):
+        yr = int(row["year"])
+        row_bg = "#0d1117" if yr == 0 else ("#161b22" if idx % 2 == 0 else "#11161f")
+        util_disp = "-" if yr == 0 else f"{float(row['utilization_pct']):.1f}%"
+        rev_disp = f"${round(float(row['revenue'])):,}"
+        opex_disp = f"${round(float(row['operating_cost'])):,}"
+        ncf_val = float(row["net_cash_flow"])
+        dcf_val = float(row["discounted_cf"])
+        ncf_color = "#4edea3" if ncf_val > 0.0 else "#ffb4ab"
+        dcf_color = "#4edea3" if dcf_val > 0.0 else "#ffb4ab"
+        rows_html.append(
+            f"<tr style='background:{row_bg};border-top:1px solid #6e7681;'>"
+            f"<td style='padding:0.45rem 0.5rem;color:#ffffff;font-weight:600;'>{html.escape(str(row['label']))}</td>"
+            f"<td style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;'>{util_disp}</td>"
+            f"<td style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;'>{rev_disp}</td>"
+            f"<td style='padding:0.45rem 0.5rem;text-align:right;color:#8b949e;'>{opex_disp}</td>"
+            f"<td style='padding:0.45rem 0.5rem;text-align:right;color:{ncf_color};font-weight:600;'>"
+            f"{html.escape(_format_signed_currency(ncf_val))}</td>"
+            f"<td style='padding:0.45rem 0.5rem;text-align:right;color:{dcf_color};font-weight:600;'>"
+            f"{html.escape(_format_signed_currency(dcf_val))}</td>"
+            "</tr>"
+        )
+
+    return (
+        "<div style='overflow-x:auto;border:1px solid #6e7681;border-radius:0.5rem;margin-bottom:0.75rem;'>"
+        "<table style='width:100%;border-collapse:collapse;font-size:0.8rem;"
+        "font-variant-numeric:tabular-nums;background:#0d1117;'>"
+        f"<caption style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);'>"
+        f"{horizon}-Year DCF Cash-Flow Schedule</caption>"
+        "<thead style='background:#161b22;'>"
+        "<tr>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:left;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Year</th>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Utilization %</th>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Revenue</th>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Operating Cost</th>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Net Cash Flow</th>"
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:right;color:#c9d1d9;font-size:0.72rem;text-transform:uppercase;'>Discounted CF</th>"
+        "</tr>"
+        "</thead>"
+        f"<tbody>{''.join(rows_html)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+
+
+def _render_sensitivity_matrix_html(matrix: dict[str, Any]) -> str:
+    """Render the 5x5 NPV sensitivity matrix with WCAG 2.2 AA contrast and non-color indicators."""
+    base_col = int(matrix["base_col_index"])
+    base_row = int(matrix["base_row_index"])
+
+    header_cells = [
+        "<th scope='col' style='padding:0.45rem 0.5rem;text-align:left;color:#c9d1d9;"
+        "font-size:0.75rem;background:#161b22;'>Util \\ Price</th>"
+    ]
+    for c_idx, price in enumerate(matrix["retail_price_values"]):
+        col_color = "#58a6ff" if c_idx == base_col else "#c9d1d9"
+        weight = "700" if c_idx == base_col else "600"
+        header_cells.append(
+            f"<th scope='col' style='padding:0.45rem 0.4rem;text-align:center;color:{col_color};"
+            f"font-weight:{weight};font-size:0.75rem;background:#161b22;'>${float(price):.2f}</th>"
+        )
+
+    body_rows: list[str] = []
+    for r_idx, (util_val, row_cells) in enumerate(
+        zip(matrix["utilization_values"], matrix["cells"], strict=True)
+    ):
+        row_color = "#58a6ff" if r_idx == base_row else "#c9d1d9"
+        row_weight = "700" if r_idx == base_row else "600"
+        tds = [
+            f"<th scope='row' style='padding:0.45rem 0.5rem;text-align:left;color:{row_color};"
+            f"font-weight:{row_weight};background:#161b22;border-top:1px solid #6e7681;'>"
+            f"{float(util_val):.1f}%</th>"
+        ]
+        for cell in row_cells:
+            compact = _format_compact_npv(float(cell["npv"]))
+            is_viable = bool(cell["is_viable"])
+            is_base = bool(cell["is_base_case"])
+            if is_base:
+                bg = "#1f2937"
+                fg = "#a5d6ff"
+                border_css = "border:2px solid #58a6ff;font-weight:700;"
+                marker = "★"
+                sr_label = f"Base Case, {cell['status_label']}"
+            elif is_viable:
+                bg = "#133124"
+                fg = "#4edea3"
+                border_css = "border-top:1px solid #6e7681;font-weight:600;"
+                marker = "✓"
+                sr_label = "Viable"
+            else:
+                bg = "#4a151b"
+                fg = "#ffb4ab"
+                border_css = "border-top:1px solid #6e7681;font-weight:600;"
+                marker = "✗"
+                sr_label = "Negative NPV"
+
+            tds.append(
+                f"<td style='padding:0.45rem 0.35rem;text-align:center;background:{bg};"
+                f"color:{fg};{border_css}'>"
+                f"<span aria-hidden='true'>{marker} </span>{html.escape(compact)}"
+                f"<span style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);'>"
+                f" ({sr_label})</span></td>"
+            )
+        body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+    return (
+        "<div style='overflow-x:auto;border:1px solid #6e7681;border-radius:0.5rem;margin-bottom:0.4rem;'>"
+        "<table style='width:100%;border-collapse:collapse;font-size:0.78rem;"
+        "font-variant-numeric:tabular-nums;background:#0d1117;'>"
+        "<caption style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);'>"
+        "NPV Sensitivity Matrix: Steady-State Utilization versus Retail Charging Price</caption>"
+        f"<thead><tr>{''.join(header_cells)}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+
+
 def _render_candidate_dossier(
     selected_site: dict[str, Any],
     *,
@@ -795,7 +997,7 @@ def _render_candidate_dossier(
         )
 
         tab_capex, tab_payback, tab_rfp = st.tabs(
-            ["CAPEX & Section 30C", "5-Year Payback", "🏛️ Federal Cost & RFP"]
+            ["CAPEX & Section 30C", "DCF & Payback", "🏛️ Federal Cost & RFP"]
         )
 
         with tab_capex:
@@ -965,7 +1167,7 @@ def _render_candidate_dossier(
 
         with tab_payback:
             render_heading(
-                "Utilization & 5-Year Payback Estimator (Editable Heuristic)",
+                "Multi-Year DCF & Payback Estimator (Editable Heuristic)",
                 level=5,
                 visual_level="compact",
                 emoji="📈",
@@ -988,7 +1190,7 @@ def _render_candidate_dossier(
                 with t_info_col:
                     st.caption(
                         f"⚡ **Verified Commercial Tariff ({tariff_obj.source}):** "
-                        f"{tariff_obj.utility_name} — {tariff_obj.rate_schedule_name} · "
+                        f"{tariff_obj.utility_name} - {tariff_obj.rate_schedule_name} · "
                         f"`${v_e:.4f}/kWh`{dem_txt} ({tariff_obj.vintage})"
                     )
                 with t_btn_col:
@@ -1011,18 +1213,58 @@ def _render_candidate_dossier(
                 ):
                     default_demand_rate = round(max(0.0, min(100.0, float(v_d))), 2)
 
-            util_pct = st.number_input(
-                "Port Utilization (% — Editable Scenario Input)",
-                min_value=1.0,
-                max_value=100.0,
-                value=float(site_defaults["utilization_pct"]),
-                step=0.5,
-                key=f"nat_util_pct_{site_widget_key}",
-                help=(
-                    f"Pre-filled baseline ({site_defaults['utilization_pct']:.1f}%) "
-                    "derived from nearest-charger gap. Adjust to test demand scenarios."
-                ),
-            )
+            dcf_in1, dcf_in2 = st.columns(2)
+            with dcf_in1:
+                util_pct = st.number_input(
+                    "Steady-State Utilization (%)",
+                    min_value=1.0,
+                    max_value=100.0,
+                    value=float(site_defaults["utilization_pct"]),
+                    step=0.5,
+                    key=f"nat_util_pct_{site_widget_key}",
+                    help=(
+                        f"Pre-filled baseline ({site_defaults['utilization_pct']:.1f}%) "
+                        "derived from nearest-charger gap. Reached by Year 3 after ramp."
+                    ),
+                )
+            with dcf_in2:
+                year1_ramp_pct = st.number_input(
+                    "Year-1 Ramp (% of Steady State)",
+                    min_value=float(MIN_YEAR1_RAMP_PCT),
+                    max_value=float(MAX_YEAR1_RAMP_PCT),
+                    value=float(DEFAULT_YEAR1_RAMP_PCT),
+                    step=5.0,
+                    format="%.0f",
+                    key=f"nat_year1_ramp_{site_widget_key}",
+                    help=(
+                        "Share of steady-state utilization achieved in Year 1. Ramps linearly "
+                        "in Year 2 to 100% steady-state utilization by Year 3."
+                    ),
+                )
+
+            dcf_in3, dcf_in4 = st.columns(2)
+            with dcf_in3:
+                horizon_years = st.number_input(
+                    "Analysis Horizon (Years)",
+                    min_value=MIN_ANALYSIS_HORIZON_YEARS,
+                    max_value=MAX_ANALYSIS_HORIZON_YEARS,
+                    value=DEFAULT_ANALYSIS_HORIZON_YEARS,
+                    step=1,
+                    key=f"nat_horizon_years_{site_widget_key}",
+                    help="Discounted cash-flow projection window (5 to 10 years).",
+                )
+            with dcf_in4:
+                discount_rate_pct = st.number_input(
+                    "Discount Rate / WACC (%)",
+                    min_value=float(MIN_DISCOUNT_RATE_PCT),
+                    max_value=float(MAX_DISCOUNT_RATE_PCT),
+                    value=float(DEFAULT_DISCOUNT_RATE_PCT),
+                    step=0.5,
+                    format="%.1f",
+                    key=f"nat_discount_rate_{site_widget_key}",
+                    help="Weighted average cost of capital (WACC) used to discount annual cash flows.",
+                )
+
             in_col1, in_col2 = st.columns(2)
             with in_col1:
                 retail_price = st.number_input(
@@ -1105,6 +1347,36 @@ def _render_candidate_dossier(
                 peak_coincidence_pct=float(peak_coincidence),
                 monthly_fixed_utility_charge=fixed_utility_mo,
             )
+            dcf = calculate_dcf_metrics(
+                ports=int(ports),
+                power_kw=float(kw_val),
+                net_capex=float(net_capex),
+                utilization_pct=float(util_pct),
+                retail_price_kwh=float(retail_price),
+                utility_cost_kwh=float(utility_cost),
+                monthly_om_per_port=float(monthly_om),
+                demand_charge_kw_mo=float(demand_charge),
+                peak_coincidence_pct=float(peak_coincidence),
+                monthly_fixed_utility_charge=fixed_utility_mo,
+                discount_rate_pct=float(discount_rate_pct),
+                analysis_horizon_years=int(horizon_years),
+                year1_ramp_pct=float(year1_ramp_pct),
+            )
+            sensitivity_matrix = calculate_npv_sensitivity_matrix(
+                ports=int(ports),
+                power_kw=float(kw_val),
+                net_capex=float(net_capex),
+                base_utilization_pct=float(util_pct),
+                base_retail_price_kwh=float(retail_price),
+                utility_cost_kwh=float(utility_cost),
+                monthly_om_per_port=float(monthly_om),
+                demand_charge_kw_mo=float(demand_charge),
+                peak_coincidence_pct=float(peak_coincidence),
+                monthly_fixed_utility_charge=fixed_utility_mo,
+                discount_rate_pct=float(discount_rate_pct),
+                analysis_horizon_years=int(horizon_years),
+                year1_ramp_pct=float(year1_ramp_pct),
+            )
 
             payback_str = (
                 f"{payback['simple_payback_years']:.2f} yrs"
@@ -1120,6 +1392,31 @@ def _render_candidate_dossier(
                 f"${payback['effective_utility_cost_kwh']:.2f}/kWh"
                 if payback["effective_utility_cost_kwh"] is not None
                 else "N/A"
+            )
+            npv_str = _format_signed_currency(float(dcf["npv"]))
+            irr_str = (
+                f"{float(dcf['irr_pct']):.1f}%" if dcf["irr_pct"] is not None else "Not viable"
+            )
+
+            st.markdown(_render_dcf_kpi_strip_html(dcf), unsafe_allow_html=True)
+
+            render_heading(
+                f"{int(horizon_years)}-Year DCF Cash-Flow Schedule",
+                level=5,
+                visual_level="compact",
+            )
+            st.markdown(_render_dcf_schedule_table_html(dcf), unsafe_allow_html=True)
+
+            render_heading(
+                "NPV Sensitivity Matrix (Utilization vs Retail Price)",
+                level=5,
+                visual_level="compact",
+            )
+            st.markdown(_render_sensitivity_matrix_html(sensitivity_matrix), unsafe_allow_html=True)
+            st.caption(
+                f"Viability: {sensitivity_matrix['viable_cell_count']}/"
+                f"{sensitivity_matrix['total_cell_count']} scenarios positive NPV "
+                "(✓ Positive NPV · ✗ Negative NPV · ★ Base Case)."
             )
 
             st.markdown("---")
@@ -1169,8 +1466,10 @@ def _render_candidate_dossier(
 
             st.caption(
                 f"Assumptions: {int(ports)} x {kw_val}kW ports ({arch}) at {util_pct:.1f}% "
-                f"utilization and {peak_coincidence:.1f}% peak coincidence · Tariff basis: "
-                f"{tariff_badge_note}. Excludes time-of-use interval simulation and DCF discounting."
+                f"steady-state utilization ({year1_ramp_pct:.0f}% Year-1 ramp to Y3), "
+                f"{int(horizon_years)}-year DCF at {discount_rate_pct:.1f}% WACC, and "
+                f"{peak_coincidence:.1f}% peak coincidence · Tariff basis: {tariff_badge_note}. "
+                "Excludes time-of-use interval simulation and mid-life hardware replacement CAPEX."
             )
 
         with tab_rfp:
@@ -1340,8 +1639,9 @@ def _render_candidate_dossier(
                     with st.expander("Data Provenance & Audit Trail", expanded=False):
                         st.dataframe(pd.DataFrame(prov_rows), width="stretch", hide_index=True)
 
-        # Populate compact preview strip in Tab 1 with live payback metrics
+        # Populate compact preview strip in Tab 1 with live payback & DCF metrics
         preview_placeholder.markdown(
+            f"**NPV ({int(horizon_years)}Y):** `{npv_str}` · **IRR:** `{irr_str}` · "
             f"**Simple Payback:** `{payback_str}` · **5-Year ROI:** `{roi_5yr_str}` "
             f"· **Blended Utility:** `{effective_utility_str}`"
         )
@@ -1361,6 +1661,9 @@ def _render_candidate_dossier(
             "peak_coincidence_pct": float(peak_coincidence),
             "monthly_fixed_utility_charge": float(fixed_utility_mo),
             "apply_county_cost_index": bool(apply_county_cost),
+            "discount_rate_pct": float(discount_rate_pct),
+            "analysis_horizon_years": int(horizon_years),
+            "year1_ramp_pct": float(year1_ramp_pct),
         }
 
         brief_site_payload = {
@@ -1397,6 +1700,24 @@ def _render_candidate_dossier(
                 if payback["five_year_roi_pct"] is not None
                 else None
             ),
+            "npv": round(float(dcf["npv"]), 2),
+            "irr_pct": round(float(dcf["irr_pct"]), 1) if dcf["irr_pct"] is not None else None,
+            "discounted_payback_years": (
+                round(float(dcf["discounted_payback_years"]), 2)
+                if dcf["discounted_payback_years"] is not None
+                else None
+            ),
+            "breakeven_utilization_pct": (
+                round(float(dcf["breakeven_utilization_pct"]), 1)
+                if dcf["breakeven_utilization_pct"] is not None
+                else None
+            ),
+            "is_dcf_viable": bool(dcf["is_dcf_viable"]),
+            "discount_rate_pct": float(discount_rate_pct),
+            "analysis_horizon_years": int(horizon_years),
+            "year1_ramp_pct": float(year1_ramp_pct),
+            "dcf_schedule": dcf["schedule"],
+            "sensitivity_matrix": sensitivity_matrix,
             "total_mw": capex.total_mw,
             "civil_cost": round(eff_civil_cost, 2),
             "make_ready_cost": round(eff_make_ready_cost, 2),
