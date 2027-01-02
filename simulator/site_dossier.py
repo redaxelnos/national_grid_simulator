@@ -984,6 +984,34 @@ def _build_rfp_benchmark_dataframes(
     return pd.DataFrame(rows), pd.DataFrame(prov_rows), highlights
 
 
+def _render_dataframe_with_accessible_table(
+    df: pd.DataFrame,
+    *,
+    caption: str,
+    region_label: str,
+    key_prefix: str,
+    expander_label: str | None = None,
+) -> None:
+    """Render a Streamlit dataframe paired with a semantic HTML companion table."""
+    st.dataframe(df, width="stretch", hide_index=True)
+    expander_fn = getattr(st, "expander", None) if expander_label is not None else None
+    if callable(expander_fn):
+        with expander_fn(expander_label, expanded=False):
+            render_accessible_table(
+                df,
+                caption=caption,
+                region_label=region_label,
+                key_prefix=key_prefix,
+            )
+    else:
+        render_accessible_table(
+            df,
+            caption=caption,
+            region_label=region_label,
+            key_prefix=key_prefix,
+        )
+
+
 def _render_comparison_panel(
     basket: list[dict[str, Any]],
     primary_iso_code: str,
@@ -1272,9 +1300,21 @@ def _render_comparison_panel(
             ]
         )
         with fin_tab:
-            st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
+            _render_dataframe_with_accessible_table(
+                fin_matrix_df,
+                caption="Full CAPEX and 5-Year Pro-Forma Comparison Matrix",
+                region_label="Full CAPEX and 5-Year Pro-Forma Comparison Table",
+                key_prefix="comparison_fin_matrix_a11y_table",
+                expander_label="Accessible CAPEX & 5-Year Pro-Forma Table (Screen-Reader View)",
+            )
         with grid_tab:
-            st.dataframe(grid_matrix_df, width="stretch", hide_index=True)
+            _render_dataframe_with_accessible_table(
+                grid_matrix_df,
+                caption="Spatial, Grid Telemetry, and Policy Comparison Matrix",
+                region_label="Spatial, Grid Telemetry, and Policy Comparison Table",
+                key_prefix="comparison_grid_matrix_a11y_table",
+                expander_label="Accessible Grid Telemetry & Policy Table (Screen-Reader View)",
+            )
         with rfp_tab:
             if _federal_benchmarks is None:
                 st.info(
@@ -1315,7 +1355,13 @@ def _render_comparison_panel(
                     basket, rfp_intel_by_key
                 )
                 if not rfp_df.empty:
-                    st.dataframe(rfp_df, width="stretch", hide_index=True)
+                    _render_dataframe_with_accessible_table(
+                        rfp_df,
+                        caption="Federal Cost Index, Tariffs, and Competitive RFP Comparison",
+                        region_label="Federal Cost Index, Tariffs, and Competitive RFP Table",
+                        key_prefix="comparison_rfp_a11y_table",
+                        expander_label="Accessible Federal Cost & RFP Table (Screen-Reader View)",
+                    )
                 if rfp_highlights:
                     st.markdown("**Traceable RFP Justification Points**")
                     for item in rfp_highlights:
@@ -1324,10 +1370,27 @@ def _render_comparison_panel(
                     with st.expander(
                         "Data Provenance & Audit Trail (Federal / State Sources)", expanded=False
                     ):
-                        st.dataframe(prov_df, width="stretch", hide_index=True)
+                        _render_dataframe_with_accessible_table(
+                            prov_df,
+                            caption="Comparison Data Provenance and Audit Trail",
+                            region_label="Comparison Data Provenance and Audit Trail Table",
+                            key_prefix="comparison_prov_a11y_table",
+                        )
     else:
-        st.dataframe(fin_matrix_df, width="stretch", hide_index=True)
-        st.dataframe(grid_matrix_df, width="stretch", hide_index=True)
+        _render_dataframe_with_accessible_table(
+            fin_matrix_df,
+            caption="Full CAPEX and 5-Year Pro-Forma Comparison Matrix",
+            region_label="Full CAPEX and 5-Year Pro-Forma Comparison Table",
+            key_prefix="comparison_fin_matrix_a11y_table",
+            expander_label="Accessible CAPEX & 5-Year Pro-Forma Table (Screen-Reader View)",
+        )
+        _render_dataframe_with_accessible_table(
+            grid_matrix_df,
+            caption="Spatial, Grid Telemetry, and Policy Comparison Matrix",
+            region_label="Spatial, Grid Telemetry, and Policy Comparison Table",
+            key_prefix="comparison_grid_matrix_a11y_table",
+            expander_label="Accessible Grid Telemetry & Policy Table (Screen-Reader View)",
+        )
 
 
 def render_dossier_section(

@@ -14,6 +14,7 @@ from a11y_helpers import (
     CAPEX_STATUS_CHANNEL,
     announce_live_channel,
     decorative_icon,
+    render_accessible_table,
     render_heading,
 )
 from grid_domain.capex import ARCHITECTURES, POWER_OPTIONS, calculate_capex
@@ -1683,8 +1684,15 @@ def _render_candidate_dossier(
                         }
                         for p in active_rfp_intel.provenance
                     ]
+                    prov_df = pd.DataFrame(prov_rows)
                     with st.expander("Data Provenance & Audit Trail", expanded=False):
-                        st.dataframe(pd.DataFrame(prov_rows), width="stretch", hide_index=True)
+                        st.dataframe(prov_df, width="stretch", hide_index=True)
+                        render_accessible_table(
+                            prov_df,
+                            caption="Site Dossier Data Provenance and Audit Trail",
+                            region_label="Site Dossier Data Provenance and Audit Trail Table",
+                            key_prefix="dossier_prov_a11y_table",
+                        )
 
         # Populate compact preview strip in Tab 1 with live payback & DCF metrics
         preview_placeholder.markdown(
@@ -1940,8 +1948,13 @@ def _render_eia_rates_cache_tool() -> None:
                 if isinstance(v, dict)
             ]
             if preview_rows:
-                st.dataframe(
-                    pd.DataFrame(preview_rows), width="stretch", hide_index=True, height=220
+                preview_df = pd.DataFrame(preview_rows)
+                st.dataframe(preview_df, width="stretch", hide_index=True, height=220)
+                render_accessible_table(
+                    preview_df,
+                    caption="EIA 51-State Commercial Electricity Rates Preview",
+                    region_label="EIA 51-State Commercial Electricity Rates Table",
+                    key_prefix="dossier_eia_rates_a11y_table",
                 )
 
 
