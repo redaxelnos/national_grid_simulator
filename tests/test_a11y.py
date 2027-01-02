@@ -674,3 +674,381 @@ def test_a11y_helpers_matches_synced_checksum():
         "Synchronize a11y_helpers.py and a11y_helpers.sha256 across both "
         "national_grid_simulator and econ_dev."
     )
+
+
+def test_all_dataframe_modules_pair_with_accessible_tables_ast():
+    scan_paths = [
+        REPO_ROOT / "national_grid_simulator.py",
+        *sorted((REPO_ROOT / "simulator").rglob("*.py")),
+        *sorted((REPO_ROOT / "grid_domain").rglob("*.py")),
+    ]
+    dataframe_modules: list[Path] = []
+    key_prefixes_by_file: dict[str, set[str]] = {}
+
+    for path in scan_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        has_dataframe_call = False
+        has_accessible_table_call = False
+        found_prefixes: set[str] = set()
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "dataframe":
+                has_dataframe_call = True
+            func_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else ""
+            )
+            if func_name in {"render_accessible_table", "render_accessible_candidates_table"}:
+                has_accessible_table_call = True
+            for kw in node.keywords:
+                if (
+                    kw.arg == "key_prefix"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    found_prefixes.add(kw.value.value)
+
+        rel_path = path.relative_to(REPO_ROOT).as_posix()
+        key_prefixes_by_file[rel_path] = found_prefixes
+        if has_dataframe_call:
+            dataframe_modules.append(path)
+            assert has_accessible_table_call, (
+                f"{rel_path} calls .dataframe(...) without pairing it with "
+                "render_accessible_table (or render_accessible_candidates_table)."
+            )
+
+    assert dataframe_modules, "Expected at least one module calling .dataframe("
+    assert {
+        "comparison_fin_matrix_a11y_table",
+        "comparison_grid_matrix_a11y_table",
+        "comparison_rfp_a11y_table",
+        "comparison_prov_a11y_table",
+    }.issubset(key_prefixes_by_file["simulator/site_dossier.py"])
+    assert {
+        "dossier_prov_a11y_table",
+        "dossier_eia_rates_a11y_table",
+    }.issubset(key_prefixes_by_file["grid_domain/dossier.py"])
+
+
+def test_comparison_panel_renders_semantic_html_tables_tabbed_and_fallback():
+    site_dossier = _import_simulator_submodule("simulator.site_dossier")
+
+    basket = [
+        {
+            "site_title": "Alpha Station",
+            "source_lat": 40.4,
+            "source_lon": -79.9,
+            "suitability_score": 88.5,
+            "dist_miles": 7.1,
+            "trans_dist_miles": 0.3,
+            "real_grid_stress": 25.0,
+        },
+        {
+            "site_title": "Bravo Plaza",
+            "source_lat": 40.5,
+            "source_lon": -80.1,
+            "suitability_score": 81.2,
+            "dist_miles": 5.4,
+            "trans_dist_miles": 0.8,
+            "real_grid_stress": 40.0,
+        },
+    ]
+
+    rfp_df = pd.DataFrame(
+        [
+            {"Site": "Alpha Station", "Cost Index": "1.04x", "Energy Rate": "$0.14/kWh"},
+            {"Site": "Bravo Plaza", "Cost Index": "0.98x", "Energy Rate": "$0.13/kWh"},
+        ]
+    )
+    prov_df = pd.DataFrame(
+        [
+            {
+                "Site": "Alpha Station",
+                "Domain": "Tariff",
+                "Agency": "EIA",
+                "Status": "VERIFIED",
+            }
+        ]
+    )
+
+    def _run_branch(*, with_tabs: bool) -> tuple[list[str], list[str], int]:
+        markdown_outputs: list[str] = []
+        recorded_prefixes: list[str] = []
+        expander_depth = [0]
+        max_expander_depth = [0]
+
+        class _Ctx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def button(self, *args, **kwargs):
+                return False
+
+            def metric(self, *args, **kwargs):
+                return None
+
+        class _ExpanderCtx:
+            def __enter__(self):
+                expander_depth[0] += 1
+                max_expander_depth[0] = max(max_expander_depth[0], expander_depth[0])
+                return self
+
+            def __exit__(self, *args):
+                expander_depth[0] -= 1
+                return False
+
+        fake_st = MagicMock()
+        fake_st.session_state = {}
+        fake_st.columns.side_effect = lambda spec, **kw: [
+            _Ctx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ]
+        if with_tabs:
+            fake_st.tabs.side_effect = lambda labels, **kw: [_Ctx() for _ in labels]
+        else:
+            fake_st.tabs = None
+        fake_st.expander.side_effect = lambda *args, **kw: _ExpanderCtx()
+        fake_st.button.return_value = False
+        fake_st.markdown.side_effect = lambda body, **kw: markdown_outputs.append(str(body))
+
+        orig_sd_st = site_dossier.st
+        orig_helper_st = a11y_helpers.st
+        orig_render_a11y = site_dossier.render_accessible_table
+        orig_rfp_builder = site_dossier._build_rfp_benchmark_dataframes
+
+        def _spy_render_accessible_table(*args, **kwargs):
+            recorded_prefixes.append(str(kwargs.get("key_prefix", "")))
+            return orig_render_a11y(*args, **kwargs)
+
+        try:
+            site_dossier.st = fake_st
+            a11y_helpers.st = fake_st
+            site_dossier.render_accessible_table = _spy_render_accessible_table
+            site_dossier._build_rfp_benchmark_dataframes = lambda b, intel: (
+                rfp_df,
+                prov_df,
+                ["Sample RFP justification"],
+            )
+            site_dossier._render_comparison_panel(basket, "PJM")
+        finally:
+            site_dossier.st = orig_sd_st
+            a11y_helpers.st = orig_helper_st
+            site_dossier.render_accessible_table = orig_render_a11y
+            site_dossier._build_rfp_benchmark_dataframes = orig_rfp_builder
+
+        return markdown_outputs, recorded_prefixes, max_expander_depth[0]
+
+    tabbed_html_list, tabbed_prefixes, tabbed_max_depth = _run_branch(with_tabs=True)
+    assert tabbed_max_depth == 1, "Comparison tables must not nest st.expander calls"
+    assert len(tabbed_prefixes) == len(set(tabbed_prefixes)) == 4
+    assert set(tabbed_prefixes) == {
+        "comparison_fin_matrix_a11y_table",
+        "comparison_grid_matrix_a11y_table",
+        "comparison_rfp_a11y_table",
+        "comparison_prov_a11y_table",
+    }
+    tabbed_html = "\n".join(tabbed_html_list)
+    assert '<table class="a11y-data-table">' in tabbed_html
+    assert 'role="region"' in tabbed_html
+    assert '<th scope="col">' in tabbed_html
+    assert "<caption>Full CAPEX and 5-Year Pro-Forma Comparison Matrix" in tabbed_html
+    assert "<caption>Spatial, Grid Telemetry, and Policy Comparison Matrix" in tabbed_html
+    assert "<caption>Federal Cost Index, Tariffs, and Competitive RFP Comparison" in tabbed_html
+    assert "<caption>Comparison Data Provenance and Audit Trail" in tabbed_html
+
+    fallback_html_list, fallback_prefixes, fallback_max_depth = _run_branch(with_tabs=False)
+    assert fallback_max_depth == 1
+    assert len(fallback_prefixes) == len(set(fallback_prefixes)) == 2
+    assert set(fallback_prefixes) == {
+        "comparison_fin_matrix_a11y_table",
+        "comparison_grid_matrix_a11y_table",
+    }
+    fallback_html = "\n".join(fallback_html_list)
+    assert "<caption>Full CAPEX and 5-Year Pro-Forma Comparison Matrix" in fallback_html
+    assert "<caption>Spatial, Grid Telemetry, and Policy Comparison Matrix" in fallback_html
+    assert '<th scope="col">' in fallback_html
+
+
+def test_candidate_dossier_provenance_renders_semantic_html_table():
+    import grid_domain.dossier as dossier_mod
+
+    markdown_outputs: list[str] = []
+    recorded_prefixes: list[str] = []
+    expander_depth = [0]
+    max_expander_depth = [0]
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def button(self, *args, **kwargs):
+            return False
+
+        def markdown(self, *args, **kwargs):
+            return None
+
+        def metric(self, *args, **kwargs):
+            return None
+
+    class _ExpanderCtx:
+        def __enter__(self):
+            expander_depth[0] += 1
+            max_expander_depth[0] = max(max_expander_depth[0], expander_depth[0])
+            return self
+
+        def __exit__(self, *args):
+            expander_depth[0] -= 1
+            return False
+
+    fake_st = MagicMock()
+    fake_st.session_state = {}
+    fake_st.columns.side_effect = lambda spec, **kw: [
+        _Ctx() for _ in range(spec if isinstance(spec, int) else len(spec))
+    ]
+    fake_st.tabs.side_effect = lambda labels: [_Ctx() for _ in labels]
+    fake_st.expander.side_effect = lambda *args, **kw: _ExpanderCtx()
+    fake_st.number_input.side_effect = lambda label, **kw: kw.get("value", 4)
+    fake_st.selectbox.side_effect = lambda label, options, **kw: options[0]
+    fake_st.checkbox.side_effect = lambda label, **kw: kw.get("value", True)
+    fake_st.button.return_value = False
+    fake_st.empty.return_value = MagicMock()
+    fake_st.markdown.side_effect = lambda body, **kw: markdown_outputs.append(str(body))
+
+    site = {
+        "site_title": "I-79 Pilot Plaza",
+        "source_lat": 40.44,
+        "source_lon": -79.99,
+        "dist_miles": 6.5,
+        "trans_dist_miles": 0.4,
+        "real_grid_stress": 32.0,
+        "is_j40_dac": True,
+        "is_30c_eligible": True,
+        "site_iso_code": "PJM",
+        "site_iso_name": "PJM Interconnection",
+        "status": "EV Charging Desert",
+        "insight": "High corridor traffic with low charger density.",
+    }
+
+    orig_dossier_st = dossier_mod.st
+    orig_helper_st = a11y_helpers.st
+    orig_render_a11y = dossier_mod.render_accessible_table
+
+    def _spy_render_accessible_table(*args, **kwargs):
+        recorded_prefixes.append(str(kwargs.get("key_prefix", "")))
+        return orig_render_a11y(*args, **kwargs)
+
+    try:
+        dossier_mod.st = fake_st
+        a11y_helpers.st = fake_st
+        dossier_mod.render_accessible_table = _spy_render_accessible_table
+        dossier_mod.render_site_dossier(
+            site,
+            "candidate",
+            iso_loads={"PJM": (32.0, False, "2026-01-01T00:00:00Z")},
+        )
+    finally:
+        dossier_mod.st = orig_dossier_st
+        a11y_helpers.st = orig_helper_st
+        dossier_mod.render_accessible_table = orig_render_a11y
+
+    assert max_expander_depth[0] == 1, "Dossier provenance must not nest st.expander calls"
+    assert "dossier_prov_a11y_table" in recorded_prefixes
+    combined_html = "\n".join(markdown_outputs)
+    assert '<table class="a11y-data-table">' in combined_html
+    assert "<caption>Site Dossier Data Provenance and Audit Trail" in combined_html
+    assert 'role="region"' in combined_html
+    assert '<th scope="col">Domain</th>' in combined_html
+
+
+def test_eia_rates_cache_tool_renders_paginated_semantic_html_table():
+    import grid_domain.dossier as dossier_mod
+
+    markdown_outputs: list[str] = []
+    recorded_prefixes: list[str] = []
+    pagination_keys: list[str] = []
+    expander_depth = [0]
+    max_expander_depth = [0]
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _ExpanderCtx:
+        def __enter__(self):
+            expander_depth[0] += 1
+            max_expander_depth[0] = max(max_expander_depth[0], expander_depth[0])
+            return self
+
+        def __exit__(self, *args):
+            expander_depth[0] -= 1
+            return False
+
+    sample_states = {
+        f"S{idx:02d}": {
+            "state_abbr": f"S{idx:02d}",
+            "state_name": f"State {idx:02d}",
+            "period": "2026-01",
+            "price_cents_kwh": round(10.0 + idx * 0.25, 2),
+            "price_usd_kwh": round(0.10 + idx * 0.0025, 4),
+        }
+        for idx in range(1, 21)
+    }
+
+    fake_st = MagicMock()
+    fake_st.session_state = {"eia_51_state_export_payload": {"states": sample_states}}
+    fake_st.columns.side_effect = lambda spec, **kw: [
+        _Ctx() for _ in range(spec if isinstance(spec, int) else len(spec))
+    ]
+    fake_st.expander.side_effect = lambda *args, **kw: _ExpanderCtx()
+    fake_st.button.return_value = False
+    fake_st.download_button.return_value = False
+    fake_st.markdown.side_effect = lambda body, **kw: markdown_outputs.append(str(body))
+
+    def _fake_number_input(label, **kw):
+        if "key" in kw:
+            pagination_keys.append(str(kw["key"]))
+        return kw.get("value", 1)
+
+    fake_st.number_input.side_effect = _fake_number_input
+
+    orig_dossier_st = dossier_mod.st
+    orig_helper_st = a11y_helpers.st
+    orig_render_a11y = dossier_mod.render_accessible_table
+
+    def _spy_render_accessible_table(*args, **kwargs):
+        recorded_prefixes.append(str(kwargs.get("key_prefix", "")))
+        return orig_render_a11y(*args, **kwargs)
+
+    try:
+        dossier_mod.st = fake_st
+        a11y_helpers.st = fake_st
+        dossier_mod.render_accessible_table = _spy_render_accessible_table
+        dossier_mod._render_eia_rates_cache_tool()
+    finally:
+        dossier_mod.st = orig_dossier_st
+        a11y_helpers.st = orig_helper_st
+        dossier_mod.render_accessible_table = orig_render_a11y
+
+    assert max_expander_depth[0] == 1, "EIA cache tool must not nest st.expander calls"
+    assert recorded_prefixes == ["dossier_eia_rates_a11y_table"]
+    assert "dossier_eia_rates_a11y_table_page" in pagination_keys
+    combined_html = "\n".join(markdown_outputs)
+    assert '<table class="a11y-data-table">' in combined_html
+    assert "<caption>EIA 51-State Commercial Electricity Rates Preview" in combined_html
+    assert 'role="region"' in combined_html
+    assert '<th scope="col">State</th>' in combined_html
+    assert '<th scope="col">$/kWh</th>' in combined_html
