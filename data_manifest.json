@@ -15,7 +15,7 @@
       "vintage": "2026 Q2 QCEW / 2026-11 PPI",
       "file": "data/county_cost_indices.csv.gz",
       "record_count": 3115,
-      "sha256": "b65b9973df3309a6cea1955b9555e5439931578a7ed2137891c41a62ee358261",
+      "sha256": "657ecd337062bcafd8323cd97aeb0c5e481f5385c6bd487baf9b4bb84423ca05",
       "refreshed_at_utc": "2027-01-01T06:36:00Z",
       "max_age_days": 90,
       "provenance_status": "verified",

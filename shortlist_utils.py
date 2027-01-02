@@ -16,17 +16,16 @@ from ev_grid_shared import shortlist as _impl
 from grid_domain.metrics import STRESS_CRITICAL_THRESHOLD, STRESS_MODERATE_THRESHOLD
 from grid_domain.payback import (
     DEFAULT_NATIONAL_DEMAND_CHARGE_KW,
-    DEFAULT_NATIONAL_UTILITY_RATE_KWH,
-    DEFAULT_RETAIL_PRICE_KWH,
     HOURS_PER_YEAR,
-    ISO_COMMERCIAL_RATE_PRESETS,
     ISO_DEMAND_CHARGE_PRESETS,
     MAX_PEAK_COINCIDENCE_PCT,
     MAX_UTILIZATION_PCT,
     MIN_PEAK_COINCIDENCE_PCT,
     MIN_UTILIZATION_PCT,
     FinancialAssumptions,
+    build_eia_state_rate_lookup,
     calculate_dcf_metrics,
+    resolve_commercial_electricity_rate,
 )
 
 try:
@@ -321,66 +320,31 @@ def enrich_dataframe_with_financials(
         else None
     )
 
-    if cfg.utility_cost_kwh is not None:
-        utility_rate = np.full(n, max(0.0, float(cfg.utility_cost_kwh)), dtype=np.float64)
-        utility_rate_source = np.full(n, "User Override", dtype=object)
-    else:
-        if iso_series is not None:
-            iso_mapped = iso_series.map(ISO_COMMERCIAL_RATE_PRESETS)
-            utility_rate = iso_mapped.fillna(DEFAULT_NATIONAL_UTILITY_RATE_KWH).to_numpy(
-                dtype=np.float64
-            )
-            utility_rate_source = np.where(
-                iso_mapped.notna().to_numpy(dtype=bool),
-                "ISO Commercial Preset",
-                "National Default",
-            ).astype(object)
-        else:
-            utility_rate = np.full(n, DEFAULT_NATIONAL_UTILITY_RATE_KWH, dtype=np.float64)
-            utility_rate_source = np.full(n, "National Default", dtype=object)
+    eia_rate_lookup = (
+        build_eia_state_rate_lookup(state_rates) if (needs_state_rates and state_rates) else {}
+    )
+    iso_vals = iso_series.tolist() if iso_series is not None else [None] * n
+    state_vals = df["state_abbr"].tolist() if "state_abbr" in df.columns else [None] * n
+    tract_vals = df["tract_geoid"].tolist() if "tract_geoid" in df.columns else [None] * n
 
-        if needs_state_rates and state_rates and _federal_benchmarks is not None:
-            if "state_abbr" in df.columns:
-                state_series = df["state_abbr"].fillna("").astype(str).str.strip().str.upper()
-            else:
-                state_series = pd.Series("", index=df.index, dtype="object")
-            if "tract_geoid" in df.columns:
-                fips_state = (
-                    df["tract_geoid"]
-                    .fillna("")
-                    .astype(str)
-                    .str.replace(r"\D+", "", regex=True)
-                    .str[:2]
-                    .map(_federal_benchmarks.STATE_FIPS_TO_ABBR)
-                    .fillna("")
-                )
-                state_series = state_series.where(state_series != "", fips_state)
-
-            eia_rate_lookup: dict[str, float] = {}
-            for st_key, rec in state_rates.items():
-                if not isinstance(rec, Mapping):
-                    continue
-                try:
-                    p_usd = float(rec.get("price_usd_kwh"))
-                    if math.isfinite(p_usd) and p_usd > 0:
-                        eia_rate_lookup[str(st_key).strip().upper()] = round(p_usd, 4)
-                except (TypeError, ValueError):
-                    continue
-
-            if eia_rate_lookup:
-                eia_mapped = state_series.map(eia_rate_lookup)
-                eia_mask = eia_mapped.notna().to_numpy(dtype=bool)
-                if eia_mask.any():
-                    eia_vals = eia_mapped.fillna(0.0).to_numpy(dtype=np.float64)
-                    utility_rate = np.where(eia_mask, eia_vals, utility_rate)
-                    utility_rate_source = np.where(
-                        eia_mask, "EIA API v2 Retail Sales", utility_rate_source
-                    )
-
-    if cfg.retail_price_kwh is not None:
-        retail_price = np.full(n, max(0.0, float(cfg.retail_price_kwh)), dtype=np.float64)
-    else:
-        retail_price = np.round(np.maximum(DEFAULT_RETAIL_PRICE_KWH, utility_rate + 0.25), 2)
+    resolved_rates = [
+        resolve_commercial_electricity_rate(
+            iso_code=iso_val,
+            state_abbr=st_val,
+            tract_geoid=tr_val,
+            utility_cost_kwh=cfg.utility_cost_kwh,
+            retail_price_kwh=cfg.retail_price_kwh,
+            eia_rate_lookup=eia_rate_lookup,
+        )
+        for iso_val, st_val, tr_val in zip(iso_vals, state_vals, tract_vals, strict=True)
+    ]
+    utility_rate = np.fromiter(
+        (r.utility_cost_kwh for r in resolved_rates), dtype=np.float64, count=n
+    )
+    utility_rate_source = np.array([r.rate_source for r in resolved_rates], dtype=object)
+    retail_price = np.fromiter(
+        (r.retail_price_kwh for r in resolved_rates), dtype=np.float64, count=n
+    )
 
     nameplate_kw = ports * float(power_kw)
     annual_kwh = nameplate_kw * HOURS_PER_YEAR * (util_pct / 100.0)
