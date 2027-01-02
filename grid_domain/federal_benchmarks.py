@@ -333,12 +333,6 @@ def _extract_county_fips_from_tract(tract_geoid: Any) -> str:
     return ""
 
 
-def clear_artifact_cache() -> None:
-    """Clear in-memory cached federal reference files (for testing or refresh)."""
-    with _ARTIFACT_LOCK:
-        _ARTIFACT_CACHE.clear()
-
-
 def load_local_federal_artifacts(
     data_dir: Path | str | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
